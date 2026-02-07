@@ -24,6 +24,8 @@ export class IngestionStack extends cdk.Stack {
   public readonly ingestGeoHandler: lambda.Function;
   public readonly migrateHandler: lambda.Function;
   public readonly seedHandler: lambda.Function;
+  public readonly billDiscoveryHandler: lambda.Function;
+  public readonly billEnrichHandler: lambda.Function;
 
   constructor(scope: Construct, id: string, props: IngestionStackProps) {
     super(scope, id, props);
@@ -88,6 +90,50 @@ export class IngestionStack extends cdk.Stack {
       deadLetterQueue: dlq,
       retryAttempts: 2,
     });
+
+    // Bill Discovery Lambda (for Step Functions)
+    const billDiscoveryHandler = new lambda.Function(this, 'BillDiscoveryHandler', {
+      functionName: `democracy-watch-bill-discovery-${config.envName}`,
+      runtime: lambda.Runtime.NODEJS_20_X,
+      handler: 'bill-discovery.handler',
+      code: lambda.Code.fromAsset('../ingestion/dist', {
+        exclude: ['*.ts', '*.map'],
+      }),
+      memorySize: 256,
+      timeout: cdk.Duration.seconds(30),
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      securityGroups: [lambdaSecurityGroup],
+      role: lambdaRole,
+      environment: {
+        NODE_ENV: config.envName,
+        DATABASE_SECRET_ARN: databaseSecretArn,
+      },
+    });
+
+    // Bill Enrichment Lambda (for Step Functions - per bill)
+    const billEnrichHandler = new lambda.Function(this, 'BillEnrichHandler', {
+      functionName: `democracy-watch-bill-enrich-${config.envName}`,
+      runtime: lambda.Runtime.NODEJS_20_X,
+      handler: 'bill-enrich.handler',
+      code: lambda.Code.fromAsset('../ingestion/dist', {
+        exclude: ['*.ts', '*.map'],
+      }),
+      memorySize: 256,
+      timeout: cdk.Duration.seconds(60),
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      securityGroups: [lambdaSecurityGroup],
+      role: lambdaRole,
+      environment: {
+        NODE_ENV: config.envName,
+        DATABASE_SECRET_ARN: databaseSecretArn,
+        CONGRESS_API_KEY_ARN: congressApiKeySecret.secretArn,
+      },
+    });
+
+    this.billDiscoveryHandler = billDiscoveryHandler;
+    this.billEnrichHandler = billEnrichHandler;
 
     // EventBridge rule - run every 4 hours
     const schedule = new events.Rule(this, 'CongressIngestionSchedule', {
