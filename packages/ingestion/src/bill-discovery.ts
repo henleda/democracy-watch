@@ -1,7 +1,10 @@
 import { Handler } from 'aws-lambda';
+import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { createLogger, query, closePool } from '@democracy-watch/shared';
 
 const logger = createLogger('bill-discovery');
+const s3Client = new S3Client({});
+const BUCKET = process.env.RAW_DATA_BUCKET;
 
 export interface BillDiscoveryEvent {
   mode: 'backfill' | 'incremental';
@@ -16,7 +19,8 @@ export interface BillIdentifier {
 }
 
 export interface BillDiscoveryResult {
-  bills: BillIdentifier[];
+  s3Bucket: string;
+  s3Key: string;
   totalCount: number;
   mode: string;
 }
@@ -25,6 +29,10 @@ export const handler: Handler<BillDiscoveryEvent, BillDiscoveryResult> = async (
   const { mode = 'incremental', congress, limit = 50000 } = event;
 
   logger.info({ mode, congress, limit }, 'Starting bill discovery');
+
+  if (!BUCKET) {
+    throw new Error('RAW_DATA_BUCKET environment variable not set');
+  }
 
   try {
     let bills: BillIdentifier[];
@@ -81,8 +89,24 @@ export const handler: Handler<BillDiscoveryEvent, BillDiscoveryResult> = async (
 
     logger.info({ mode, congress, count: bills.length }, 'Bill discovery completed');
 
+    // Write bills to S3 as a JSON array
+    // This is the format required by Step Functions Distributed Map S3JsonItemReader
+    // Using a fixed key since CDK's S3JsonItemReader doesn't support dynamic keys
+    const s3Key = 'bill-enrichment/pending-bills.json';
+    const jsonArray = JSON.stringify(bills);
+
+    await s3Client.send(new PutObjectCommand({
+      Bucket: BUCKET,
+      Key: s3Key,
+      Body: jsonArray,
+      ContentType: 'application/json',
+    }));
+
+    logger.info({ bucket: BUCKET, key: s3Key, count: bills.length }, 'Wrote bills to S3');
+
     return {
-      bills,
+      s3Bucket: BUCKET,
+      s3Key,
       totalCount: bills.length,
       mode,
     };

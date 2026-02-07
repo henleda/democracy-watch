@@ -86,8 +86,10 @@ const orchestrationStack = new OrchestrationStack(app, `${prefix}-Orchestration`
   ingestCongressHandler: ingestionStack.ingestCongressHandler,
   billDiscoveryHandler: ingestionStack.billDiscoveryHandler,
   billEnrichHandler: ingestionStack.billEnrichHandler,
+  rawDataBucket: storageStack.rawDataBucket,
   description: 'Step Functions state machine for vote ingestion orchestration',
 });
 orchestrationStack.addDependency(ingestionStack);
+orchestrationStack.addDependency(storageStack);
 
 app.synth();

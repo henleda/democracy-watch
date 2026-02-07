@@ -3,6 +3,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
 import * as tasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as s3 from 'aws-cdk-lib/aws-s3';
 import { Construct } from 'constructs';
 import { EnvironmentConfig } from '../config';
 
@@ -11,6 +12,7 @@ export interface OrchestrationStackProps extends cdk.StackProps {
   readonly ingestCongressHandler: lambda.IFunction;
   readonly billDiscoveryHandler: lambda.IFunction;
   readonly billEnrichHandler: lambda.IFunction;
+  readonly rawDataBucket: s3.IBucket;
 }
 
 export class OrchestrationStack extends cdk.Stack {
@@ -462,25 +464,24 @@ export class OrchestrationStack extends cdk.Stack {
     ingestCongressHandler.grantInvoke(this.billIngestionStateMachine);
 
     // =========================================================================
-    // Bill Enrichment State Machine (Distributed Map - Per Bill)
+    // Bill Enrichment State Machine (Distributed Map - Per Bill, reads from S3)
     // =========================================================================
-    const { billDiscoveryHandler, billEnrichHandler } = props;
+    const { billDiscoveryHandler, billEnrichHandler, rawDataBucket } = props;
 
-    // Step 1: Discover bills needing enrichment
+    // Step 1: Discover bills needing enrichment (writes to S3)
+    // Pass the entire input through to discovery Lambda (mode, congress, limit)
     const discoverBills = new tasks.LambdaInvoke(this, 'DiscoverBills', {
       lambdaFunction: billDiscoveryHandler,
-      payload: sfn.TaskInput.fromObject({
-        mode: sfn.JsonPath.stringAt('$.mode'),
-        congress: sfn.JsonPath.numberAt('$.congress'),
-      }),
+      payload: sfn.TaskInput.fromJsonPathAt('$'),
       resultPath: '$.discoveryResult',
       resultSelector: {
-        'bills.$': '$.Payload.bills',
+        's3Bucket.$': '$.Payload.s3Bucket',
+        's3Key.$': '$.Payload.s3Key',
         'totalCount.$': '$.Payload.totalCount',
       },
     });
 
-    // Step 2: Process each bill with Distributed Map
+    // Step 2: Process each bill with Distributed Map (reads from S3)
     const enrichBill = new tasks.LambdaInvoke(this, 'EnrichBill', {
       lambdaFunction: billEnrichHandler,
       resultPath: '$.enrichResult',
@@ -511,11 +512,16 @@ export class OrchestrationStack extends cdk.Stack {
       resultPath: '$.error',
     });
 
+    // Distributed Map reads bill items from S3 JSON file
+    // Using a fixed key since CDK's S3JsonItemReader doesn't support dynamic keys
     const distributedMap = new sfn.DistributedMap(this, 'ProcessBillsMap', {
       maxConcurrency: 2,
-      itemsPath: '$.discoveryResult.bills',
       resultPath: '$.mapResults',
       toleratedFailurePercentage: 10,
+      itemReader: new sfn.S3JsonItemReader({
+        bucket: rawDataBucket,
+        key: 'bill-enrichment/pending-bills.json',
+      }),
     });
 
     distributedMap.itemProcessor(enrichBill);
@@ -551,6 +557,7 @@ export class OrchestrationStack extends cdk.Stack {
 
     billDiscoveryHandler.grantInvoke(this.billEnrichmentStateMachine);
     billEnrichHandler.grantInvoke(this.billEnrichmentStateMachine);
+    rawDataBucket.grantRead(this.billEnrichmentStateMachine);
 
     // =========================================================================
     // Outputs

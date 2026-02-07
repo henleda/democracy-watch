@@ -109,6 +109,7 @@ export class IngestionStack extends cdk.Stack {
       environment: {
         NODE_ENV: config.envName,
         DATABASE_SECRET_ARN: databaseSecretArn,
+        RAW_DATA_BUCKET: rawDataBucket.bucketName,
       },
     });
 
