@@ -41,3 +41,4 @@ coverage/
 .aws-sam/
 .vercel
 .env*.local
+.worktrees/
