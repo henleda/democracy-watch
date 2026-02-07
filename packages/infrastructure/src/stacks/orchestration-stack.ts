@@ -9,6 +9,8 @@ import { EnvironmentConfig } from '../config';
 export interface OrchestrationStackProps extends cdk.StackProps {
   readonly config: EnvironmentConfig;
   readonly ingestCongressHandler: lambda.IFunction;
+  readonly billDiscoveryHandler: lambda.IFunction;
+  readonly billEnrichHandler: lambda.IFunction;
 }
 
 export class OrchestrationStack extends cdk.Stack {
@@ -16,6 +18,7 @@ export class OrchestrationStack extends cdk.Stack {
   public readonly houseVoteStateMachine: sfn.StateMachine;
   public readonly senateVoteStateMachine: sfn.StateMachine;
   public readonly billIngestionStateMachine: sfn.StateMachine;
+  public readonly billEnrichmentStateMachine: sfn.StateMachine;
 
   constructor(scope: Construct, id: string, props: OrchestrationStackProps) {
     super(scope, id, props);
@@ -459,6 +462,97 @@ export class OrchestrationStack extends cdk.Stack {
     ingestCongressHandler.grantInvoke(this.billIngestionStateMachine);
 
     // =========================================================================
+    // Bill Enrichment State Machine (Distributed Map - Per Bill)
+    // =========================================================================
+    const { billDiscoveryHandler, billEnrichHandler } = props;
+
+    // Step 1: Discover bills needing enrichment
+    const discoverBills = new tasks.LambdaInvoke(this, 'DiscoverBills', {
+      lambdaFunction: billDiscoveryHandler,
+      payload: sfn.TaskInput.fromObject({
+        mode: sfn.JsonPath.stringAt('$.mode'),
+        congress: sfn.JsonPath.numberAt('$.congress'),
+      }),
+      resultPath: '$.discoveryResult',
+      resultSelector: {
+        'bills.$': '$.Payload.bills',
+        'totalCount.$': '$.Payload.totalCount',
+      },
+    });
+
+    // Step 2: Process each bill with Distributed Map
+    const enrichBill = new tasks.LambdaInvoke(this, 'EnrichBill', {
+      lambdaFunction: billEnrichHandler,
+      resultPath: '$.enrichResult',
+    });
+
+    // Add retry for transient errors
+    enrichBill.addRetry({
+      errors: [
+        'Lambda.ServiceException',
+        'Lambda.TooManyRequestsException',
+        'States.TaskFailed',
+      ],
+      interval: cdk.Duration.seconds(5),
+      maxAttempts: 3,
+      backoffRate: 2.0,
+    });
+
+    // Add catch for permanent failures (don't stop the whole workflow)
+    const recordFailure = new sfn.Pass(this, 'RecordEnrichFailure', {
+      parameters: {
+        'bill.$': '$$.Map.Item.Value',
+        'error.$': '$.error',
+      },
+    });
+
+    enrichBill.addCatch(recordFailure, {
+      errors: ['States.ALL'],
+      resultPath: '$.error',
+    });
+
+    const distributedMap = new sfn.DistributedMap(this, 'ProcessBillsMap', {
+      maxConcurrency: 2,
+      itemsPath: '$.discoveryResult.bills',
+      resultPath: '$.mapResults',
+      toleratedFailurePercentage: 10,
+    });
+
+    distributedMap.itemProcessor(enrichBill);
+
+    // Final success state
+    const enrichmentSuccess = new sfn.Succeed(this, 'BillEnrichmentComplete', {
+      comment: 'Bill enrichment completed',
+    });
+
+    // Check if any bills to process
+    const hasBillsToProcess = new sfn.Choice(this, 'HasBillsToProcess')
+      .when(
+        sfn.Condition.numberGreaterThan('$.discoveryResult.totalCount', 0),
+        distributedMap
+      )
+      .otherwise(enrichmentSuccess);
+
+    distributedMap.next(enrichmentSuccess);
+
+    const billEnrichmentDefinition = discoverBills.next(hasBillsToProcess);
+
+    this.billEnrichmentStateMachine = new sfn.StateMachine(this, 'BillEnrichmentStateMachine', {
+      stateMachineName: `democracy-watch-bill-enrichment-${config.envName}`,
+      definitionBody: sfn.DefinitionBody.fromChainable(billEnrichmentDefinition),
+      timeout: cdk.Duration.hours(12),
+      tracingEnabled: true,
+      logs: {
+        destination: logGroup,
+        level: sfn.LogLevel.ALL,
+        includeExecutionData: true,
+      },
+    });
+
+    billDiscoveryHandler.grantInvoke(this.billEnrichmentStateMachine);
+    billEnrichHandler.grantInvoke(this.billEnrichmentStateMachine);
+
+    // =========================================================================
     // Outputs
     // =========================================================================
     new cdk.CfnOutput(this, 'FullStateMachineArn', {
@@ -499,6 +593,16 @@ export class OrchestrationStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'BillStateMachineName', {
       value: this.billIngestionStateMachine.stateMachineName,
       exportName: `${config.envName}-BillIngestionStateMachineName`,
+    });
+
+    new cdk.CfnOutput(this, 'BillEnrichmentStateMachineArn', {
+      value: this.billEnrichmentStateMachine.stateMachineArn,
+      exportName: `${config.envName}-BillEnrichmentStateMachineArn`,
+    });
+
+    new cdk.CfnOutput(this, 'BillEnrichmentStateMachineName', {
+      value: this.billEnrichmentStateMachine.stateMachineName,
+      exportName: `${config.envName}-BillEnrichmentStateMachineName`,
     });
   }
 }

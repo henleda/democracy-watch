@@ -84,6 +84,8 @@ const orchestrationStack = new OrchestrationStack(app, `${prefix}-Orchestration`
   env,
   config,
   ingestCongressHandler: ingestionStack.ingestCongressHandler,
+  billDiscoveryHandler: ingestionStack.billDiscoveryHandler,
+  billEnrichHandler: ingestionStack.billEnrichHandler,
   description: 'Step Functions state machine for vote ingestion orchestration',
 });
 orchestrationStack.addDependency(ingestionStack);
