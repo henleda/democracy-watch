@@ -31,28 +31,52 @@ export const handler: Handler<BillDiscoveryEvent, BillDiscoveryResult> = async (
 
     if (mode === 'backfill') {
       // Find all bills that haven't been enriched yet
-      const sql = `
-        SELECT congress, bill_type as type, bill_number as number
-        FROM voting.bills
-        WHERE enriched_at IS NULL
-          AND enrichment_status = 'pending'
-          ${congress ? 'AND congress = $1' : ''}
-        ORDER BY congress DESC, bill_number
-        LIMIT ${limit}
-      `;
-      bills = await query<BillIdentifier>(sql, congress ? [congress] : []);
+      if (congress) {
+        const sql = `
+          SELECT congress, bill_type as type, bill_number as number
+          FROM voting.bills
+          WHERE enriched_at IS NULL
+            AND enrichment_status = 'pending'
+            AND congress = $1
+          ORDER BY congress DESC, bill_number
+          LIMIT $2
+        `;
+        bills = await query<BillIdentifier>(sql, [congress, limit]);
+      } else {
+        const sql = `
+          SELECT congress, bill_type as type, bill_number as number
+          FROM voting.bills
+          WHERE enriched_at IS NULL
+            AND enrichment_status = 'pending'
+          ORDER BY congress DESC, bill_number
+          LIMIT $1
+        `;
+        bills = await query<BillIdentifier>(sql, [limit]);
+      }
     } else {
       // Incremental: find recently updated bills that need enrichment
-      const sql = `
-        SELECT congress, bill_type as type, bill_number as number
-        FROM voting.bills
-        WHERE updated_at > (NOW() - INTERVAL '24 hours')
-          AND (enriched_at IS NULL OR updated_at > enriched_at)
-          ${congress ? 'AND congress = $1' : ''}
-        ORDER BY updated_at DESC
-        LIMIT ${limit}
-      `;
-      bills = await query<BillIdentifier>(sql, congress ? [congress] : []);
+      if (congress) {
+        const sql = `
+          SELECT congress, bill_type as type, bill_number as number
+          FROM voting.bills
+          WHERE updated_at > (NOW() - INTERVAL '24 hours')
+            AND (enriched_at IS NULL OR updated_at > enriched_at)
+            AND congress = $1
+          ORDER BY updated_at DESC
+          LIMIT $2
+        `;
+        bills = await query<BillIdentifier>(sql, [congress, limit]);
+      } else {
+        const sql = `
+          SELECT congress, bill_type as type, bill_number as number
+          FROM voting.bills
+          WHERE updated_at > (NOW() - INTERVAL '24 hours')
+            AND (enriched_at IS NULL OR updated_at > enriched_at)
+          ORDER BY updated_at DESC
+          LIMIT $1
+        `;
+        bills = await query<BillIdentifier>(sql, [limit]);
+      }
     }
 
     logger.info({ mode, congress, count: bills.length }, 'Bill discovery completed');
