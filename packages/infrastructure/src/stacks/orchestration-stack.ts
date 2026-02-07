@@ -514,9 +514,10 @@ export class OrchestrationStack extends cdk.Stack {
 
     // Distributed Map reads bill items from S3 JSON file
     // Using a fixed key since CDK's S3JsonItemReader doesn't support dynamic keys
+    // Discard results to avoid 256KB payload limit (enrichment saves directly to DB)
     const distributedMap = new sfn.DistributedMap(this, 'ProcessBillsMap', {
       maxConcurrency: 2,
-      resultPath: '$.mapResults',
+      resultPath: sfn.JsonPath.DISCARD,
       toleratedFailurePercentage: 10,
       itemReader: new sfn.S3JsonItemReader({
         bucket: rawDataBucket,
