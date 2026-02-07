@@ -92,7 +92,8 @@ export class IngestionStack extends cdk.Stack {
     });
 
     // Bill Discovery Lambda (for Step Functions)
-    const billDiscoveryHandler = new lambda.Function(this, 'BillDiscoveryHandler', {
+    // Note: No DLQ/retry - Step Functions handles retries with exponential backoff
+    this.billDiscoveryHandler = new lambda.Function(this, 'BillDiscoveryHandler', {
       functionName: `democracy-watch-bill-discovery-${config.envName}`,
       runtime: lambda.Runtime.NODEJS_20_X,
       handler: 'bill-discovery.handler',
@@ -112,7 +113,8 @@ export class IngestionStack extends cdk.Stack {
     });
 
     // Bill Enrichment Lambda (for Step Functions - per bill)
-    const billEnrichHandler = new lambda.Function(this, 'BillEnrichHandler', {
+    // Note: No DLQ/retry - Step Functions handles retries with exponential backoff
+    this.billEnrichHandler = new lambda.Function(this, 'BillEnrichHandler', {
       functionName: `democracy-watch-bill-enrich-${config.envName}`,
       runtime: lambda.Runtime.NODEJS_20_X,
       handler: 'bill-enrich.handler',
@@ -131,9 +133,6 @@ export class IngestionStack extends cdk.Stack {
         CONGRESS_API_KEY_ARN: congressApiKeySecret.secretArn,
       },
     });
-
-    this.billDiscoveryHandler = billDiscoveryHandler;
-    this.billEnrichHandler = billEnrichHandler;
 
     // EventBridge rule - run every 4 hours
     const schedule = new events.Rule(this, 'CongressIngestionSchedule', {
