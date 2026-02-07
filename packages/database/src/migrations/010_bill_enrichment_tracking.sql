@@ -6,10 +6,19 @@ ALTER TABLE voting.bills
 ADD COLUMN IF NOT EXISTS enriched_at TIMESTAMPTZ,
 ADD COLUMN IF NOT EXISTS enrichment_status TEXT DEFAULT 'pending';
 
--- Add check constraint for valid status values
-ALTER TABLE voting.bills
-ADD CONSTRAINT chk_enrichment_status
-CHECK (enrichment_status IN ('pending', 'complete', 'not_found', 'partial'));
+-- Add check constraint for valid status values (idempotent)
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'chk_enrichment_status'
+        AND conrelid = 'voting.bills'::regclass
+    ) THEN
+        ALTER TABLE voting.bills
+        ADD CONSTRAINT chk_enrichment_status
+        CHECK (enrichment_status IN ('pending', 'complete', 'not_found', 'partial'));
+    END IF;
+END $$;
 
 -- Index for backfill discovery (fast lookup of unenriched bills)
 CREATE INDEX IF NOT EXISTS idx_bills_enrichment_pending
