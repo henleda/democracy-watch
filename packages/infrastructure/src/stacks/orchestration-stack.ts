@@ -4,6 +4,8 @@ import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
 import * as tasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as events from 'aws-cdk-lib/aws-events';
+import * as targets from 'aws-cdk-lib/aws-events-targets';
 import { Construct } from 'constructs';
 import { EnvironmentConfig } from '../config';
 
@@ -559,6 +561,25 @@ export class OrchestrationStack extends cdk.Stack {
     billDiscoveryHandler.grantInvoke(this.billEnrichmentStateMachine);
     billEnrichHandler.grantInvoke(this.billEnrichmentStateMachine);
     rawDataBucket.grantRead(this.billEnrichmentStateMachine);
+
+    // =========================================================================
+    // EventBridge Schedule - Daily Bill Enrichment
+    // =========================================================================
+    // Run daily at 6 AM UTC (1 AM EST / 12 AM CST) to enrich any new/updated bills
+    const billEnrichmentSchedule = new events.Rule(this, 'BillEnrichmentSchedule', {
+      ruleName: `democracy-watch-bill-enrichment-${config.envName}`,
+      description: 'Daily bill enrichment for new and updated bills',
+      schedule: events.Schedule.cron({ hour: '6', minute: '0' }),
+      enabled: config.envName === 'prod', // Only enabled in prod
+    });
+
+    billEnrichmentSchedule.addTarget(
+      new targets.SfnStateMachine(this.billEnrichmentStateMachine, {
+        input: events.RuleTargetInput.fromObject({
+          mode: 'incremental',
+        }),
+      })
+    );
 
     // =========================================================================
     // Outputs
