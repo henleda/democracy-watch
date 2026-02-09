@@ -190,6 +190,7 @@ export class MemberService {
             districts = [{
               state_code: ciceroResult.stateCode,
               district_number: ciceroResult.districtNumber,
+              district_id: `${ciceroResult.stateCode}-${ciceroResult.districtNumber}`,
               state_name: stateInfo.name,
             }];
 
@@ -217,7 +218,7 @@ export class MemberService {
       districts.map(async (d) => {
         const rep = await this.getHouseRep(stateCode, d.district_number);
         return {
-          districtId: `${stateCode}-${d.district_number}`,
+          districtId: d.district_id,
           member: rep,
         };
       })
@@ -292,14 +293,18 @@ export class MemberService {
   private async lookupDistrictsFromDb(zipCode: string): Promise<Array<{
     state_code: string;
     district_number: string;
+    district_id: string;
     state_name: string;
   }>> {
     const districtQuery = `
       SELECT
         zd.state_code,
-        zd.district_number,
+        CASE WHEN zd.is_at_large THEN 'AL'
+             ELSE LPAD(zd.district_number::text, 2, '0')
+        END as district_number,
+        zd.district_id,
         s.name as state_name
-      FROM public.zip_districts zd
+      FROM members.zip_to_districts zd
       JOIN public.states s ON s.code = zd.state_code
       WHERE zd.zip_code = $1
       ORDER BY zd.district_number
@@ -308,6 +313,7 @@ export class MemberService {
     return query<{
       state_code: string;
       district_number: string;
+      district_id: string;
       state_name: string;
     }>(districtQuery, [zipCode]);
   }
