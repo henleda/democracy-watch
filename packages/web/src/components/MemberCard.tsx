@@ -3,9 +3,10 @@ import type { MemberListItem } from '@/lib/api';
 
 interface MemberCardProps {
   member: MemberListItem;
+  badge?: string;
 }
 
-export function MemberCard({ member }: MemberCardProps) {
+export function MemberCard({ member, badge }: MemberCardProps) {
   const partyClass =
     member.party === 'Republican'
       ? 'party-badge-republican'
@@ -44,6 +45,11 @@ export function MemberCard({ member }: MemberCardProps) {
           {chamberLabel} &bull; {member.stateCode}
         </p>
         <span className={partyClass}>{member.party}</span>
+        {badge && (
+          <span className="ml-2 inline-block rounded bg-gray-100 px-2 py-0.5 text-xs font-medium text-gray-700">
+            {badge}
+          </span>
+        )}
       </div>
     </Link>
   );

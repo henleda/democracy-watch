@@ -29,6 +29,15 @@ export async function handler(
       return await listMembers(queryStringParameters || {});
     }
 
+    // GET /members/by-zip/{zipCode}/confirm
+    if (resource === '/members/by-zip/{zipCode}/confirm' && event.httpMethod === 'GET') {
+      const zipCode = pathParameters?.zipCode;
+      if (!zipCode) {
+        return createErrorResponse(400, 'BAD_REQUEST', 'Zip code is required');
+      }
+      return await confirmRepresentative(zipCode, queryStringParameters || {});
+    }
+
     // GET /members/by-zip/{zipCode}
     if (resource === '/members/by-zip/{zipCode}' && event.httpMethod === 'GET') {
       const zipCode = pathParameters?.zipCode;
@@ -98,6 +107,27 @@ async function getMembersByZip(zipCode: string): Promise<APIGatewayProxyResult> 
   if (!result) {
     return createErrorResponse(404, 'NOT_FOUND', 'No representatives found for this zip code');
   }
+  return createResponse(200, { data: result });
+}
+
+async function confirmRepresentative(
+  zipCode: string,
+  params: Record<string, string | undefined>
+): Promise<APIGatewayProxyResult> {
+  if (!/^\d{5}$/.test(zipCode)) {
+    return createErrorResponse(400, 'BAD_REQUEST', 'Invalid zip code format');
+  }
+
+  const { address, city, state } = params;
+  if (!address || !city || !state) {
+    return createErrorResponse(400, 'BAD_REQUEST', 'address, city, and state query parameters are required');
+  }
+
+  const result = await memberService.confirmByAddress(zipCode, address, city, state);
+  if (!result) {
+    return createErrorResponse(404, 'NOT_FOUND', 'Could not determine district for this address');
+  }
+
   return createResponse(200, { data: result });
 }
 

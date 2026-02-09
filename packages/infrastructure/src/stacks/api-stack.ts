@@ -13,6 +13,7 @@ export interface ApiStackProps extends cdk.StackProps {
   readonly lambdaSecurityGroup: ec2.ISecurityGroup;
   readonly databaseSecretArn: string;
   readonly ciceroApiKeySecret: secretsmanager.ISecret;
+  readonly googleCivicApiKeySecret: secretsmanager.ISecret;
 }
 
 export class ApiStack extends cdk.Stack {
@@ -22,7 +23,7 @@ export class ApiStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ApiStackProps) {
     super(scope, id, props);
 
-    const { config, vpc, lambdaSecurityGroup, databaseSecretArn, ciceroApiKeySecret } = props;
+    const { config, vpc, lambdaSecurityGroup, databaseSecretArn, ciceroApiKeySecret, googleCivicApiKeySecret } = props;
 
     // Lambda execution role with database access
     const lambdaRole = new iam.Role(this, 'ApiLambdaRole', {
@@ -36,7 +37,7 @@ export class ApiStack extends cdk.Stack {
     lambdaRole.addToPolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: ['secretsmanager:GetSecretValue'],
-      resources: [databaseSecretArn, ciceroApiKeySecret.secretArn],
+      resources: [databaseSecretArn, ciceroApiKeySecret.secretArn, googleCivicApiKeySecret.secretArn],
     }));
 
     // Members API Lambda handler
@@ -57,6 +58,7 @@ export class ApiStack extends cdk.Stack {
         NODE_ENV: config.envName,
         DATABASE_SECRET_ARN: databaseSecretArn,
         CICERO_API_KEY_ARN: ciceroApiKeySecret.secretArn,
+        GOOGLE_CIVIC_API_KEY_ARN: googleCivicApiKeySecret.secretArn,
       },
     });
 
@@ -114,6 +116,10 @@ export class ApiStack extends cdk.Stack {
     const byZip = members.addResource('by-zip');
     const byZipCode = byZip.addResource('{zipCode}');
     byZipCode.addMethod('GET', membersIntegration);
+
+    // GET /members/by-zip/{zipCode}/confirm - confirm district by address
+    const byZipConfirm = byZipCode.addResource('confirm');
+    byZipConfirm.addMethod('GET', membersIntegration);
 
     // Outputs
     new cdk.CfnOutput(this, 'ApiEndpoint', {

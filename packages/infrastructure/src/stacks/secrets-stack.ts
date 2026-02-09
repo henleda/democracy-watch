@@ -12,6 +12,7 @@ export class SecretsStack extends cdk.Stack {
   public readonly fecApiKeySecret: secretsmanager.ISecret;
   public readonly openSecretsApiKeySecret: secretsmanager.ISecret;
   public readonly ciceroApiKeySecret: secretsmanager.ISecret;
+  public readonly googleCivicApiKeySecret: secretsmanager.ISecret;
 
   constructor(scope: Construct, id: string, props: SecretsStackProps) {
     super(scope, id, props);
@@ -42,6 +43,12 @@ export class SecretsStack extends cdk.Stack {
       description: 'API key for Cicero Data ZIP-to-district lookups',
     });
 
+    // Google Civic Information API key (for address-based district confirmation)
+    this.googleCivicApiKeySecret = new secretsmanager.Secret(this, 'GoogleCivicApiKey', {
+      secretName: `democracy-watch/${config.envName}/google-civic-api-key`,
+      description: 'API key for Google Civic Information API (address district lookup)',
+    });
+
     // Outputs
     new cdk.CfnOutput(this, 'CongressApiKeyArn', {
       value: this.congressApiKeySecret.secretArn,
@@ -61,6 +68,11 @@ export class SecretsStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'CiceroApiKeyArn', {
       value: this.ciceroApiKeySecret.secretArn,
       exportName: `${config.envName}-CiceroApiKeyArn`,
+    });
+
+    new cdk.CfnOutput(this, 'GoogleCivicApiKeyArn', {
+      value: this.googleCivicApiKeySecret.secretArn,
+      exportName: `${config.envName}-GoogleCivicApiKeyArn`,
     });
   }
 }
