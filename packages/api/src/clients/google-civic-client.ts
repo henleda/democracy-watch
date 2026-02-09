@@ -2,7 +2,7 @@ import { createLogger, getApiKey } from '@democracy-watch/shared';
 
 const logger = createLogger('google-civic-client');
 
-const CIVIC_API_URL = 'https://www.googleapis.com/civicinfo/v2/representatives';
+const CIVIC_API_URL = 'https://www.googleapis.com/civicinfo/v2/divisionsByAddress';
 
 export interface CivicDistrictResult {
   stateCode: string;
@@ -48,7 +48,6 @@ export class GoogleCivicClient {
     const url = new URL(CIVIC_API_URL);
     url.searchParams.set('address', fullAddress);
     url.searchParams.set('key', this.apiKey);
-    url.searchParams.set('roles', 'legislatorLowerBody');
 
     logger.debug({ fullAddress }, 'Querying Google Civic API');
 
