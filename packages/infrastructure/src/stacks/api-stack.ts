@@ -115,6 +115,10 @@ export class ApiStack extends cdk.Stack {
     const byZipCode = byZip.addResource('{zipCode}');
     byZipCode.addMethod('GET', membersIntegration);
 
+    // GET /members/by-zip/{zipCode}/confirm - confirm district by address
+    const byZipConfirm = byZipCode.addResource('confirm');
+    byZipConfirm.addMethod('GET', membersIntegration);
+
     // Outputs
     new cdk.CfnOutput(this, 'ApiEndpoint', {
       value: this.api.url,

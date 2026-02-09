@@ -1,5 +1,6 @@
 import { query, queryOne, createLogger } from '@democracy-watch/shared';
 import { CiceroClient } from '../clients/cicero-client';
+import { GoogleCivicClient } from '../clients/google-civic-client';
 import {
   Member,
   MemberListItem,
@@ -15,11 +16,21 @@ export interface ZipCodeResult {
     code: string;
     name: string;
   };
-  district?: string;
-  representatives: Array<{
-    chamber: 'house' | 'senate';
-    member: MemberListItem;
-  }>;
+  senators: MemberListItem[];
+  representatives: {
+    confirmed: boolean;
+    count: number;
+    districts: Array<{ districtId: string; member: MemberListItem }>;
+    message?: string;
+  };
+}
+
+export interface ConfirmResult {
+  confirmed: boolean;
+  addressUsed: string;
+  districtId: string;
+  senators: MemberListItem[];
+  representative: MemberListItem | null;
 }
 
 const logger = createLogger('member-service');
@@ -158,10 +169,10 @@ export class MemberService {
 
   async getByZipCode(zipCode: string): Promise<ZipCodeResult | null> {
     // Step 1: Try database lookup (cached ZIPs from previous lookups or seed data)
-    let district = await this.lookupDistrictFromDb(zipCode);
+    let districts = await this.lookupDistrictsFromDb(zipCode);
 
     // Step 2: If not found in database, try Cicero API fallback
-    if (!district) {
+    if (districts.length === 0) {
       const cicero = await this.getCiceroClient();
 
       if (cicero) {
@@ -170,20 +181,18 @@ export class MemberService {
         const ciceroResult = await cicero.getDistrictByZip(zipCode);
 
         if (ciceroResult) {
-          // Get state name from database
           const stateInfo = await queryOne<{ name: string }>(
             'SELECT name FROM public.states WHERE code = $1',
             [ciceroResult.stateCode]
           );
 
           if (stateInfo) {
-            district = {
+            districts = [{
               state_code: ciceroResult.stateCode,
               district_number: ciceroResult.districtNumber,
               state_name: stateInfo.name,
-            };
+            }];
 
-            // Cache the result for future lookups to minimize API calls
             await cicero.cacheResult(zipCode, ciceroResult);
           }
         }
@@ -192,33 +201,99 @@ export class MemberService {
       }
     }
 
-    if (!district) {
+    if (districts.length === 0) {
       logger.debug({ zipCode }, 'No district found for ZIP code');
       return null;
     }
 
-    // Step 3: Get representatives for this district
-    const representatives = await this.getRepresentativesForDistrict(
-      district.state_code,
-      district.district_number
+    const stateCode = districts[0].state_code;
+    const stateName = districts[0].state_name;
+
+    // Step 3: Get senators (same for all districts in a state)
+    const senators = await this.getSenators(stateCode);
+
+    // Step 4: Get house rep for each district
+    const houseDistricts = await Promise.all(
+      districts.map(async (d) => {
+        const rep = await this.getHouseRep(stateCode, d.district_number);
+        return {
+          districtId: `${stateCode}-${d.district_number}`,
+          member: rep,
+        };
+      })
     );
+
+    // Filter out districts where we couldn't find the rep in our DB
+    const validDistricts = houseDistricts.filter(
+      (d): d is { districtId: string; member: MemberListItem } => d.member !== null
+    );
+
+    const confirmed = districts.length === 1;
 
     return {
       zipCode,
-      state: {
-        code: district.state_code,
-        name: district.state_name,
+      state: { code: stateCode, name: stateName },
+      senators,
+      representatives: {
+        confirmed,
+        count: validDistricts.length,
+        districts: validDistricts,
+        message: confirmed
+          ? undefined
+          : `This ZIP code spans ${districts.length} congressional districts. Enter your address below for an exact match.`,
       },
-      district: district.district_number || undefined,
-      representatives,
     };
   }
 
-  private async lookupDistrictFromDb(zipCode: string): Promise<{
+  private googleCivicClient: GoogleCivicClient | null | undefined = undefined;
+  private googleCivicClientPromise: Promise<GoogleCivicClient | null> | null = null;
+
+  private async getGoogleCivicClient(): Promise<GoogleCivicClient | null> {
+    if (this.googleCivicClient !== undefined) {
+      return this.googleCivicClient;
+    }
+    if (!this.googleCivicClientPromise) {
+      this.googleCivicClientPromise = GoogleCivicClient.create().then((client) => {
+        this.googleCivicClient = client;
+        return client;
+      });
+    }
+    return this.googleCivicClientPromise;
+  }
+
+  async confirmByAddress(
+    zipCode: string,
+    address: string,
+    city: string,
+    state: string
+  ): Promise<ConfirmResult | null> {
+    const civic = await this.getGoogleCivicClient();
+    if (!civic) {
+      logger.warn('Google Civic client not available for address confirmation');
+      return null;
+    }
+
+    const result = await civic.getDistrictByAddress(address, city, state, zipCode);
+    if (!result) return null;
+
+    const senators = await this.getSenators(result.stateCode);
+    const representative = await this.getHouseRep(result.stateCode, result.districtNumber);
+    const districtId = `${result.stateCode}-${result.districtNumber}`;
+
+    return {
+      confirmed: true,
+      addressUsed: `${address}, ${city}, ${state} ${zipCode}`,
+      districtId,
+      senators,
+      representative,
+    };
+  }
+
+  private async lookupDistrictsFromDb(zipCode: string): Promise<Array<{
     state_code: string;
-    district_number: string | null;
+    district_number: string;
     state_name: string;
-  } | null> {
+  }>> {
     const districtQuery = `
       SELECT
         zd.state_code,
@@ -227,34 +302,17 @@ export class MemberService {
       FROM public.zip_districts zd
       JOIN public.states s ON s.code = zd.state_code
       WHERE zd.zip_code = $1
-      LIMIT 1
+      ORDER BY zd.district_number
     `;
 
-    return queryOne<{
+    return query<{
       state_code: string;
-      district_number: string | null;
+      district_number: string;
       state_name: string;
     }>(districtQuery, [zipCode]);
   }
 
-  private async getRepresentativesForDistrict(
-    stateCode: string,
-    districtNumber: string | null
-  ): Promise<ZipCodeResult['representatives']> {
-    const membersQuery = `
-      SELECT
-        id, bioguide_id, full_name, party, state_code, chamber, district,
-        is_active, deviation_score, party_alignment_score
-      FROM members.members
-      WHERE state_code = $1
-        AND is_active = TRUE
-        AND (
-          chamber = 'senate'
-          OR (chamber = 'house' AND district = $2)
-        )
-      ORDER BY chamber DESC, full_name
-    `;
-
+  private async getSenators(stateCode: string): Promise<MemberListItem[]> {
     const rows = await query<{
       id: string;
       bioguide_id: string;
@@ -266,23 +324,67 @@ export class MemberService {
       is_active: boolean;
       deviation_score: number | null;
       party_alignment_score: number | null;
-    }>(membersQuery, [stateCode, districtNumber]);
+    }>(`
+      SELECT id, bioguide_id, full_name, party, state_code, chamber, district,
+             is_active, deviation_score, party_alignment_score
+      FROM members.members
+      WHERE state_code = $1 AND chamber = 'senate' AND is_active = TRUE
+      ORDER BY full_name
+    `, [stateCode]);
 
-    return rows.map((row) => ({
+    return rows.map((row) => this.mapRowToMemberListItem(row));
+  }
+
+  private async getHouseRep(
+    stateCode: string,
+    districtNumber: string | null
+  ): Promise<MemberListItem | null> {
+    const row = await queryOne<{
+      id: string;
+      bioguide_id: string;
+      full_name: string;
+      party: string;
+      state_code: string;
+      chamber: string;
+      district: string | null;
+      is_active: boolean;
+      deviation_score: number | null;
+      party_alignment_score: number | null;
+    }>(`
+      SELECT id, bioguide_id, full_name, party, state_code, chamber, district,
+             is_active, deviation_score, party_alignment_score
+      FROM members.members
+      WHERE state_code = $1 AND chamber = 'house' AND district = $2 AND is_active = TRUE
+      LIMIT 1
+    `, [stateCode, districtNumber]);
+
+    return row ? this.mapRowToMemberListItem(row) : null;
+  }
+
+  private mapRowToMemberListItem(row: {
+    id: string;
+    bioguide_id: string;
+    full_name: string;
+    party: string;
+    state_code: string;
+    chamber: string;
+    district: string | null;
+    is_active: boolean;
+    deviation_score: number | null;
+    party_alignment_score: number | null;
+  }): MemberListItem {
+    return {
+      id: row.id,
+      bioguideId: row.bioguide_id,
+      fullName: row.full_name,
+      party: row.party as 'Republican' | 'Democrat' | 'Independent',
+      stateCode: row.state_code,
       chamber: row.chamber as 'house' | 'senate',
-      member: {
-        id: row.id,
-        bioguideId: row.bioguide_id,
-        fullName: row.full_name,
-        party: row.party as 'Republican' | 'Democrat' | 'Independent',
-        stateCode: row.state_code,
-        chamber: row.chamber as 'house' | 'senate',
-        district: row.district || undefined,
-        isActive: row.is_active,
-        deviationScore: row.deviation_score || undefined,
-        partyAlignmentScore: row.party_alignment_score || undefined,
-      },
-    }));
+      district: row.district || undefined,
+      isActive: row.is_active,
+      deviationScore: row.deviation_score || undefined,
+      partyAlignmentScore: row.party_alignment_score || undefined,
+    };
   }
 
   async getVotes(
