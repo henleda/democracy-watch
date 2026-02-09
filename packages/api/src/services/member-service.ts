@@ -345,6 +345,9 @@ export class MemberService {
     stateCode: string,
     districtNumber: string | null
   ): Promise<MemberListItem | null> {
+    // At-large districts are stored as '0' in members table but may come in as 'AL'
+    const dbDistrict = districtNumber === 'AL' ? '0' : districtNumber;
+
     const row = await queryOne<{
       id: string;
       bioguide_id: string;
@@ -362,7 +365,7 @@ export class MemberService {
       FROM members.members
       WHERE state_code = $1 AND chamber = 'house' AND district = $2 AND is_active = TRUE
       LIMIT 1
-    `, [stateCode, districtNumber]);
+    `, [stateCode, dbDistrict]);
 
     return row ? this.mapRowToMemberListItem(row) : null;
   }
