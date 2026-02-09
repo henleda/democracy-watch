@@ -1,6 +1,5 @@
 import { getMembersByZip } from '@/lib/api';
 import { MemberCard } from '@/components/MemberCard';
-import { AddressConfirmForm } from '@/components/AddressConfirmForm';
 import Link from 'next/link';
 
 interface PageProps {
@@ -21,10 +20,7 @@ export default async function ZipResultsPage({ params }: PageProps) {
     const response = await getMembersByZip(zipCode);
     const result = response.data;
 
-    const hasSenators = result.senators.length > 0;
-    const hasReps = result.representatives.districts.length > 0;
-
-    if (!hasSenators && !hasReps) {
+    if (!result || !result.representatives || result.representatives.length === 0) {
       return (
         <div className="container mx-auto px-4 py-12">
           <h1 className="text-2xl font-bold mb-4">
@@ -37,6 +33,7 @@ export default async function ZipResultsPage({ params }: PageProps) {
           <ul className="list-disc list-inside text-gray-600 mb-8">
             <li>The ZIP code is invalid</li>
             <li>Our database is still being populated</li>
+            <li>This ZIP code covers multiple districts</li>
           </ul>
           <Link href="/" className="btn-primary">
             Try Another ZIP Code
@@ -44,6 +41,9 @@ export default async function ZipResultsPage({ params }: PageProps) {
         </div>
       );
     }
+
+    const senators = result.representatives.filter((r) => r.chamber === 'senate');
+    const houseReps = result.representatives.filter((r) => r.chamber === 'house');
 
     return (
       <div className="container mx-auto px-4 py-12">
@@ -58,66 +58,34 @@ export default async function ZipResultsPage({ params }: PageProps) {
         </h1>
         <p className="text-gray-600 mb-8">
           ZIP code {result.zipCode} &bull; {result.state.name}
+          {result.district && result.district !== 'AL' && ` \u2022 District ${result.district}`}
         </p>
 
-        {/* Senators */}
-        {hasSenators && (
+        {senators.length > 0 && (
           <section className="mb-8">
             <h2 className="text-xl font-semibold mb-4">
-              Senators ({result.senators.length})
+              Senators ({senators.length})
             </h2>
             <div className="grid md:grid-cols-2 gap-4">
-              {result.senators.map((senator) => (
-                <MemberCard key={senator.id} member={senator} />
+              {senators.map((rep) => (
+                <MemberCard key={rep.member.id} member={rep.member} />
               ))}
             </div>
           </section>
         )}
 
-        {/* House Representatives */}
-        {hasReps && result.representatives.confirmed ? (
+        {houseReps.length > 0 && (
           <section>
             <h2 className="text-xl font-semibold mb-4">
-              Your Representative
+              House Representative{houseReps.length > 1 ? 's' : ''} ({houseReps.length})
             </h2>
             <div className="grid md:grid-cols-2 gap-4">
-              {result.representatives.districts.map((d) => (
-                <MemberCard
-                  key={d.member.id}
-                  member={d.member}
-                  badge={d.districtId}
-                />
+              {houseReps.map((rep) => (
+                <MemberCard key={rep.member.id} member={rep.member} />
               ))}
             </div>
           </section>
-        ) : hasReps ? (
-          <section>
-            <h2 className="text-xl font-semibold mb-4">
-              Possible Representatives ({result.representatives.count})
-            </h2>
-
-            {result.representatives.message && (
-              <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-                {result.representatives.message}
-              </div>
-            )}
-
-            <div className="grid md:grid-cols-2 gap-4">
-              {result.representatives.districts.map((d) => (
-                <MemberCard
-                  key={d.member.id}
-                  member={d.member}
-                  badge={d.districtId}
-                />
-              ))}
-            </div>
-
-            <AddressConfirmForm
-              zipCode={result.zipCode}
-              stateCode={result.state.code}
-            />
-          </section>
-        ) : null}
+        )}
       </div>
     );
   } catch (error) {
