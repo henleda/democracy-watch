@@ -38,6 +38,15 @@ export async function handler(
       return await getMembersByZip(zipCode);
     }
 
+    // GET /members/by-zip/{zipCode}/confirm?address=...&city=...&state=...
+    if (resource === '/members/by-zip/{zipCode}/confirm' && event.httpMethod === 'GET') {
+      const zipCode = pathParameters?.zipCode;
+      if (!zipCode) {
+        return createErrorResponse(400, 'BAD_REQUEST', 'Zip code is required');
+      }
+      return await confirmRepresentative(zipCode, queryStringParameters || {});
+    }
+
     // GET /members/{memberId}
     if (resource === '/members/{memberId}' && event.httpMethod === 'GET') {
       const memberId = pathParameters?.memberId;
@@ -91,13 +100,43 @@ async function getMember(memberId: string): Promise<APIGatewayProxyResult> {
 
 async function getMembersByZip(zipCode: string): Promise<APIGatewayProxyResult> {
   if (!/^\d{5}$/.test(zipCode)) {
-    return createErrorResponse(400, 'BAD_REQUEST', 'Invalid zip code format');
+    return createErrorResponse(400, 'BAD_REQUEST', 'ZIP code must be exactly 5 digits');
   }
 
   const result = await memberService.getByZipCode(zipCode);
   if (!result) {
-    return createErrorResponse(404, 'NOT_FOUND', 'No representatives found for this zip code');
+    return createErrorResponse(
+      404,
+      'NOT_FOUND',
+      `No representatives found for ZIP code ${zipCode}. This may be an invalid or non-residential ZIP code.`
+    );
   }
+  return createResponse(200, { data: result });
+}
+
+async function confirmRepresentative(
+  zipCode: string,
+  params: Record<string, string | undefined>
+): Promise<APIGatewayProxyResult> {
+  const { address, city, state } = params;
+
+  if (!address || !city || !state) {
+    return createErrorResponse(
+      400,
+      'BAD_REQUEST',
+      'Missing required parameters: address, city, state'
+    );
+  }
+
+  const result = await memberService.confirmByAddress(address, city, state, zipCode);
+  if (!result) {
+    return createErrorResponse(
+      502,
+      'GEOCODING_FAILED',
+      'Unable to confirm district for this address. Please check the address and try again.'
+    );
+  }
+
   return createResponse(200, { data: result });
 }
 
