@@ -157,6 +157,10 @@ export class ApiStack extends cdk.Stack {
     const byZipCode = byZip.addResource('{zipCode}');
     byZipCode.addMethod('GET', membersIntegration);
 
+    // GET /members/by-zip/{zipCode}/confirm - confirm district by address
+    const byZipConfirm = byZipCode.addResource('confirm');
+    byZipConfirm.addMethod('GET', membersIntegration);
+
     // Bills API routes
     const billsIntegration = new apigateway.LambdaIntegration(this.billsHandler, {
       requestTemplates: { 'application/json': '{ "statusCode": "200" }' },
