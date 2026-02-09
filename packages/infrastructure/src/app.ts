@@ -57,6 +57,7 @@ const apiStack = new ApiStack(app, `${prefix}-Api`, {
   lambdaSecurityGroup: networkStack.lambdaSecurityGroup,
   databaseSecretArn: databaseStack.clusterSecretArn,
   ciceroApiKeySecret: secretsStack.ciceroApiKeySecret,
+  googleCivicApiKeySecret: secretsStack.googleCivicApiKeySecret,
   description: 'REST API Gateway and Lambda handlers',
 });
 apiStack.addDependency(networkStack);
