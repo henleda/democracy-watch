@@ -59,11 +59,21 @@ export interface ZipCodeResult {
     code: string;
     name: string;
   };
-  district?: string;
-  representatives: Array<{
-    chamber: 'house' | 'senate';
-    member: MemberListItem;
-  }>;
+  senators: MemberListItem[];
+  representatives: {
+    confirmed: boolean;
+    count: number;
+    districts: Array<{ districtId: string; member: MemberListItem }>;
+    message?: string;
+  };
+}
+
+export interface ConfirmResult {
+  confirmed: boolean;
+  addressUsed: string;
+  districtId: string;
+  senators: MemberListItem[];
+  representative: MemberListItem | null;
 }
 
 export interface Vote {
@@ -94,6 +104,19 @@ export async function getMembersByZip(
   zipCode: string
 ): Promise<ApiResponse<ZipCodeResult>> {
   return fetchApi(`/v1/members/by-zip/${zipCode}`);
+}
+
+export async function confirmRepresentative(
+  zipCode: string,
+  address: string,
+  city: string,
+  state: string
+): Promise<ApiResponse<ConfirmResult>> {
+  const params = new URLSearchParams({ address, city, state });
+  const apiBase = getApiBase();
+  const res = await fetch(`${apiBase}/v1/members/by-zip/${zipCode}/confirm?${params}`);
+  if (!res.ok) throw new Error(`API error: ${res.status}`);
+  return res.json();
 }
 
 export async function getMembers(params?: {
