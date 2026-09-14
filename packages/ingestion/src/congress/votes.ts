@@ -123,10 +123,16 @@ async function ingestChamberVotes(
     const votes = response.houseRollCallVotes || response.votes || [];
 
     let processedCount = 0;
+    // Items consumed from THIS page, incremented once per item regardless of which
+    // branch handles it (inserted, skipped, fell back to list data, or errored).
+    // nextOffset must advance by this, not by votes.length -- advancing by a full
+    // page after breaking early at maxRollCalls silently skips the remainder.
+    let consumedFromPage = 0;
     for (const vote of votes) {
+      consumedFromPage++;
       try {
         // Check if roll call already exists (with member votes)
-        const exists = await rollCallExists(congress, chamber, vote.rollCallNumber);
+        const exists = await rollCallExists(congress, chamber, vote.sessionNumber || 1, vote.rollCallNumber);
 
         if (exists && mode === 'incremental') {
           continue; // Skip existing votes in incremental mode
@@ -220,7 +226,7 @@ async function ingestChamberVotes(
     if (hitLimit && moreFromApi) {
       // We stopped early due to limit, more data available
       result.hasMore = true;
-      result.nextOffset = offset + votes.length;
+      result.nextOffset = offset + consumedFromPage;
     } else {
       hasMore = moreFromApi;
       offset += limit;
@@ -233,13 +239,18 @@ async function ingestChamberVotes(
 async function rollCallExists(
   congress: number,
   chamber: string,
+  session: number,
   rollCallNumber: number
 ): Promise<boolean> {
+  // session is part of the natural key -- see 004_voting_schema.sql:
+  // UNIQUE(congress, chamber, session, roll_call_number). Omitting it makes
+  // session 2's roll call N look like it already exists because session 1's
+  // roll call N does, so incremental mode silently skips an entire session.
   const sql = `
     SELECT 1 FROM voting.roll_calls
-    WHERE congress = $1 AND chamber = $2 AND roll_call_number = $3
+    WHERE congress = $1 AND chamber = $2 AND session = $3 AND roll_call_number = $4
   `;
-  const result = await queryOne(sql, [congress, chamber, rollCallNumber]);
+  const result = await queryOne(sql, [congress, chamber, session, rollCallNumber]);
   return result !== null;
 }
 
@@ -707,7 +718,7 @@ async function ingestSenateVotes(
   while (consecutiveNotFound < MAX_CONSECUTIVE_NOT_FOUND && result.rollCallsProcessed < maxRollCalls) {
     try {
       // Check if roll call already exists
-      const exists = await rollCallExists(congress, 'senate', rollCallNumber);
+      const exists = await rollCallExists(congress, 'senate', session, rollCallNumber);
 
       if (exists && mode === 'incremental') {
         rollCallNumber++;
