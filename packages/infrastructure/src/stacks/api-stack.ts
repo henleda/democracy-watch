@@ -21,6 +21,9 @@ export class ApiStack extends cdk.Stack {
   public readonly membersHandler: lambda.Function;
   public readonly billsHandler: lambda.Function;
   public readonly statsHandler: lambda.Function;
+  public readonly rankingsHandler: lambda.Function;
+  public readonly financeHandler: lambda.Function;
+  public readonly promisesHandler: lambda.Function;
 
   constructor(scope: Construct, id: string, props: ApiStackProps) {
     super(scope, id, props);
@@ -104,6 +107,66 @@ export class ApiStack extends cdk.Stack {
       },
     });
 
+    // Rankings API Lambda handler
+    this.rankingsHandler = new lambda.Function(this, 'RankingsHandler', {
+      functionName: `democracy-watch-rankings-${config.envName}`,
+      runtime: lambda.Runtime.NODEJS_20_X,
+      handler: 'rankings.handler',
+      code: lambda.Code.fromAsset('../api/dist', {
+        exclude: ['*.ts', '*.map'],
+      }),
+      memorySize: 512,
+      timeout: cdk.Duration.seconds(30),
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      securityGroups: [lambdaSecurityGroup],
+      role: lambdaRole,
+      environment: {
+        NODE_ENV: config.envName,
+        DATABASE_SECRET_ARN: databaseSecretArn,
+      },
+    });
+
+    // Finance API Lambda handler
+    this.financeHandler = new lambda.Function(this, 'FinanceHandler', {
+      functionName: `democracy-watch-finance-${config.envName}`,
+      runtime: lambda.Runtime.NODEJS_20_X,
+      handler: 'finance.handler',
+      code: lambda.Code.fromAsset('../api/dist', {
+        exclude: ['*.ts', '*.map'],
+      }),
+      memorySize: 512,
+      timeout: cdk.Duration.seconds(30),
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      securityGroups: [lambdaSecurityGroup],
+      role: lambdaRole,
+      environment: {
+        NODE_ENV: config.envName,
+        DATABASE_SECRET_ARN: databaseSecretArn,
+      },
+    });
+
+    // Promises API Lambda handler
+    this.promisesHandler = new lambda.Function(this, 'PromisesHandler', {
+      functionName: `democracy-watch-promises-${config.envName}`,
+      runtime: lambda.Runtime.NODEJS_20_X,
+      handler: 'promises.handler',
+      code: lambda.Code.fromAsset('../api/dist', {
+        exclude: ['*.ts', '*.map'],
+      }),
+      memorySize: 512,
+      timeout: cdk.Duration.seconds(30),
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      securityGroups: [lambdaSecurityGroup],
+      role: lambdaRole,
+      environment: {
+        NODE_ENV: config.envName,
+        DATABASE_SECRET_ARN: databaseSecretArn,
+      },
+    });
+
     // REST API
     this.api = new apigateway.RestApi(this, 'DemocracyWatchApi', {
       restApiName: `democracy-watch-api-${config.envName}`,
@@ -119,7 +182,7 @@ export class ApiStack extends cdk.Stack {
           'https://dev.democracy.watch',
           'http://localhost:3000',
         ],
-        allowMethods: ['GET', 'OPTIONS'],
+        allowMethods: ['GET', 'POST', 'OPTIONS'],
         allowHeaders: [
           'Content-Type',
           'Authorization',
@@ -185,6 +248,46 @@ export class ApiStack extends cdk.Stack {
     // GET /stats - platform statistics
     const stats = this.api.root.addResource('stats');
     stats.addMethod('GET', statsIntegration);
+
+    // Rankings API routes
+    const rankingsIntegration = new apigateway.LambdaIntegration(this.rankingsHandler, {
+      requestTemplates: { 'application/json': '{ "statusCode": "200" }' },
+    });
+    const rankings = this.api.root.addResource('rankings');
+    rankings.addMethod('GET', rankingsIntegration);
+    const partyAlignment = rankings.addResource('party-alignment');
+    partyAlignment.addMethod('GET', rankingsIntegration);
+    const attendance = rankings.addResource('attendance');
+    attendance.addMethod('GET', rankingsIntegration);
+
+    // Finance API routes
+    const financeIntegration = new apigateway.LambdaIntegration(this.financeHandler, {
+      requestTemplates: { 'application/json': '{ "statusCode": "200" }' },
+    });
+    const memberFinance = memberById.addResource('finance');
+    memberFinance.addMethod('GET', financeIntegration);
+    const memberFinanceIndustries = memberFinance.addResource('industries');
+    memberFinanceIndustries.addMethod('GET', financeIntegration);
+    const memberFinanceDonors = memberFinance.addResource('donors');
+    memberFinanceDonors.addMethod('GET', financeIntegration);
+
+    // Promises API routes
+    const promisesIntegration = new apigateway.LambdaIntegration(this.promisesHandler, {
+      requestTemplates: { 'application/json': '{ "statusCode": "200" }' },
+    });
+
+    const promises = this.api.root.addResource('promises');
+
+    // POST /promises - create a new promise
+    promises.addMethod('POST', promisesIntegration);
+
+    // GET /promises/{promiseId} - get promise by ID
+    const promiseById = promises.addResource('{promiseId}');
+    promiseById.addMethod('GET', promisesIntegration);
+
+    // GET /members/{memberId}/promises - list member's promises
+    const memberPromises = memberById.addResource('promises');
+    memberPromises.addMethod('GET', promisesIntegration);
 
     // Outputs
     new cdk.CfnOutput(this, 'ApiEndpoint', {

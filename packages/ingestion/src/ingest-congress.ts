@@ -1,6 +1,6 @@
 import { Handler, ScheduledEvent } from 'aws-lambda';
 import { CongressApiClient } from './congress/client';
-import { ingestMembers } from './congress/members';
+import { ingestMembers, enrichMemberDetails } from './congress/members';
 import { ingestBillsWithOptions } from './congress/bills';
 import { ingestVotes } from './congress/votes';
 import { createLogger, getApiKey, query, closePool } from '@democracy-watch/shared';
@@ -25,6 +25,8 @@ interface IngestEvent extends Partial<ScheduledEvent> {
   billChunkSize?: number;
   // Backfill party breakdown for all existing roll calls
   backfillPartyBreakdown?: boolean;
+  // Enrich members with external IDs from detail endpoint
+  enrichMembers?: boolean;
 }
 
 export const handler: Handler<IngestEvent> = async (event) => {
@@ -42,10 +44,11 @@ export const handler: Handler<IngestEvent> = async (event) => {
     const apiKey = await getApiKey(apiKeyArn);
     const client = new CongressApiClient(apiKey);
 
-    const results = {
+    const results: Record<string, unknown> = {
       members: { inserted: 0, updated: 0, errors: 0 },
       bills: { inserted: 0, updated: 0, errors: 0 },
       votes: { inserted: 0, updated: 0, errors: 0 },
+      enrichment: { enriched: 0, errors: 0 },
     };
 
     // Check if we need to sync members
@@ -60,6 +63,13 @@ export const handler: Handler<IngestEvent> = async (event) => {
       await updateSyncTime('members');
     } else {
       logger.info('Skipping members (recently synced)');
+    }
+
+    // Enrich member details (external IDs from detail endpoint)
+    if (event.enrichMembers) {
+      logger.info('Enriching member details from detail endpoint');
+      const enrichResult = await enrichMemberDetails(client);
+      results.enrichment = enrichResult;
     }
 
     // Sync bills

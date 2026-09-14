@@ -242,3 +242,126 @@ export async function getStats(): Promise<ApiResponse<PlatformStats>> {
 
   return res.json();
 }
+
+// Rankings types
+export interface RankedMember {
+  id: string;
+  bioguideId: string;
+  fullName: string;
+  party: 'Republican' | 'Democrat' | 'Independent';
+  stateCode: string;
+  chamber: 'house' | 'senate';
+  district?: string;
+  score: number;
+  rank: number;
+}
+
+export interface RankingsData {
+  rankings: RankedMember[];
+  total: number;
+  category: string;
+}
+
+export interface RankingCategory {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export async function getRankingCategories(): Promise<ApiResponse<{ categories: RankingCategory[] }>> {
+  return fetchApi('/v1/rankings');
+}
+
+export async function getPartyAlignmentRanking(params?: {
+  chamber?: string;
+  party?: string;
+  limit?: number;
+  offset?: number;
+  order?: 'asc' | 'desc';
+}): Promise<ApiResponse<RankingsData>> {
+  const searchParams = new URLSearchParams();
+  if (params?.chamber) searchParams.set('chamber', params.chamber);
+  if (params?.party) searchParams.set('party', params.party);
+  if (params?.limit) searchParams.set('limit', params.limit.toString());
+  if (params?.offset) searchParams.set('offset', params.offset.toString());
+  if (params?.order) searchParams.set('order', params.order);
+
+  const query = searchParams.toString();
+  return fetchApi(`/v1/rankings/party-alignment${query ? `?${query}` : ''}`);
+}
+
+export async function getAttendanceRanking(params?: {
+  chamber?: string;
+  party?: string;
+  limit?: number;
+  offset?: number;
+  order?: 'asc' | 'desc';
+}): Promise<ApiResponse<RankingsData>> {
+  const searchParams = new URLSearchParams();
+  if (params?.chamber) searchParams.set('chamber', params.chamber);
+  if (params?.party) searchParams.set('party', params.party);
+  if (params?.limit) searchParams.set('limit', params.limit.toString());
+  if (params?.offset) searchParams.set('offset', params.offset.toString());
+  if (params?.order) searchParams.set('order', params.order);
+
+  const query = searchParams.toString();
+  return fetchApi(`/v1/rankings/attendance${query ? `?${query}` : ''}`);
+}
+
+// Finance types
+export interface FinanceSummary {
+  memberId: string;
+  cycle: number;
+  totalRaised: number;
+  individualTotal: number;
+  pacTotal: number;
+  smallDonorTotal: number;
+  largeDonorTotal: number;
+  contributionCount: number;
+  uniqueDonors: number;
+  topIndustryCode?: string;
+  topIndustryName?: string;
+}
+
+export interface IndustryBreakdown {
+  industryCode: string;
+  industryName: string;
+  totalAmount: number;
+  contributionCount: number;
+  percentage: number;
+}
+
+export interface TopDonor {
+  contributorName: string;
+  totalAmount: number;
+  contributionCount: number;
+  industryCode?: string;
+  industryName?: string;
+}
+
+export async function getMemberFinance(memberId: string, cycle?: number): Promise<ApiResponse<FinanceSummary>> {
+  const params = cycle ? `?cycle=${cycle}` : '';
+  return fetchApi(`/v1/members/${memberId}/finance${params}`);
+}
+
+export async function getMemberIndustries(memberId: string, params?: {
+  cycle?: number;
+  limit?: number;
+}): Promise<ApiResponse<IndustryBreakdown[]>> {
+  const searchParams = new URLSearchParams();
+  if (params?.cycle) searchParams.set('cycle', params.cycle.toString());
+  if (params?.limit) searchParams.set('limit', params.limit.toString());
+  const query = searchParams.toString();
+  return fetchApi(`/v1/members/${memberId}/finance/industries${query ? `?${query}` : ''}`);
+}
+
+export async function getMemberDonors(memberId: string, params?: {
+  cycle?: number;
+  limit?: number;
+}): Promise<ApiResponse<TopDonor[]>> {
+  const searchParams = new URLSearchParams();
+  if (params?.cycle) searchParams.set('cycle', params.cycle.toString());
+  if (params?.limit) searchParams.set('limit', params.limit.toString());
+  const query = searchParams.toString();
+  return fetchApi(`/v1/members/${memberId}/finance/donors${query ? `?${query}` : ''}`);
+}

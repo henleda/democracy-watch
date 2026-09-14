@@ -146,3 +146,60 @@ async function upsertMember(member: CongressMember): Promise<'inserted' | 'updat
 
   return result[0]?.inserted ? 'inserted' : 'updated';
 }
+
+/**
+ * Enrich active members with external IDs (FEC, OpenSecrets, Thomas, GovTrack)
+ * by fetching the detail endpoint for each member missing any of those IDs.
+ */
+export async function enrichMemberDetails(
+  client: CongressApiClient
+): Promise<{ enriched: number; errors: number }> {
+  const result = { enriched: 0, errors: 0 };
+
+  // Get all active members missing external IDs
+  const members = await query<{ bioguide_id: string }>(
+    `SELECT bioguide_id FROM members.members
+     WHERE is_active = TRUE
+     AND (fec_id IS NULL OR opensecrets_id IS NULL OR thomas_id IS NULL OR govtrack_id IS NULL)
+     ORDER BY bioguide_id`
+  );
+
+  logger.info({ count: members.length }, 'Enriching member details');
+
+  for (const member of members) {
+    try {
+      const { member: detail } = await client.getMember(member.bioguide_id);
+
+      if (detail.identifiers) {
+        const fecId = detail.identifiers.fecIds?.[0] || null;
+        const openSecretsId = detail.identifiers.openSecretsId || null;
+        const thomasId = detail.identifiers.thomasId || null;
+        const govtrackId = detail.identifiers.govTrackId || null;
+
+        await query(
+          `UPDATE members.members SET
+            fec_id = COALESCE($2, fec_id),
+            opensecrets_id = COALESCE($3, opensecrets_id),
+            thomas_id = COALESCE($4, thomas_id),
+            govtrack_id = COALESCE($5, govtrack_id),
+            website_url = COALESCE($6, website_url),
+            updated_at = NOW()
+           WHERE bioguide_id = $1`,
+          [member.bioguide_id, fecId, openSecretsId, thomasId, govtrackId, detail.officialWebsiteUrl || null]
+        );
+
+        result.enriched++;
+      }
+
+      if (result.enriched % 50 === 0 && result.enriched > 0) {
+        logger.info({ enriched: result.enriched, total: members.length }, 'Enrichment progress');
+      }
+    } catch (error) {
+      logger.error({ error, bioguideId: member.bioguide_id }, 'Failed to enrich member');
+      result.errors++;
+    }
+  }
+
+  logger.info({ result }, 'Member enrichment completed');
+  return result;
+}

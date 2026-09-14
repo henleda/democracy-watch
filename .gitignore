@@ -42,3 +42,10 @@ coverage/
 .vercel
 .env*.local
 .worktrees/
+
+# CDK synth output (all variants; cdk.out.prod embeds the AWS account ID)
+cdk.out*/
+
+# Agent tooling residue
+.claude-flow/
+.swarm/

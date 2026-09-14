@@ -4,11 +4,14 @@
   "private": true,
   "main": "dist/index.js",
   "scripts": {
-    "build": "esbuild src/ingest-congress.ts src/ingest-geo.ts --bundle --platform=node --target=node20 --outdir=dist --external:pg-native",
+    "build": "esbuild src/ingest-congress.ts src/ingest-geo.ts src/ingest-fec.ts --bundle --platform=node --target=node20 --outdir=dist --external:pg-native",
+    "build:fec": "esbuild src/ingest-fec.ts --bundle --platform=node --target=node20 --outdir=dist --external:pg-native",
     "build:congress": "esbuild src/ingest-congress.ts --bundle --platform=node --target=node20 --outdir=dist --external:pg-native",
     "build:geo": "esbuild src/ingest-geo.ts --bundle --platform=node --target=node20 --outdir=dist --external:pg-native",
     "build:types": "tsc --emitDeclarationOnly",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.712.0",
@@ -24,6 +27,7 @@
     "@types/node": "^22.10.7",
     "@types/pg": "^8.11.10",
     "esbuild": "^0.27.2",
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.8"
   }
 }

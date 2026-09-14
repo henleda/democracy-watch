@@ -1,0 +1,27 @@
+{
+  "name": "@democracy-watch/ai",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "esbuild src/classify-donors.ts src/aggregate-finance.ts src/embed-promises.ts src/match-promises.ts --bundle --platform=node --target=node20 --outdir=dist --external:pg-native",
+    "build:types": "tsc --emitDeclarationOnly",
+    "clean": "rm -rf dist",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@aws-sdk/client-bedrock-runtime": "^3.712.0",
+    "@aws-sdk/client-secrets-manager": "^3.712.0",
+    "@democracy-watch/shared": "workspace:*",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.147",
+    "@types/node": "^22.10.7",
+    "@types/pg": "^8.11.10",
+    "esbuild": "^0.27.2",
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.8"
+  }
+}

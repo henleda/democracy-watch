@@ -1,4 +1,7 @@
-import { getMember, getMemberVotes } from '@/lib/api';
+import { getMember, getMemberVotes, getMemberFinance, getMemberIndustries, getMemberDonors } from '@/lib/api';
+import { FundingSummaryCard } from '@/components/FundingSummaryCard';
+import { IndustryBreakdownChart } from '@/components/IndustryBreakdownChart';
+import { TopDonorsTable } from '@/components/TopDonorsTable';
 import Link from 'next/link';
 
 interface PageProps {
@@ -22,13 +25,19 @@ export async function generateMetadata({ params }: PageProps) {
 
 export default async function MemberDetailPage({ params }: PageProps) {
   try {
-    const [memberResponse, votesResponse] = await Promise.all([
+    const [memberResponse, votesResponse, financeResponse, industriesResponse, donorsResponse] = await Promise.all([
       getMember(params.memberId),
       getMemberVotes(params.memberId, { limit: 10 }),
+      getMemberFinance(params.memberId).catch(() => null),
+      getMemberIndustries(params.memberId).catch(() => null),
+      getMemberDonors(params.memberId).catch(() => null),
     ]);
 
     const member = memberResponse.data;
     const votes = votesResponse.data;
+    const financeSummary = financeResponse?.data || null;
+    const industries = industriesResponse?.data || [];
+    const donors = donorsResponse?.data || [];
 
     const partyClass =
       member.party === 'Republican'
@@ -138,12 +147,22 @@ export default async function MemberDetailPage({ params }: PageProps) {
           )}
         </section>
 
-        {/* Placeholder sections for Phase 2-3 */}
+        {/* Campaign Finance */}
         <section className="mb-8">
           <h2 className="text-2xl font-semibold mb-4">Campaign Finance</h2>
-          <div className="card bg-gray-50 text-gray-500 text-center py-8">
-            Coming in Phase 2: See who funds this representative
-          </div>
+          {financeSummary ? (
+            <div className="space-y-6">
+              <FundingSummaryCard summary={financeSummary} />
+              <div className="grid md:grid-cols-2 gap-6">
+                <IndustryBreakdownChart industries={industries} />
+                <TopDonorsTable donors={donors} />
+              </div>
+            </div>
+          ) : (
+            <div className="card bg-gray-50 text-gray-500 text-center py-8">
+              Campaign finance data is being processed. Check back soon.
+            </div>
+          )}
         </section>
 
         <section>

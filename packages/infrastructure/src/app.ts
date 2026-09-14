@@ -72,6 +72,7 @@ const ingestionStack = new IngestionStack(app, `${prefix}-Ingestion`, {
   lambdaSecurityGroup: networkStack.lambdaSecurityGroup,
   databaseSecretArn: databaseStack.clusterSecretArn,
   congressApiKeySecret: secretsStack.congressApiKeySecret,
+  fecApiKeySecret: secretsStack.fecApiKeySecret,
   rawDataBucket: storageStack.rawDataBucket,
   description: 'Data ingestion Lambdas and EventBridge schedules',
 });
