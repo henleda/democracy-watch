@@ -1,0 +1,200 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+const mockQuery = vi.fn();
+const mockQueryOne = vi.fn();
+
+vi.mock('../../utils/database', () => ({
+  query: (...a: unknown[]) => mockQuery(...a),
+  queryOne: (...a: unknown[]) => mockQueryOne(...a),
+}));
+vi.mock('../../utils/logger', () => ({
+  createLogger: () => ({ info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() }),
+}));
+
+import {
+  tryConsume,
+  consumeToken,
+  upsertBucket,
+  penalizeBucket,
+  RateLimitTimeoutError,
+} from '../rate-limit';
+
+describe('tryConsume', () => {
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockQueryOne.mockReset();
+  });
+
+  it('grants when the conditional UPDATE affects a row', async () => {
+    mockQuery.mockResolvedValue([{ tokens: '18.6' }]);
+    await expect(tryConsume('congress.gov')).resolves.toBe(true);
+  });
+
+  it('denies when the UPDATE affects no row (bucket dry)', async () => {
+    mockQuery.mockResolvedValue([]);
+    await expect(tryConsume('congress.gov')).resolves.toBe(false);
+  });
+
+  it('debits and refills in ONE statement so concurrent workers cannot double-spend', async () => {
+    mockQuery.mockResolvedValue([{ tokens: '1' }]);
+    await tryConsume('congress.gov', 2);
+
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+    const [sql, params] = mockQuery.mock.calls[0];
+    // Refill is computed inside both the SET and the WHERE of the same UPDATE.
+    expect(sql).toMatch(/UPDATE ops\.rate_limit_buckets/);
+    expect(sql).toMatch(/SET[\s\S]*EXTRACT\(EPOCH FROM \(NOW\(\) - updated_at\)\)/);
+    expect(sql).toMatch(/WHERE[\s\S]*EXTRACT\(EPOCH FROM \(NOW\(\) - updated_at\)\)/);
+    expect(sql).toMatch(/LEAST\(\s*capacity/);
+    expect(params).toEqual(['congress.gov', 2]);
+  });
+});
+
+describe('consumeToken', () => {
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockQueryOne.mockReset();
+  });
+
+  it('returns immediately when tokens are available', async () => {
+    mockQuery.mockResolvedValue([{ tokens: '5' }]);
+    const sleep = vi.fn();
+
+    await consumeToken('congress.gov', { sleep });
+
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('waits for the bucket to refill, then proceeds', async () => {
+    mockQuery
+      .mockResolvedValueOnce([]) // dry
+      .mockResolvedValueOnce([{ tokens: '0' }]); // granted after the wait
+    // deficit 1 token at 1.3889/s => ~720ms
+    mockQueryOne.mockResolvedValue({ deficit: '1', refill_per_sec: '1.3889', capacity: '20', blocked_ms: null });
+    const sleep = vi.fn().mockResolvedValue(undefined);
+
+    await consumeToken('congress.gov', { sleep });
+
+    expect(sleep).toHaveBeenCalledTimes(1);
+    const waited = sleep.mock.calls[0][0];
+    expect(waited).toBeGreaterThanOrEqual(720);
+    expect(waited).toBeLessThan(820); // 720 + up to 50ms jitter
+  });
+
+  it('throws rather than blocking forever when the wait exceeds maxWaitMs', async () => {
+    mockQuery.mockResolvedValue([]); // always dry
+    // 100 tokens at 0.2778/s => ~6 minutes
+    mockQueryOne.mockResolvedValue({ deficit: '100', refill_per_sec: '0.2778', capacity: '1000', blocked_ms: null });
+
+    await expect(
+      consumeToken('fec.gov', { maxWaitMs: 5_000, sleep: vi.fn() })
+    ).rejects.toBeInstanceOf(RateLimitTimeoutError);
+  });
+
+  it('fails loudly on an unseeded bucket rather than silently not limiting', async () => {
+    mockQuery.mockResolvedValue([]);
+    mockQueryOne.mockResolvedValue(null);
+
+    await expect(consumeToken('typo.gov', { sleep: vi.fn() })).rejects.toThrow(
+      /does not exist/
+    );
+  });
+
+  it('jitters the wait so concurrent workers do not wake in lockstep', async () => {
+    const waits: number[] = [];
+    for (let i = 0; i < 40; i++) {
+      mockQuery.mockReset();
+      mockQuery.mockResolvedValueOnce([]).mockResolvedValueOnce([{ tokens: '0' }]);
+      mockQueryOne.mockResolvedValue({ deficit: '1', refill_per_sec: '1', capacity: '20', blocked_ms: null });
+      const sleep = vi.fn().mockResolvedValue(undefined);
+      await consumeToken('congress.gov', { sleep });
+      waits.push(sleep.mock.calls[0][0]);
+    }
+    expect(new Set(waits).size).toBeGreaterThan(5);
+  });
+});
+
+describe('429 handling — the shared half', () => {
+  beforeEach(() => {
+    mockQuery.mockReset().mockResolvedValue([]);
+    mockQueryOne.mockReset();
+  });
+
+  it('tryConsume refuses while the bucket is blocked, so ALL workers back off', async () => {
+    await tryConsume('congress.gov');
+    const [sql] = mockQuery.mock.calls[0];
+    // Without this, only the worker that saw the 429 slows down while every
+    // other worker keeps hammering through the throttle window.
+    expect(sql).toMatch(/\(blocked_until IS NULL OR blocked_until <= NOW\(\)\)/);
+  });
+
+  it('penalizeBucket blocks the bucket and zeroes the banked burst', async () => {
+    await penalizeBucket('congress.gov', 30_000);
+    const [sql, params] = mockQuery.mock.calls[0];
+    expect(sql).toMatch(/blocked_until = GREATEST/);
+    expect(sql).toMatch(/tokens = 0/);
+    expect(params).toEqual(['congress.gov', 30_000]);
+  });
+
+  it('penalizeBucket never shortens an existing, longer block', async () => {
+    await penalizeBucket('congress.gov', 1_000);
+    expect(mockQuery.mock.calls[0][0]).toMatch(
+      /GREATEST\(\s*COALESCE\(blocked_until, NOW\(\)\)/
+    );
+  });
+
+  it('penalizeBucket clamps an absurd block so a bad header cannot park everything', async () => {
+    await penalizeBucket('congress.gov', 99_999_999);
+    expect(mockQuery.mock.calls[0][1][1]).toBe(300_000);
+  });
+
+  it('consumeToken waits out an active block', async () => {
+    mockQuery.mockReset();
+    mockQuery.mockResolvedValueOnce([]).mockResolvedValueOnce([{ tokens: '0' }]);
+    mockQueryOne.mockResolvedValue({
+      deficit: '-5', // plenty of tokens; the BLOCK is what stops us
+      refill_per_sec: '1.3889',
+      capacity: '20',
+      blocked_ms: '4200',
+    });
+    const sleep = vi.fn().mockResolvedValue(undefined);
+
+    await consumeToken('congress.gov', { sleep });
+
+    expect(sleep.mock.calls[0][0]).toBeGreaterThanOrEqual(4200);
+  });
+});
+
+describe('impossible requests', () => {
+  beforeEach(() => {
+    mockQuery.mockReset().mockResolvedValue([]);
+    mockQueryOne.mockReset();
+  });
+
+  it('fails immediately when asking for more tokens than capacity', async () => {
+    // Tokens are clamped at capacity, so this can NEVER be granted. Spinning
+    // until maxWaitMs and then reporting a timeout hides a config error.
+    mockQueryOne.mockResolvedValue({
+      deficit: '30',
+      refill_per_sec: '1.3889',
+      capacity: '20',
+      blocked_ms: null,
+    });
+
+    await expect(
+      consumeToken('congress.gov', { tokens: 50, sleep: vi.fn() })
+    ).rejects.toThrow(/can never be satisfied/);
+  });
+});
+
+describe('upsertBucket', () => {
+  beforeEach(() => {
+    mockQuery.mockReset().mockResolvedValue([]);
+  });
+
+  it('never hands out more than the new capacity when downgrading a tier', async () => {
+    await upsertBucket('fec.gov', 10, 0.2778);
+    const [sql] = mockQuery.mock.calls[0];
+    expect(sql).toMatch(/tokens = LEAST\(ops\.rate_limit_buckets\.tokens, EXCLUDED\.capacity\)/);
+  });
+});

@@ -1,0 +1,469 @@
+/**
+ * Durable work queue backed by Postgres.
+ *
+ * The table is the checkpoint. A worker that dies mid-job strands nothing: its
+ * lease expires and the reaper returns the row to `pending`. A backfill that
+ * fails at hour 9 of 12 resumes from where it stopped rather than from zero.
+ *
+ * Claiming uses `FOR UPDATE SKIP LOCKED`, which is the standard Postgres queue
+ * pattern -- concurrent workers step over each other's locked rows instead of
+ * blocking, so throughput scales with worker count and no two workers ever
+ * claim the same item.
+ *
+ * Deliberately has no orchestrator dependency. The driver that calls this is
+ * ~100 lines and swappable; the durable state lives here, which is what makes
+ * the runtime (Fly, Render, a rented box) a low-stakes choice.
+ */
+
+import { query, queryOne } from '../utils/database';
+import { createLogger } from '../utils/logger';
+
+const logger = createLogger('work-items');
+
+export type WorkItemStatus = 'pending' | 'claimed' | 'succeeded' | 'dead';
+
+export interface WorkItem<P = Record<string, unknown>> {
+  id: string;
+  kind: string;
+  natural_key: string;
+  status: WorkItemStatus;
+  payload: P;
+  result: Record<string, unknown> | null;
+  priority: number;
+  attempts: number;
+  max_attempts: number;
+  run_after: Date;
+  claimed_at: Date | null;
+  lease_expires_at: Date | null;
+  claimed_by: string | null;
+  last_error: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+export interface EnqueueOptions {
+  priority?: number;
+  maxAttempts?: number;
+  /** Delay first eligibility. Default: immediately. */
+  runAfter?: Date;
+}
+
+/**
+ * Add work. Re-enqueueing the same (kind, natural_key) is a no-op by virtue of
+ * the UNIQUE constraint -- idempotency is the schema's job, not the caller's.
+ *
+ * Returns true if a new row was created, false if it already existed.
+ */
+export async function enqueue(
+  kind: string,
+  naturalKey: string,
+  payload: Record<string, unknown> = {},
+  options: EnqueueOptions = {}
+): Promise<boolean> {
+  const rows = await query<{ id: string }>(
+    `
+    INSERT INTO ops.work_items (kind, natural_key, payload, priority, max_attempts, run_after)
+    VALUES ($1, $2, $3::jsonb, $4, $5, COALESCE($6, NOW()))
+    ON CONFLICT (kind, natural_key) DO NOTHING
+    RETURNING id
+    `,
+    [
+      kind,
+      naturalKey,
+      JSON.stringify(payload),
+      options.priority ?? 0,
+      options.maxAttempts ?? 5,
+      options.runAfter ?? null,
+    ]
+  );
+  return rows.length > 0;
+}
+
+/**
+ * Bulk enqueue. Returns the number of NEW rows created -- re-running a backfill
+ * enqueue over 32,000 bills is safe and reports 0.
+ */
+export async function enqueueMany(
+  kind: string,
+  items: Array<{ naturalKey: string; payload?: Record<string, unknown>; priority?: number }>,
+  options: EnqueueOptions = {}
+): Promise<number> {
+  if (items.length === 0) return 0;
+
+  const rows = await query<{ id: string }>(
+    `
+    INSERT INTO ops.work_items (kind, natural_key, payload, priority, max_attempts, run_after)
+    SELECT $1, k, p::jsonb, pr, $5, COALESCE($6, NOW())
+    FROM UNNEST($2::text[], $3::text[], $4::int[]) AS t(k, p, pr)
+    ON CONFLICT (kind, natural_key) DO NOTHING
+    RETURNING id
+    `,
+    [
+      kind,
+      items.map((i) => i.naturalKey),
+      items.map((i) => JSON.stringify(i.payload ?? {})),
+      items.map((i) => i.priority ?? options.priority ?? 0),
+      options.maxAttempts ?? 5,
+      options.runAfter ?? null,
+    ]
+  );
+  logger.info({ kind, submitted: items.length, created: rows.length }, 'Bulk enqueue');
+  return rows.length;
+}
+
+export interface ClaimOptions {
+  /** How long the claim is held before the reaper can take it back. Default 300s. */
+  leaseSeconds?: number;
+  /** Max items to claim at once. Default 1. */
+  limit?: number;
+}
+
+/**
+ * Claim pending work of one kind.
+ *
+ * `FOR UPDATE SKIP LOCKED` is load-bearing: without it concurrent workers
+ * serialize on the same head-of-queue row, and with plain `FOR UPDATE` they
+ * block rather than moving on.
+ *
+ * attempts is incremented AT CLAIM TIME, not on failure, so a worker killed
+ * mid-job (OOM, `fly deploy`, spot reclaim) still burns an attempt even though
+ * it never reaches fail().
+ *
+ * `attempts < max_attempts` is enforced HERE as well as in fail() and
+ * reapExpiredLeases(). Enforcing it only in fail() is useless for exactly the
+ * dying-worker case the lease exists to handle: such a worker never calls
+ * fail(), so nothing would ever compare the count it incremented and the item
+ * would be re-claimed forever.
+ */
+export async function claim<P = Record<string, unknown>>(
+  kind: string,
+  workerId: string,
+  options: ClaimOptions = {}
+): Promise<WorkItem<P>[]> {
+  const leaseSeconds = options.leaseSeconds ?? 300;
+  const limit = options.limit ?? 1;
+
+  return query<WorkItem<P>>(
+    `
+    UPDATE ops.work_items
+    SET status = 'claimed',
+        claimed_at = NOW(),
+        lease_expires_at = NOW() + ($3 * INTERVAL '1 second'),
+        claimed_by = $2,
+        attempts = attempts + 1,
+        updated_at = NOW()
+    WHERE id IN (
+      SELECT id
+      FROM ops.work_items
+      WHERE kind = $1
+        AND status = 'pending'
+        AND attempts < max_attempts
+        AND run_after <= NOW()
+      ORDER BY priority DESC, run_after, created_at
+      FOR UPDATE SKIP LOCKED
+      LIMIT $4
+    )
+    RETURNING *
+    `,
+    [kind, workerId, leaseSeconds, limit]
+  );
+}
+
+/**
+ * Mark an item done. `result` is stored for auditing and debugging.
+ *
+ * Guarded on `claimed_by`: the lease model explicitly allows a worker to lose
+ * its claim while still running, so a slow worker whose lease expired and whose
+ * item was reaped and re-claimed by someone else must NOT be able to mark it
+ * succeeded. Returns false when the claim was lost, so the caller can discard
+ * its work instead of believing it landed.
+ */
+export async function succeed(
+  id: string,
+  workerId: string,
+  result: Record<string, unknown> = {}
+): Promise<boolean> {
+  const rows = await query<{ id: string }>(
+    `
+    UPDATE ops.work_items
+    SET status = 'succeeded',
+        result = $3::jsonb,
+        last_error = NULL,
+        claimed_by = NULL,
+        claimed_at = NULL,
+        lease_expires_at = NULL,
+        updated_at = NOW()
+    WHERE id = $1
+      AND status = 'claimed'
+      AND claimed_by = $2
+    RETURNING id
+    `,
+    [id, workerId, JSON.stringify(result)]
+  );
+  if (rows.length === 0) {
+    logger.warn(
+      { id, workerId },
+      'succeed() ignored: lease no longer held (item was reaped or already finished)'
+    );
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Report failure. Reschedules with exponential backoff, or dead-letters once
+ * attempts reach max_attempts.
+ *
+ * Returns the resulting status so a caller can log or alert on dead-lettering
+ * -- the old system's DLQ had no consumer and no alarm, so messages landed
+ * there and were never noticed.
+ */
+export async function fail(
+  id: string,
+  workerId: string,
+  error: unknown,
+  options: { baseBackoffMs?: number; maxBackoffMs?: number } = {}
+): Promise<'pending' | 'dead' | 'lost'> {
+  const baseBackoffMs = options.baseBackoffMs ?? 1_000;
+  const maxBackoffMs = options.maxBackoffMs ?? 15 * 60 * 1_000;
+  const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+
+  const row = await queryOne<{ status: 'pending' | 'dead'; attempts: number; kind: string }>(
+    `
+    UPDATE ops.work_items
+    SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
+        -- Exponential backoff with full jitter, clamped. Jitter matters: a
+        -- rate-limit outage fails many items at once, and without it they all
+        -- retry in the same instant and reproduce the outage.
+        run_after = NOW() + (
+          LEAST($3::numeric, $2::numeric * POWER(2, LEAST(attempts, 10)))
+          * RANDOM() / 1000.0
+        ) * INTERVAL '1 second',
+        last_error = $4,
+        claimed_by = NULL,
+        claimed_at = NULL,
+        lease_expires_at = NULL,
+        updated_at = NOW()
+    WHERE id = $1
+      AND status = 'claimed'
+      AND claimed_by = $5
+    RETURNING status, attempts, kind
+    `,
+    [id, baseBackoffMs, maxBackoffMs, message.slice(0, 4000), workerId]
+  );
+
+  if (!row) {
+    // Either the id is unknown, or -- far more likely -- this worker's lease
+    // expired and the item was reaped and re-claimed by someone else. Do not
+    // rewrite state we no longer own.
+    logger.warn({ id, workerId }, 'fail() ignored: lease no longer held');
+    return 'lost';
+  }
+
+  if (row.status === 'dead') {
+    // Dead-lettering is a real event that needs a human eventually. Log it
+    // loudly; the nightly digest reads ops.work_items for dead rows.
+    logger.error(
+      { id, kind: row.kind, attempts: row.attempts, error: message },
+      'Work item dead-lettered after exhausting attempts'
+    );
+  } else {
+    logger.warn({ id, kind: row.kind, attempts: row.attempts, error: message }, 'Work item failed, will retry');
+  }
+  return row.status;
+}
+
+export interface ReapResult {
+  reclaimed: number;
+  deadLettered: number;
+}
+
+/**
+ * Return expired claims to the pending pool, or dead-letter them if their
+ * attempts are exhausted.
+ *
+ * Run this on every tick before claiming. Without it, a container killed
+ * mid-job leaves rows in 'claimed' permanently and the queue quietly drains to
+ * a halt -- exactly the silent-failure shape this project already experienced.
+ *
+ * Two things here are not obvious and both are load-bearing:
+ *
+ *   1. It DEAD-LETTERS exhausted rows rather than resurrecting them. A poison
+ *      item that OOM-kills its worker never reaches fail(), so if the reaper
+ *      returned it to 'pending' unconditionally it would be re-claimed forever
+ *      -- and because getQueueStats() would show it as pending rather than
+ *      dead, nothing would surface it. That is a crash-loop that reports health.
+ *
+ *   2. It applies the same jittered backoff as fail(). Without it a reaped row
+ *      keeps its original run_after and, since the claim ORDER BY is
+ *      (priority DESC, run_after, created_at), sorts straight back to the head
+ *      of its kind on every tick -- starving all other work of that kind.
+ */
+export async function reapExpiredLeases(
+  options: { baseBackoffMs?: number; maxBackoffMs?: number } = {}
+): Promise<ReapResult> {
+  const baseBackoffMs = options.baseBackoffMs ?? 1_000;
+  const maxBackoffMs = options.maxBackoffMs ?? 15 * 60 * 1_000;
+
+  const rows = await query<{
+    id: string;
+    kind: string;
+    claimed_by: string | null;
+    attempts: number;
+    max_attempts: number;
+    status: 'pending' | 'dead';
+  }>(
+    `
+    UPDATE ops.work_items
+    SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
+        run_after = CASE
+          WHEN attempts >= max_attempts THEN run_after
+          ELSE NOW() + (
+            LEAST($2::numeric, $1::numeric * POWER(2, LEAST(attempts, 10)))
+            * RANDOM() / 1000.0
+          ) * INTERVAL '1 second'
+        END,
+        claimed_by = NULL,
+        claimed_at = NULL,
+        lease_expires_at = NULL,
+        last_error = COALESCE(last_error, 'lease expired -- worker died mid-job'),
+        updated_at = NOW()
+    WHERE status = 'claimed'
+      AND lease_expires_at < NOW()
+    RETURNING id, kind, claimed_by, attempts, max_attempts, status
+    `,
+    [baseBackoffMs, maxBackoffMs]
+  );
+
+  const dead = rows.filter((r) => r.status === 'dead');
+  const reclaimed = rows.filter((r) => r.status === 'pending');
+
+  if (reclaimed.length > 0) {
+    logger.warn(
+      { count: reclaimed.length, kinds: [...new Set(reclaimed.map((r) => r.kind))] },
+      'Reclaimed work items with expired leases'
+    );
+  }
+  for (const r of dead) {
+    // Same shape fail() uses, so one alert rule covers both routes to dead.
+    logger.error(
+      { id: r.id, kind: r.kind, attempts: r.attempts, error: 'worker died repeatedly without reporting' },
+      'Work item dead-lettered after exhausting attempts'
+    );
+  }
+
+  return { reclaimed: reclaimed.length, deadLettered: dead.length };
+}
+
+/**
+ * Extend the lease on an in-flight item.
+ *
+ * Long jobs (a 90-minute debate transcription, a large bill page) should
+ * heartbeat rather than take a huge lease up front -- a long lease means a
+ * dead worker's item sits unavailable for that whole period.
+ */
+export async function extendLease(
+  id: string,
+  workerId: string,
+  leaseSeconds = 300
+): Promise<boolean> {
+  const rows = await query<{ id: string }>(
+    `
+    UPDATE ops.work_items
+    SET lease_expires_at = NOW() + ($3 * INTERVAL '1 second'),
+        updated_at = NOW()
+    WHERE id = $1
+      AND status = 'claimed'
+      AND claimed_by = $2
+    RETURNING id
+    `,
+    [id, workerId, leaseSeconds]
+  );
+  if (rows.length === 0) {
+    // The lease was already reaped. The caller should abandon its work rather
+    // than finish and try to record a result it no longer owns.
+    logger.warn({ id, workerId }, 'extendLease() failed: lease already lost');
+  }
+  return rows.length > 0;
+}
+
+export interface QueueStats {
+  kind: string;
+  pending: number;
+  claimed: number;
+  succeeded: number;
+  dead: number;
+  /** Oldest pending row by creation. A large healthy backfill also looks old. */
+  oldest_pending: Date | null;
+  /**
+   * Oldest row that is ELIGIBLE now (run_after has passed). This is the real
+   * staleness signal: if work has been runnable for hours and nothing has
+   * picked it up, the worker is down. oldest_pending alone cannot tell that
+   * apart from a big backfill progressing normally.
+   */
+  oldest_eligible: Date | null;
+  /** Most recent success. Feeds the per-source staleness alarm. */
+  last_success_at: Date | null;
+}
+
+/**
+ * Per-kind queue health. Feeds the nightly digest and the staleness alarms.
+ *
+ * Deliberately per-KIND, not overall: a single aggregate stays green while one
+ * job kind is 100% failing, which is precisely how the House offset bug went
+ * unnoticed for seven months.
+ */
+export async function getQueueStats(kind?: string): Promise<QueueStats[]> {
+  return query<QueueStats>(
+    `
+    SELECT
+      kind,
+      COUNT(*) FILTER (WHERE status = 'pending')::int   AS pending,
+      COUNT(*) FILTER (WHERE status = 'claimed')::int   AS claimed,
+      COUNT(*) FILTER (WHERE status = 'succeeded')::int AS succeeded,
+      COUNT(*) FILTER (WHERE status = 'dead')::int      AS dead,
+      MIN(created_at) FILTER (WHERE status = 'pending') AS oldest_pending,
+      MIN(run_after)  FILTER (WHERE status = 'pending' AND run_after <= NOW()) AS oldest_eligible,
+      MAX(updated_at) FILTER (WHERE status = 'succeeded') AS last_success_at
+    FROM ops.work_items
+    WHERE ($1::text IS NULL OR kind = $1)
+    GROUP BY kind
+    ORDER BY kind
+    `,
+    [kind ?? null]
+  );
+}
+
+/** Dead-lettered items, for the digest and for manual re-drive. */
+export async function getDeadItems(kind?: string, limit = 100): Promise<WorkItem[]> {
+  return query<WorkItem>(
+    `
+    SELECT * FROM ops.work_items
+    WHERE status = 'dead' AND ($1::text IS NULL OR kind = $1)
+    ORDER BY updated_at DESC
+    LIMIT $2
+    `,
+    [kind ?? null, limit]
+  );
+}
+
+/**
+ * Re-drive dead items back to pending with a fresh attempt budget.
+ * Use after fixing the bug that killed them.
+ */
+export async function redriveDeadItems(kind: string, extraAttempts = 5): Promise<number> {
+  const rows = await query<{ id: string }>(
+    `
+    UPDATE ops.work_items
+    SET status = 'pending',
+        max_attempts = attempts + $2,
+        run_after = NOW(),
+        updated_at = NOW()
+    WHERE status = 'dead' AND kind = $1
+    RETURNING id
+    `,
+    [kind, extraAttempts]
+  );
+  logger.info({ kind, count: rows.length }, 'Re-drove dead work items');
+  return rows.length;
+}
