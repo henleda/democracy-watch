@@ -1,0 +1,853 @@
+# Cloudflare + AWS Foundation (M0–M1) Implementation Plan
+
+> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
+
+**Goal:** Replace the live, broken democracy.watch with a Cloudflare Worker holding page (M0), then stand
+up CI and the data tier, RDS Postgres reached from Workers through Hyperdrive (M1).
+
+**Architecture:** Cloudflare Workers runs everything Cloudflare can run. AWS supplies **only** what
+Cloudflare can't. For M0–M1 that is a single RDS Postgres 17 + pgvector instance in its own VPC (public
+subnets, no NAT). Its security group admits only Cloudflare's published IP ranges plus an optional
+operator /32. Hyperdrive pools connections and verifies TLS against the RDS CA. The 14 existing
+migrations, pgvector and the Phase 1 queue carry over unchanged.
+
+**Tech stack:** Wrangler 4, `@cloudflare/vitest-plugin` (the renamed `vitest-pool-workers`), TypeScript,
+AWS CDK v2 (`aws-cdk-lib`), RDS PostgreSQL 17, Hyperdrive, `pg` ≥ 8.16.3, GitHub Actions with a
+`pgvector/pgvector:pg17` service container.
+
+**Decided 2026-11-04** (supersedes gap analysis Q2):
+
+- **Data tier:** RDS Postgres via Hyperdrive. **Not** D1. The 30–50 hour SQLite port is cancelled.
+- **AWS account:** the shared account `113938649684`, `us-east-1`, profile `vpcopilot`. Every resource
+  is tagged `project=democracy-watch`. Activate that tag as a cost-allocation tag in Billing, or the
+  company's costs can't be separated from the other workload.
+
+**Source docs:** `docs/plans/2026-10-31-cloudflare-platform-gap-analysis.md` (everything not overridden
+here), `docs/integration-test-requirements.md` (the first Postgres test suite).
+
+## The site moves to Cloudflare in two steps
+
+Daniel, 2026-11-04: *"I want to move the democracy.watch site itself to Cloudflare too."* All of it moves:
+site, DNS and registrar. **Vercel and Squarespace (DNS, then registrar) are retired.**
+
+1. **M0 (now): the holding Worker takes over the domain.** The current Next.js 14 app can't simply be
+   lifted onto Workers. Its backend (API Gateway, Lambda, Aurora) was deleted in April, so a lift would
+   be the same broken site on a different host. The holding page is the first Cloudflare deployment on
+   `democracy.watch`, and the DNS cutover and registrar transfer happen here too.
+2. **M3: the real app replaces the holding Worker** on the same custom domains: the Next 14 → 16 upgrade,
+   then a vinext spike on `workers.dev`, with OpenNext as the fallback (gap analysis §4.5). It reads
+   RDS through the Hyperdrive binding from Task 16. The cutover is one `routes` change, so the holding
+   Worker stays deployable as the instant rollback.
+
+---
+
+## What AWS provides, and when
+
+| Need | Why Cloudflare can't | AWS piece | When |
+|---|---|---|---|
+| Postgres + pgvector | No Postgres product | RDS PG17 `db.t4g.micro`, reached via Hyperdrive | **M1** |
+| Backups on a *different* provider | The April teardown left zero snapshots. One provider is one failure domain | RDS automated backups + snapshot-on-delete now. Nightly `pg_dump` → **R2** in M2, so the AWS database's backup lives on Cloudflare | M1 / M2 |
+| Newsletter email | Cloudflare Email Service forbids bulk mail | SES | Only if Q7 chooses a digest |
+| Speaker identity (audio) | No GPU speaker-ID on Cloudflare | Batch on spot GPU running pyannote | Phase 6 |
+| Dead-man's switch | Must not share a failure domain with the thing it watches | EventBridge Scheduler + Lambda → SNS (or healthchecks.io) | M4 |
+| Frontier LLM | Claude runs at Anthropic | **Open:** Anthropic direct via AI Gateway, or Bedrock via AI Gateway | Before the first LLM call |
+
+Not AWS: ballot-status data (a data gap, Q6), geocoding (Census Geocoder), code and CI (GitHub), mailbox
+(Google Workspace).
+
+**Monthly AWS cost at M1:** db.t4g.micro ≈ $11.70 · 20 GB gp3 ≈ $2.30 · public IPv4 ≈ $3.65 · Secrets
+Manager $0.40 ≈ **$18/mo**.
+
+---
+
+# M0 — Holding page and mail
+
+**Exit:** `https://democracy.watch` and `https://www.democracy.watch` return the holding page from a
+Worker; legacy app paths return 503 + `Retry-After`; mail from `@democracy.watch` passes SPF, DKIM and
+DMARC.
+
+### Task 1: Scaffold `packages/holding`
+
+**Files:**
+- Create: `packages/holding/package.json`
+- Create: `packages/holding/wrangler.jsonc`
+- Create: `packages/holding/tsconfig.json`
+- Create: `packages/holding/vitest.config.ts`
+
+**Step 1: Create the package files**
+
+`packages/holding/package.json`:
+
+```json
+{
+  "name": "@democracy-watch/holding",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.5.1",
+    "typescript": "^5.7.3",
+    "vite": "^8.0.16",
+    "vitest": "~5.0.5",
+    "wrangler": "^4.157.0"
+  }
+}
+```
+
+`packages/holding/wrangler.jsonc`:
+
+```jsonc
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "democracy-watch-holding",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "observability": { "enabled": true }
+  // Custom-domain routes are added in Task 9, after the zone is active.
+}
+```
+
+`packages/holding/vitest.config.ts`:
+
+```ts
+import { cloudflareTest } from '@cloudflare/vitest-plugin';
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+  plugins: [cloudflareTest({ wrangler: { configPath: './wrangler.jsonc' } })],
+});
+```
+
+`packages/holding/tsconfig.json`:
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022"],
+    "types": ["./worker-configuration.d.ts", "@cloudflare/vitest-plugin/types"],
+    "strict": true,
+    "noEmit": true,
+    "isolatedModules": true,
+    "skipLibCheck": true
+  },
+  "include": ["src", "test", "worker-configuration.d.ts"]
+}
+```
+
+**Step 2: Install and generate runtime types**
+
+Run: `pnpm install && pnpm --filter @democracy-watch/holding types`
+Expected: `worker-configuration.d.ts` is created in `packages/holding`. Commit it.
+
+### Task 2: Failing tests for the holding Worker
+
+**Files:**
+- Create: `packages/holding/test/index.test.ts`
+
+**Step 1: Write the tests**
+
+```ts
+import { SELF } from 'cloudflare:test';
+import { describe, expect, it } from 'vitest';
+
+const ORIGIN = 'https://democracy.watch';
+
+describe('holding Worker', () => {
+  it('serves the holding page at / with 200', async () => {
+    const res = await SELF.fetch(`${ORIGIN}/`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('text/html; charset=utf-8');
+    const body = await res.text();
+    expect(body).toContain('<title>democracy.watch</title>');
+    expect(body).toContain('hello@democracy.watch');
+  });
+
+  it('returns 503 + Retry-After + the page for legacy app paths', async () => {
+    for (const path of ['/members', '/members/A000360', '/bills/hr-1-119', '/rankings', '/paused']) {
+      const res = await SELF.fetch(`${ORIGIN}${path}`);
+      expect(res.status, path).toBe(503);
+      expect(res.headers.get('retry-after'), path).toBe('86400');
+      expect(res.headers.get('cache-control'), path).toBe('no-store');
+      expect(await res.text(), path).toContain('hello@democracy.watch');
+    }
+  });
+
+  it('serves robots.txt', async () => {
+    const res = await SELF.fetch(`${ORIGIN}/robots.txt`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+    expect(await res.text()).toContain('User-agent: *');
+  });
+
+  it('returns 404 for favicon.ico', async () => {
+    const res = await SELF.fetch(`${ORIGIN}/favicon.ico`);
+    expect(res.status).toBe(404);
+  });
+
+  it('answers HEAD with headers and no body', async () => {
+    const res = await SELF.fetch(`${ORIGIN}/`, { method: 'HEAD' });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('');
+  });
+
+  it('rejects other methods with 405', async () => {
+    const res = await SELF.fetch(`${ORIGIN}/`, { method: 'POST', body: 'x' });
+    expect(res.status).toBe(405);
+    expect(res.headers.get('allow')).toBe('GET, HEAD');
+  });
+
+  it('sets security headers on every response', async () => {
+    for (const path of ['/', '/members', '/robots.txt', '/favicon.ico']) {
+      const res = await SELF.fetch(`${ORIGIN}${path}`);
+      expect(res.headers.get('content-security-policy'), path).toContain("default-src 'none'");
+      expect(res.headers.get('x-content-type-options'), path).toBe('nosniff');
+      expect(res.headers.get('strict-transport-security'), path).toBe('max-age=31536000');
+      expect(res.headers.get('referrer-policy'), path).toBe('strict-origin-when-cross-origin');
+    }
+  });
+});
+```
+
+**Step 2: Run the tests and confirm they fail**
+
+Run: `pnpm --filter @democracy-watch/holding test`
+Expected: FAIL, because `src/index.ts` does not exist.
+
+### Task 3: Implement the holding Worker
+
+**Files:**
+- Create: `packages/holding/src/page.ts`
+- Create: `packages/holding/src/index.ts`
+
+**Step 1: The page.** It is plain HTML with inline CSS: no JavaScript, no tracking, no external
+requests, so it satisfies the CSP above. The copy is neutral by construction: it describes the product
+and makes no claim about anyone.
+
+```ts
+export const HOLDING_PAGE = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>democracy.watch</title>
+<meta name="description" content="What members of Congress say, how they vote, and who funds them, side by side. Rebuilding; back in 2027.">
+<style>
+  :root { --bg: #fbfaf7; --fg: #1d1d1b; --muted: #5f5e58; --rule: #d9d6cc; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #141412; --fg: #ecebe6; --muted: #a3a29b; --rule: #3a3934; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 18px/1.6 Georgia, "Times New Roman", serif; }
+  main { max-width: 36rem; margin: 0 auto; padding: 18vh 16px 4rem; }
+  .mark { font: 600 0.95rem/1 ui-sans-serif, system-ui, sans-serif; letter-spacing: 0.02em; color: var(--muted); }
+  h1 { font-size: clamp(1.6rem, 5vw, 2.2rem); line-height: 1.2; margin: 1rem 0 1.25rem; font-weight: 600; }
+  p { margin: 0 0 1rem; }
+  .muted { color: var(--muted); }
+  hr { border: 0; border-top: 1px solid var(--rule); margin: 2rem 0 1rem; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <div class="mark">democracy.watch</div>
+  <h1>What they said, how they voted, and who funds them: side by side.</h1>
+  <p>We're rebuilding. When the site returns, it will show every member of Congress, and the people
+  running against them, the same way: their public statements, their recorded votes and their campaign
+  funding, from official sources, with links to every original.</p>
+  <p class="muted">Back in 2027.</p>
+  <hr>
+  <p class="muted">Questions or press: <a href="mailto:hello@democracy.watch">hello@democracy.watch</a></p>
+</main>
+</body>
+</html>`;
+```
+
+**Step 2: The Worker**
+
+```ts
+import { HOLDING_PAGE } from './page';
+
+const HTML = 'text/html; charset=utf-8';
+const RETRY_AFTER_SECONDS = '86400';
+const ROBOTS = 'User-agent: *\nAllow: /\n';
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'content-security-policy':
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+  'strict-transport-security': 'max-age=31536000',
+  'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+};
+
+function respond(
+  method: string,
+  body: string | null,
+  status: number,
+  headers: Record<string, string>,
+): Response {
+  return new Response(method === 'HEAD' ? null : body, {
+    status,
+    headers: { ...SECURITY_HEADERS, ...headers },
+  });
+}
+
+export default {
+  async fetch(request): Promise<Response> {
+    const { method } = request;
+    if (method !== 'GET' && method !== 'HEAD') {
+      return respond(method, null, 405, { allow: 'GET, HEAD' });
+    }
+
+    const { pathname } = new URL(request.url);
+    switch (pathname) {
+      case '/':
+        return respond(method, HOLDING_PAGE, 200, { 'content-type': HTML, 'cache-control': 'public, max-age=300' });
+      case '/robots.txt':
+        return respond(method, ROBOTS, 200, {
+          'content-type': 'text/plain; charset=utf-8',
+          'cache-control': 'public, max-age=3600',
+        });
+      case '/favicon.ico':
+        return respond(method, null, 404, { 'cache-control': 'public, max-age=3600' });
+      default:
+        // Every legacy app URL: "temporarily unavailable", so crawlers keep the URL for the rebuild.
+        return respond(method, HOLDING_PAGE, 503, {
+          'content-type': HTML,
+          'retry-after': RETRY_AFTER_SECONDS,
+          'cache-control': 'no-store',
+        });
+    }
+  },
+} satisfies ExportedHandler;
+```
+
+**Step 3: Run tests and typecheck**
+
+Run: `pnpm --filter @democracy-watch/holding test && pnpm --filter @democracy-watch/holding typecheck`
+Expected: 7 tests PASS; `tsc` exits 0.
+
+**Step 4: Look at it locally**
+
+Run: `pnpm --filter @democracy-watch/holding dev`, then open `http://localhost:8787` in light and dark
+mode at phone width.
+
+**Step 5: Commit**
+
+```bash
+git add packages/holding pnpm-lock.yaml
+git commit -m "feat(holding): Cloudflare Worker holding page to replace the broken live site"
+```
+
+### Task 4: Deploy to workers.dev (needs Daniel)
+
+**Step 1:** Daniel authenticates once: `! pnpm --filter @democracy-watch/holding exec wrangler login`
+**Step 2:** `pnpm --filter @democracy-watch/holding run deploy`
+**Step 3: Verify**
+
+```bash
+curl -sI https://democracy-watch-holding.<subdomain>.workers.dev/         # 200
+curl -sI https://democracy-watch-holding.<subdomain>.workers.dev/members  # 503, retry-after: 86400
+```
+
+### Task 5: Fix mail authentication (needs Daniel; ~15 min)
+
+Follow `docs/phase-0-correspondence.md` §0 in **Squarespace** → Domains → democracy.watch → DNS. (The
+`ns-cloud-b*.googledomains.com` nameservers are Squarespace's inherited Google Domains DNS, not a GCP project.) *Alternative:* if Tasks 6–7 will finish within a day or two, make the same three changes in the
+Cloudflare zone before the cutover instead, so they go live with it.
+
+Verify: `dig +short TXT google._domainkey.democracy.watch`, `dig +short TXT democracy.watch`,
+`dig +short TXT _dmarc.democracy.watch`. Then send a message to Gmail and confirm *Show original* reports
+SPF, DKIM and DMARC as PASS.
+
+### Task 6: Create the Cloudflare zone with exact record parity
+
+**Step 1:** Squarespace has no zone-file export. Copy the complete record list from Squarespace → Domains →
+democracy.watch → DNS, **including presets** (e.g. the Google Workspace MX preset), as a screenshot or pasted
+text. Keep it in the scratchpad, **not** the repo. Cross-check it against what `dig` sees at
+`@ns-cloud-b1.googledomains.com` (gap analysis §6.1 already lists apex A, www CNAME, MX and the apex DKIM TXT).
+**Step 2:** Create the `democracy.watch` zone in Cloudflare (railheadlabs account; dashboard or `cf` CLI).
+Let its scan import records, then add anything from Step 1 the scan missed. Set every MX and TXT record to DNS-only (grey cloud).
+**Step 3: Parity check.** Before touching nameservers, compare every name and type between the old and
+new nameservers:
+
+```bash
+OLD=$(dig +short NS democracy.watch | head -1)
+NEW=<one of the two Cloudflare nameservers shown on the zone overview>
+for t in A AAAA CNAME MX TXT; do
+  for n in democracy.watch www.democracy.watch _dmarc.democracy.watch google._domainkey.democracy.watch; do
+    diff <(dig +short $t $n @$OLD | sort) <(dig +short $t $n @$NEW | sort) >/dev/null \
+      || echo "MISMATCH $t $n"
+  done
+done
+```
+
+Expected: no output apart from the www/apex A/CNAME records that intentionally move to the Worker in
+Task 8. **MX must match exactly.** Mail is the thing this step can break.
+
+### Task 7: Nameserver cutover (needs Daniel)
+
+**Step 1:** At Squarespace Domains, replace the nameservers with the two Cloudflare nameservers.
+**Step 2:** Wait for the zone to show **Active**, then re-run the Task 6 parity loop against public
+resolvers (`@1.1.1.1`, `@8.8.8.8`).
+**Step 3:** Send a test message to and from `hello@democracy.watch`.
+
+### Task 8: Point the domain at the holding Worker
+
+**Files:**
+- Modify: `packages/holding/wrangler.jsonc`
+
+**Step 1:** Delete the old apex and `www` A/CNAME records that point at Vercel.
+**Step 2:** Add the routes:
+
+```jsonc
+  "routes": [
+    { "pattern": "democracy.watch", "custom_domain": true },
+    { "pattern": "www.democracy.watch", "custom_domain": true }
+  ]
+```
+
+**Step 3:** `pnpm --filter @democracy-watch/holding run deploy`
+**Step 4: Verify**
+
+```bash
+for h in democracy.watch www.democracy.watch; do
+  curl -sI https://$h/ | head -1                                   # HTTP/2 200
+  curl -sI https://$h/members | grep -iE '^(HTTP|retry-after)'     # 503, retry-after: 86400
+done
+```
+
+**Step 5:** Remove the domains from the Vercel project. Then pause or delete the project, but only after
+Step 4 passes.
+**Step 6: Commit**
+
+```bash
+git add packages/holding/wrangler.jsonc
+git commit -m "feat(holding): serve democracy.watch and www from the holding Worker"
+```
+
+### Task 9: Registrar transfer (later; needs Daniel)
+
+After the zone has been Active for a few days: remove `clientTransferProhibited` at Squarespace, get the
+auth code, and start the transfer in Cloudflare Registrar (`.watch` is supported). The transfer adds a
+year to the 2027-01-26 expiry. **Finish it well before then.**
+
+---
+
+# M1 — CI and the data tier
+
+**Exit:** CI runs typecheck, unit tests and real-Postgres tests on every push. Migrations apply cleanly to
+RDS. A Worker reads RDS through Hyperdrive with TLS verified, and its latency is measured and recorded.
+
+### Task 10: The migration runner must speak TLS
+
+`packages/database/src/migrate.ts` sets `ssl: false` whenever `DATABASE_URL` is set. RDS forces TLS
+(`rds.force_ssl=1`), so migrations from a laptop would fail.
+
+**Files:**
+- Create: `packages/database/src/ssl-config.ts`
+- Create: `packages/database/src/ssl-config.test.ts`
+- Modify: `packages/database/src/migrate.ts` (the `Pool` construction)
+- Modify: `packages/database/package.json` (add `vitest` and a `test` script)
+
+**Step 1: Failing test**
+
+```ts
+import { describe, expect, it } from 'vitest';
+import { sslConfigFromUrl } from './ssl-config';
+
+const readCa = (path: string) => `CA(${path})`;
+
+describe('sslConfigFromUrl', () => {
+  it('disables TLS when the URL has no sslmode (local and CI Postgres)', () => {
+    expect(sslConfigFromUrl('postgres://u:p@localhost:5432/db', readCa)).toBe(false);
+  });
+  it('requires TLS without verification for sslmode=require', () => {
+    expect(sslConfigFromUrl('postgres://u:p@h/db?sslmode=require', readCa)).toEqual({ rejectUnauthorized: false });
+  });
+  it('verifies against the CA bundle for sslmode=verify-full', () => {
+    expect(sslConfigFromUrl('postgres://u:p@h/db?sslmode=verify-full&sslrootcert=/tmp/rds.pem', readCa))
+      .toEqual({ rejectUnauthorized: true, ca: 'CA(/tmp/rds.pem)' });
+  });
+  it('refuses verify-full without a CA path rather than silently downgrading', () => {
+    expect(() => sslConfigFromUrl('postgres://u:p@h/db?sslmode=verify-full', readCa)).toThrow(/sslrootcert/);
+  });
+});
+```
+
+Run: `pnpm --filter @democracy-watch/database test`. Expected: FAIL (module not found).
+
+**Step 2: Implementation**
+
+```ts
+export type SslConfig = false | { rejectUnauthorized: boolean; ca?: string };
+
+export function sslConfigFromUrl(databaseUrl: string, readCa: (path: string) => string): SslConfig {
+  const params = new URL(databaseUrl).searchParams;
+  const mode = params.get('sslmode');
+  if (!mode || mode === 'disable') return false;
+  if (mode === 'require') return { rejectUnauthorized: false };
+  if (mode === 'verify-full' || mode === 'verify-ca') {
+    const caPath = params.get('sslrootcert');
+    if (!caPath) throw new Error(`sslmode=${mode} needs sslrootcert=<path to CA bundle>`);
+    return { rejectUnauthorized: true, ca: readCa(caPath) };
+  }
+  throw new Error(`Unsupported sslmode: ${mode}`);
+}
+```
+
+In `migrate.ts`, replace `ssl: process.env.DATABASE_URL ? false : { rejectUnauthorized: false }` with:
+
+```ts
+ssl: process.env.DATABASE_URL
+  ? sslConfigFromUrl(process.env.DATABASE_URL, (p) => readFileSync(p, 'utf-8'))
+  : { rejectUnauthorized: false },
+```
+
+Run the tests again. Expected: 4 PASS. **Commit.**
+
+### Task 11: CI — typecheck, unit tests, migrations on real Postgres
+
+**Files:**
+- Create: `.github/workflows/ci.yml`
+
+```yaml
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: dw
+          POSTGRES_PASSWORD: dw
+          POSTGRES_DB: democracy_watch
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U dw -d democracy_watch"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      DATABASE_URL: postgres://dw:dw@localhost:5432/democracy_watch
+      CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE: postgres://dw:dw@localhost:5432/democracy_watch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Apply all migrations to a real Postgres
+        run: pnpm --filter @democracy-watch/database migrate
+      - name: Migrations are idempotent (second run is all skips)
+        run: pnpm --filter @democracy-watch/database migrate | tee /tmp/m2.log && ! grep -q '^Running ' /tmp/m2.log
+      - run: pnpm build
+      - run: pnpm test
+```
+
+Push to a branch and confirm the run is green. If `pnpm build` fails on the Next.js app for want of env
+vars, set placeholder `NEXT_PUBLIC_*` values in the job's `env:`. **Do not** skip the web build. **Commit.**
+
+### Task 12: The first real-Postgres integration tests
+
+Implement properties **#2** (a poison item reaches `dead`), **#1** (no double claim) and **#10** (N
+concurrent `tryConsume` grant exactly C) from `docs/integration-test-requirements.md`, in that order. #2 is
+the critical defect the September review found.
+
+**Before writing them,** read the queue and limiter sources (find them with
+`grep -rl "work_items\|rate_limit_buckets" packages/*/src`) and their existing unit tests. These tests
+must run against `DATABASE_URL`, **skip** with a clear message when it is unset (so the unit suite still
+runs offline), and use a fixture that **crosses the boundary** under test: `max_attempts` reached, N > C.
+**Commit each test separately.**
+
+### Task 13: Cloudflare IP ranges as code
+
+**Files:**
+- Create: `packages/infrastructure/src/cloudflare-ips.ts`
+- Create: `packages/infrastructure/src/cloudflare-ips.test.ts`
+- Create: `packages/infrastructure/scripts/refresh-cloudflare-ips.mjs`
+
+`cloudflare-ips.ts` holds the 15 IPv4 CIDRs from `https://api.cloudflare.com/client/v4/ips`, verified on
+2026-11-04 with etag `38f79d050aa027e3be3865e495dcc9bc`. Record the etag in a comment. The refresh script
+fetches the API and rewrites the file. The test asserts that every entry is a valid IPv4 CIDR and that
+there are at least 10 of them. **Commit.**
+
+### Task 14: Replace the old CDK app with one `DataStack`
+
+The old stacks (Aurora, NAT, VPC endpoints, Lambda/API Gateway, Step Functions) were torn down in April,
+and they were 97% of the old bill. Delete them; git history keeps them.
+
+**Files:**
+- Delete: `packages/infrastructure/src/stacks/*`, `packages/infrastructure/src/config.ts`
+- Create: `packages/infrastructure/src/stacks/data-stack.ts`
+- Create: `packages/infrastructure/src/stacks/data-stack.test.ts`
+- Modify: `packages/infrastructure/src/app.ts`
+- Modify: `packages/infrastructure/package.json` (bump `aws-cdk-lib` / `aws-cdk` to current; drop the
+  per-stack deploy scripts)
+
+First confirm nothing imports the old stacks: `grep -rn "infrastructure/src" packages --include=*.ts`.
+
+**Step 1: Failing test** (`aws-cdk-lib/assertions`):
+
+```ts
+import { App } from 'aws-cdk-lib';
+import { Match, Template } from 'aws-cdk-lib/assertions';
+import { describe, expect, it } from 'vitest';
+import { CLOUDFLARE_IPV4_CIDRS } from '../cloudflare-ips';
+import { DataStack } from './data-stack';
+
+function synth(adminCidr?: string) {
+  const app = new App();
+  const stack = new DataStack(app, 'T', { env: { account: '111111111111', region: 'us-east-1' }, adminCidr });
+  return Template.fromStack(stack);
+}
+
+describe('DataStack', () => {
+  it('runs Postgres 17, public, encrypted, deletion-protected, snapshot on delete', () => {
+    const t = synth();
+    t.hasResource('AWS::RDS::DBInstance', {
+      DeletionPolicy: 'Snapshot',
+      Properties: Match.objectLike({
+        Engine: 'postgres',
+        EngineVersion: Match.stringLikeRegexp('^17'),
+        PubliclyAccessible: true,
+        StorageEncrypted: true,
+        DeletionProtection: true,
+        BackupRetentionPeriod: 7,
+        DBInstanceClass: 'db.t4g.micro',
+      }),
+    });
+  });
+
+  it('forces TLS', () => {
+    synth().hasResourceProperties('AWS::RDS::DBParameterGroup', {
+      Parameters: Match.objectLike({ 'rds.force_ssl': '1' }),
+    });
+  });
+
+  it('has no NAT gateway (the line that was half the old bill)', () => {
+    synth().resourceCountIs('AWS::EC2::NatGateway', 0);
+  });
+
+  it('admits only Cloudflare ranges on 5432, never the whole internet', () => {
+    const sgs = synth().findResources('AWS::EC2::SecurityGroup');
+    const ingress = Object.values(sgs).flatMap((r: any) => r.Properties.SecurityGroupIngress ?? []);
+    expect(ingress.map((r: any) => r.CidrIp).sort()).toEqual([...CLOUDFLARE_IPV4_CIDRS].sort());
+    expect(ingress.every((r: any) => r.FromPort === 5432 && r.ToPort === 5432)).toBe(true);
+  });
+
+  it('adds the operator /32 only when given', () => {
+    const sgs = synth('203.0.113.7/32').findResources('AWS::EC2::SecurityGroup');
+    const cidrs = Object.values(sgs).flatMap((r: any) => r.Properties.SecurityGroupIngress ?? []).map((r: any) => r.CidrIp);
+    expect(cidrs).toContain('203.0.113.7/32');
+  });
+});
+```
+
+**Step 2: Implementation** — `data-stack.ts`:
+
+```ts
+import * as cdk from 'aws-cdk-lib';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import * as rds from 'aws-cdk-lib/aws-rds';
+import { Construct } from 'constructs';
+import { CLOUDFLARE_IPV4_CIDRS } from '../cloudflare-ips';
+
+export interface DataStackProps extends cdk.StackProps {
+  /** Operator /32 for running migrations from a laptop. Omit it and only Cloudflare can connect. */
+  readonly adminCidr?: string;
+}
+
+export class DataStack extends cdk.Stack {
+  constructor(scope: Construct, id: string, props: DataStackProps) {
+    super(scope, id, props);
+
+    const vpc = new ec2.Vpc(this, 'Vpc', {
+      ipAddresses: ec2.IpAddresses.cidr('10.40.0.0/16'),
+      maxAzs: 2,
+      natGateways: 0,
+      subnetConfiguration: [{ name: 'public', subnetType: ec2.SubnetType.PUBLIC, cidrMask: 24 }],
+    });
+
+    const sg = new ec2.SecurityGroup(this, 'PostgresSg', {
+      vpc,
+      description: 'Postgres: Cloudflare Hyperdrive and the operator only',
+      allowAllOutbound: false,
+    });
+    for (const cidr of CLOUDFLARE_IPV4_CIDRS) {
+      sg.addIngressRule(ec2.Peer.ipv4(cidr), ec2.Port.tcp(5432), `Cloudflare ${cidr}`);
+    }
+    if (props.adminCidr) {
+      sg.addIngressRule(ec2.Peer.ipv4(props.adminCidr), ec2.Port.tcp(5432), 'Operator');
+    }
+
+    const engine = rds.DatabaseInstanceEngine.postgres({ version: rds.PostgresEngineVersion.VER_17 });
+    const parameterGroup = new rds.ParameterGroup(this, 'Params', {
+      engine,
+      parameters: { 'rds.force_ssl': '1', log_statement: 'ddl', log_min_duration_statement: '1000' },
+    });
+
+    const db = new rds.DatabaseInstance(this, 'Postgres', {
+      engine,
+      instanceType: ec2.InstanceType.of(ec2.InstanceClass.BURSTABLE4_GRAVITON, ec2.InstanceSize.MICRO),
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
+      publiclyAccessible: true,
+      securityGroups: [sg],
+      databaseName: 'democracy_watch',
+      credentials: rds.Credentials.fromGeneratedSecret('dw_admin'),
+      parameterGroup,
+      allocatedStorage: 20,
+      maxAllocatedStorage: 100,
+      storageType: rds.StorageType.GP3,
+      storageEncrypted: true,
+      multiAz: false,
+      backupRetention: cdk.Duration.days(7),
+      deleteAutomatedBackups: false,
+      deletionProtection: true,
+      removalPolicy: cdk.RemovalPolicy.SNAPSHOT,
+      autoMinorVersionUpgrade: true,
+    });
+
+    new cdk.CfnOutput(this, 'Endpoint', { value: db.dbInstanceEndpointAddress });
+    new cdk.CfnOutput(this, 'AdminSecretArn', { value: db.secret!.secretArn });
+  }
+}
+```
+
+`app.ts`:
+
+```ts
+#!/usr/bin/env node
+import * as cdk from 'aws-cdk-lib';
+import { DataStack } from './stacks/data-stack';
+
+const app = new cdk.App();
+new DataStack(app, 'DemocracyWatch-Data', {
+  env: { account: '113938649684', region: 'us-east-1' },
+  adminCidr: app.node.tryGetContext('adminCidr'),
+  description: 'democracy.watch: RDS Postgres for Cloudflare Workers via Hyperdrive',
+});
+cdk.Tags.of(app).add('project', 'democracy-watch');
+```
+
+Run: `pnpm --filter @democracy-watch/infrastructure test` → 5 PASS; then `pnpm --filter
+@democracy-watch/infrastructure exec cdk synth` → one stack. **Commit.**
+
+### Task 15: Deploy the data stack and migrate (needs Daniel's go-ahead)
+
+```bash
+export AWS_PROFILE=vpcopilot AWS_REGION=us-east-1
+pnpm --filter @democracy-watch/infrastructure exec cdk diff     # review: one VPC, one SG, one RDS, one secret
+pnpm --filter @democracy-watch/infrastructure exec cdk deploy \
+  -c adminCidr=$(curl -s https://checkip.amazonaws.com)/32
+```
+
+If the `CDKToolkit` bootstrap version is too old for the current `aws-cdk-lib`, run `cdk bootstrap
+aws://113938649684/us-east-1` first.
+
+Then migrate over verified TLS:
+
+```bash
+curl -so "$SCRATCH/rds-global-bundle.pem" https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+# Read the admin password from the secret named in the AdminSecretArn output, then:
+DATABASE_URL="postgres://dw_admin:<pw>@<endpoint>:5432/democracy_watch?sslmode=verify-full&sslrootcert=$SCRATCH/rds-global-bundle.pem" \
+  pnpm --filter @democracy-watch/database migrate
+```
+
+Expected: 001–014 run, and a second run skips all of them. **Then remove the operator ingress rule**
+(redeploy without `-c adminCidr`).
+
+### Task 16: App role and Hyperdrive
+
+**Files:**
+- Create: `packages/database/src/roles/app-role.sql`
+
+```sql
+-- Idempotent. Run as dw_admin after migrations. Set the password separately: \password dw_app
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'dw_app') THEN CREATE ROLE dw_app LOGIN; END IF;
+END $$;
+GRANT CONNECT ON DATABASE democracy_watch TO dw_app;
+DO $$
+DECLARE s text;
+BEGIN
+  FOR s IN SELECT nspname FROM pg_namespace
+           WHERE nspname NOT LIKE 'pg\_%' AND nspname <> 'information_schema' LOOP
+    EXECUTE format('GRANT USAGE ON SCHEMA %I TO dw_app', s);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO dw_app', s);
+    EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO dw_app', s);
+    EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE dw_admin IN SCHEMA %I
+                    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dw_app', s);
+  END LOOP;
+END $$;
+```
+
+Then upload the RDS CA and create the Hyperdrive config with full verification:
+
+```bash
+npx wrangler cert upload certificate-authority --ca-cert "$SCRATCH/rds-global-bundle.pem" --name rds-global-bundle
+npx wrangler hyperdrive create dw-postgres \
+  --connection-string="postgres://dw_app:<pw>@<endpoint>:5432/democracy_watch" \
+  --sslmode verify-full --ca-certificate-id <id from the upload>
+```
+
+**Commit** the SQL file. Credentials never go in the repo.
+
+### Task 17: `packages/edge-health`, the first Worker on Hyperdrive
+
+**Files:** `packages/edge-health/{package.json,wrangler.jsonc,tsconfig.json,vitest.config.ts,src/index.ts,test/index.test.ts}`
+
+These are the same shape as `packages/holding`, plus `"compatibility_flags": ["nodejs_compat"]`, a
+`pg` (≥ 8.16.3) dependency, and:
+
+```jsonc
+"hyperdrive": [{ "binding": "HYPERDRIVE", "id": "<id from Task 16>",
+                 "localConnectionString": "postgres://dw:dw@localhost:5432/democracy_watch" }]
+```
+
+`GET /health/db` connects with `new Client({ connectionString: env.HYPERDRIVE.connectionString })`, runs
+`SELECT extversion FROM pg_extension WHERE extname = 'vector'`, and returns
+`{ ok, pgvector, ms }`. On failure it returns a 503 with a generic body and logs the error (never echo
+it). Every other path returns 404.
+
+Test (runs in CI against the service container): `/health/db` → 200, `ok: true`, `pgvector` non-null.
+This endpoint later becomes the dead-man's switch target. **Commit.**
+
+### Task 18: Measure, then record
+
+Deploy `edge-health`. Run 50 requests to `/health/db`. Record cold and warm p50/p95 in this file under
+**Results**, along with the date and the client location. These numbers are the input to the M3
+rendering decision.
+
+---
+
+## Results
+
+*(filled in as tasks complete)*
+
+- **2026-11-04 — Tasks 1–3 done (not yet committed).** `packages/holding`: 7/7 tests pass in workerd,
+  `tsc` is clean, and the dry-run bundle is 3.53 KiB with no bindings. **Gotcha:** vitest 5 needs Vite ≥ 6,
+  but the workspace hoists Vite 5 from the older vitest 2 packages, so `vite` is pinned in the package.
+  Then Task 4 (Daniel runs `wrangler login`).
+- **2026-11-04 — Task 4 done.** Cloudflare account: **"Dan@railheadlabs.com's Account"**
+  (`7667a089f158acb4987e305681b3ec71`). Daniel chose to keep democracy.watch's Workers, zone and registrar
+  there rather than in a separate account. Live at https://democracy-watch-holding.railhead-labs-site.workers.dev
+  (version `b5519043`). Verified with curl: `/` 200 · legacy paths 503 + `retry-after: 86400` + `no-store` ·
+  robots 200 · favicon 404 · POST 405 · CSP/HSTS/nosniff present.
+  **Gotcha:** `pnpm --filter X deploy` runs pnpm's built-in `deploy`, not the script. Use `pnpm --filter X run deploy`.
