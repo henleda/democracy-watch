@@ -8,7 +8,8 @@ This is the 8th bounded context in the modular monolith, joining: members, votin
 
 ## Legal Note
 
-Senate ethics rules (EIGA § 13107) prohibit use of financial disclosure data for commercial purposes **except by news and communications media for dissemination to the general public**. Democracy.Watch qualifies under this exemption as a civic transparency / news media platform, especially as a 501(c)(3). However:
+Senate ethics rules (EIGA § 13107) prohibit use of financial disclosure data for commercial purposes **except by news and communications media for dissemination to the general public**. Democracy.Watch is a **for-profit company** (decided 2026-11-04; it never filed as a 501(c)(3)) and relies on this exemption as a civic news and communications platform. Attorney confirmation is a Phase 0 item. Binding rule until then:
+- **Disclosure-derived data appears only on the free public site, never in any paid product** (API, datasets, services deliverables, corpus licence). See `docs/phases/PHASE_5_MONETIZATION.md`
 - Do not sell raw disclosure data as a standalone product
 - Frame all features as public interest journalism / civic education
 - Include attribution to source (House Clerk / Senate eFD)

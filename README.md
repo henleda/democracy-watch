@@ -163,16 +163,20 @@ deviation_score = 100 - (aligned_votes / total_matched_votes * 100)
 
 ### Revenue Streams
 
-| Tier | Price | Features |
-|------|-------|----------|
-| **Free** | $0 | Zip lookup, basic profiles, top 10 rankings, 100 req/day |
-| **Citizen** | $5/mo | Full details, funding correlations, alerts, ad-free, 1K req/day |
-| **Researcher** | $25/mo | API access, bulk export, historical data, 100K req/mo |
-| **Organization** | $100/mo | 1M req/mo, webhooks, priority support, SLA |
+A self-sustaining, solo for-profit (decided 2026-11-04). The voter site is **free forever**; revenue comes
+from buyers who want accuracy and symmetry, never from campaigns, parties or advertisers. Full model:
+[`docs/phases/PHASE_5_MONETIZATION.md`](docs/phases/PHASE_5_MONETIZATION.md).
+
+| Layer | What | Price |
+|-------|------|-------|
+| **Free** | The voter site, no account needed | $0 |
+| **Floor** | Self-serve API + bulk data, incl. industry-coded FEC contributions | Free key · Pro $49/mo |
+| **Bridge** | Fixed-price pipeline runs on a member's or delegation's public speech | $2–5K / member · $10–25K / delegation |
+| **Anchor** | Non-exclusive licence of the statement corpus | $10–50K/yr per buyer |
 
 ### Corporate Structure
 
-We're incorporating as a **Public Benefit Corporation** to balance commercial sustainability with mission protection. This structure:
+We plan to incorporate as a **Public Benefit Corporation** (attorney to confirm) to balance commercial sustainability with mission protection. This structure:
 - Legally enshrines political accountability in our charter
 - Allows commercial revenue without non-profit restrictions
 - Protects the mission from being diluted by profit pressure

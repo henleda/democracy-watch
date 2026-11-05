@@ -1,98 +1,212 @@
 # Phase 0 — Start every clock you don't control
 
-**Week 1. ~10 hours, all correspondence. Nothing here blocks any code; everything here gates a later phase.**
+**Revised 2026-11-04 for the for-profit decision.** democracy.watch is now a **for-profit, self-sustaining,
+solo company**. A public benefit corporation is the leading entity option, and the attorney confirms it (§3).
+Every draft below that said "non-commercial" has been rewritten. **Never describe the project as
+non-commercial again.** A data licence, research access grant or insurance policy obtained on that
+description stops being valid the day the first invoice goes out. The revenue model is in
+`docs/phases/PHASE_5_MONETIZATION.md`.
 
-Send these five before writing Phase 1 code. The lead times are the point: the FEC answer changes a backfill
-from 60 hours to 8.3, and the Internet Archive answer gates Phase 6 roughly thirteen months out.
+Nothing here blocks code. Everything here gates a later phase or a revenue stream.
 
 | # | Action | Gates | Lead time |
 |---|--------|-------|-----------|
-| 1 | FEC rate-limit increase | Phase 2 backfill duration | days–weeks |
-| 2 | Separate api.data.gov keys | Phase 2 throughput | minutes (self-service) |
-| 3 | Internet Archive research access | **Phase 6 entirely** | weeks–months |
-| 4 | Vote Smart PCT quote | Phase 4 challenger coverage | weeks |
-| 5 | Insurance quotes + attorney intro | **Phase 5 entirely** | weeks |
+| 0 | Fix mail authentication on democracy.watch | Every email below sent from `@democracy.watch` | 15 min + propagation |
+| 1 | ~~FEC rate-limit increase~~ | **Superseded.** Not granted; bulk files replace the backfill | — |
+| 2 | Separate api.data.gov keys | Phase 2 throughput | **Done** |
+| 3 | **Attorney intro + entity** | **Insurance, Stripe, and every paid stream** (now the critical path) | 1–3 weeks |
+| 4 | Insurance quotes, two configurations | Phase 5; **informs decision Q1** | weeks |
+| 5 | Internet Archive research access | Phase 6 broadcast coverage | weeks–months |
+| 6 | Vote Smart PCT quote | Phase 4 challenger coverage | weeks |
+| 7 | Market validation, five emails | The services revenue stream | 2–4 weeks for replies |
+
+> **If any of #3–#6 already went out with the old "non-commercial" wording**, send a short correction before
+> anything else: "I described the project as non-commercial; it is now a for-profit company, and I want your
+> answer to be based on that." Getting caught later is worse.
 
 ---
 
-## 1. FEC rate-limit increase — `APIinfo@fec.gov`
+## 0. Mail authentication — do this first
 
-> **Highest time-value item in the entire plan.** Default is 1,000 req/hr; the documented ceiling on request is
-> 7,200/hr. That turns a 60-hour FEC backfill into 8.3 hours — 51.7 hours saved for one email.
+As verified on 2026-10-31, the **DKIM key sits at the apex instead of `google._domainkey`**, and there is **no
+SPF and no DMARC**. Gmail and Yahoo now require authentication from every sender, so cold email from
+`@democracy.watch` to people who don't know you will land in spam or bounce. That would sink #7 outright.
 
-**Subject:** Rate limit increase request — OpenFEC API
+Fix it now in **Squarespace** (Domains → democracy.watch → DNS → custom records). The nameservers are named
+`*.googledomains.com` because Squarespace inherited Google Domains' DNS, but the records are edited at
+Squarespace. Don't wait for the Cloudflare cutover; that step copies the fixed records later. The records:
 
-> Hello,
->
-> I'm building a non-commercial civic transparency project that correlates congressional voting records with
-> campaign finance data, and I'd like to request an increase to my OpenFEC API rate limit.
->
-> **Current usage plan:** a one-time historical backfill of committee and contribution data for members of the
-> 118th and 119th Congresses, followed by a nightly incremental sync. At the default 1,000 requests/hour the
-> initial backfill takes roughly 60 hours of continuous polling; at 7,200/hour it completes in about 8.
->
-> **My api.data.gov key** is registered to `dhenley@utexas.edu`. I'm requesting the 7,200/hour tier.
->
-> The client honors `Retry-After`, backs off exponentially on 429 and 5xx, and reads rate-limit headers to
-> stay under budget — I'd rather finish the backfill in one window than hammer the API for days.
->
-> Happy to answer any questions about the project or the access pattern.
->
-> Thanks,
-> Daniel Henley
+| Name | Type | Value |
+|---|---|---|
+| `google._domainkey.democracy.watch` | TXT | The `v=DKIM1; k=rsa; p=…` value now at the apex (or regenerate: Google Admin → Apps → Gmail → Authenticate email) |
+| `democracy.watch` | TXT | `v=spf1 include:_spf.google.com ~all` |
+| `_dmarc.democracy.watch` | TXT | `v=DMARC1; p=none; rua=mailto:hello@democracy.watch` |
+
+Then **delete the DKIM value from the apex**. Start DMARC at `p=none` and tighten it to `quarantine` after two
+weeks of clean reports. To verify, send a message to a Gmail address and choose *Show original*. You want
+SPF, DKIM and DMARC all to say **PASS**.
 
 ---
 
-## 2. Separate `api.data.gov` keys — self-service, 5 minutes
+## 1. FEC rate-limit increase — superseded
 
-Register **two distinct keys** at <https://api.data.gov/signup/> — one for Congress.gov, one for FEC.
-
-> **Why this matters:** api.data.gov documents that limits apply *across all api.data.gov API requests* for a
-> given key. A single key shared between Congress.gov and FEC may silently halve your effective throughput
-> with no error and no header indicating why. Two keys, two budgets.
-
-Store as `CONGRESS_API_KEY` and `FEC_API_KEY` — Fly secrets, not `.env`.
+Elevated access was not granted (reported 2026-10-31). It no longer matters. FEC bulk ZIPs need no key, so
+the 60-hour API backfill becomes one container pass, and the API is used only for daily deltas at the
+default 1,000 req/hr. See `docs/plans/2026-10-31-cloudflare-platform-gap-analysis.md` §5.
 
 ---
 
-## 3. Internet Archive research access — TV News Archive caption files
+## 2. Separate `api.data.gov` keys — done
 
-> Gates Phase 6 entirely. Caption files currently carry `access-restricted-item=true` and return HTTP 403.
-> There is no published program and no SLA — this is a relationship, not an API signup, so it needs the
-> longest lead time of anything here.
+- **FEC** → `dan@democracy.watch`
+- **Congress.gov** → `dhenley@utexas.edu`
+
+Two keys, two budgets: api.data.gov limits apply across every API that shares a key. Store them as Worker
+secrets (`wrangler secret put CONGRESS_API_KEY`, `FEC_API_KEY`), never in `.env`.
+
+> **For a company, consider re-registering the Congress.gov key under `dan@democracy.watch`** once §0 is
+> done. The company's data access shouldn't depend on a university account that can lapse.
+
+---
+
+## 3. Attorney intro + entity — now the critical path
+
+**Book a media-law attorney with startup and entity experience for a 60–90 minute intro call.** Three things
+depend on it: insurance binds to an entity, Stripe and a business bank account need one, and two of the
+data-source rules below decide what the paid products may legally contain.
+
+Scope, in priority order:
+
+1. **Entity.** A PBC (the README already says so) or an LLC that can convert later; Delaware or Texas. The
+   constraints from the 2026-11-04 decision are solo, self-funded, and venture-optional. Keep the door open
+   cheaply: no exclusive data deals, and a structure that can take investment later.
+2. **FEC sale-or-use rule** (52 U.S.C. § 30111(a)(4), 11 C.F.R. § 104.15) as applied to the paid API, the
+   datasets and the services deliverables. *Position to test:* paid products carry **no individual
+   contributor names or addresses**; contributions are aggregated to employer, industry or geography. Is
+   that sufficient? Is AI industry coding of individual contributions inside a paid dataset a problem?
+3. **EIGA § 13107** (personal financial disclosures). *Position to test:* disclosure-derived data appears
+   **only on the free public site, never in any paid product.** Confirm that, and confirm that a for-profit
+   still qualifies for the news-and-communications-media exception.
+4. **Rights in source media for a commercially licensed corpus.** Floor video is produced by the House and
+   Senate. Committee video is mixed. Some coverage is C-SPAN-produced. Then there are Internet Archive
+   broadcast captions, campaign sites and social video. Which of these can go into a licensed dataset as
+   text, and which only as a pointer (source ID + timecode)?
+5. **Services contract template.** Scope by a client-approved manifest. Deliverables are AI-assisted,
+   source-linked and not warranted complete. The client verifies before publication. We retain the derived
+   data; the client gets a licence plus an optional 30–90-day embargo. Include a limitation of liability.
+6. **Corpus licence template** for AI-lab and research buyers: non-exclusive, provenance per record, and
+   source terms passed through, including no-training clauses where a source requires them.
+7. *Carried over:* claim taxonomy, corrections and right-of-reply policy. These only matter if Q1 keeps
+   verdicts.
+
+---
+
+## 4. Insurance — two configurations, AI pipeline fully disclosed
+
+> Insurance is the largest recurring line in the product, roughly 6× infrastructure, and the policy is
+> claims-made, so a pause costs coverage. **Ask for two quotes.** The price gap between (A) and (B) is direct
+> input to decision Q1. A decline on (B) settles Q1. A decline on (A) means the records-only ledger is the
+> permanent product.
+
+**Brokers to approach:** specialty media and tech E&O brokers (Hiscox, Chubb, Axis), plus any broker who
+places media liability for small digital publishers. Ask each the same questions. Get quotes now; bind once
+the entity exists.
+
+**Disclose fully and don't soften anything. A policy obtained on an incomplete description is not a policy.**
+Don't send until the bracketed line is true of what you will actually build.
+
+> I'm seeking quotes for media liability / publishers' E&O and, if you place it, technology / professional
+> E&O, for a small company that is being formed now. Single operator.
+>
+> **The business has three activities:**
+>
+> 1. **A free public website** (democracy.watch) publishing (a) public records verbatim: congressional
+>    roll-call votes, bill metadata and FEC campaign-finance aggregates; and (b) verbatim quotes of public
+>    statements by candidates and members of Congress, each with a source link, an archived snapshot and a
+>    timecode.
+> 2. **Data products:** paid API access and licensed datasets built from the same material.
+> 3. **Research services:** fixed-price runs of our extraction pipeline over a client-approved list of a
+>    member's public speeches, delivered as timestamped, source-linked statements. Clients are newsrooms and
+>    universities, who may publish their own work based on the deliverable.
+>
+> **How statements are produced — please read this carefully, it is central to the risk.** Statements are
+> extracted from public text, and from transcribed audio and video, using large language models and
+> automated speech recognition. Every published or delivered statement carries its evidentiary basis: the
+> verbatim quote, a link to an archived source, a timecode and a stated extraction confidence.
+> [CONFIRM BEFORE SENDING: every quote is checked mechanically against the source transcript, and statements
+> below a confidence threshold are not published.] Client contracts describe deliverables as AI-assisted,
+> source-linked and not warranted complete, with the client responsible for verification before
+> publication.
+>
+> **Please quote two configurations. The difference will decide a product question.**
+>
+> - **(A) Descriptive only.** Statements are shown beside the related votes with **no label** saying whether
+>   the member acted consistently. No evaluative claims, no rankings, no scores.
+> - **(B) With evaluative findings.** Everything in (A), plus roughly 30–60 published findings a month that a
+>   named member did or did not vote consistently with a stated commitment. A human reviews every finding
+>   before publication. The member's office gets a pre-publication notice with a 7-business-day response
+>   window, and its response is published verbatim. There is a public corrections index that keeps prior
+>   versions, and the methodology is public and versioned.
+>
+> **Questions:**
+> (a) Is AI-assisted analysis or speech-recognition output excluded or sub-limited under your form?
+> (b) What are the retroactive-date and tail terms? If I pause the project but leave the archive published,
+>     what coverage lapses?
+> (c) Does the pre-publication notice process in (B) affect pricing?
+> (d) Does the media policy respond to claims arising from a client's publication of our deliverable, or is
+>     that a separate tech E&O policy?
+> (e) Do you require particular terms in client contracts (limitation of liability, indemnity) as a
+>     condition of coverage?
+
+---
+
+## 5. Internet Archive — TV News Archive caption files
+
+> This gates Phase 6 broadcast coverage. Caption files carry `access-restricted-item=true` and return HTTP 403.
+> There is no published program and no SLA. It's a relationship, not an API signup, so it needs the longest
+> lead time of anything here. **The commitment below has a cost:** archive-derived text never appears in
+> anything licensed to a third party, client deliverables included, so broadcast statements reach clients
+> and corpus buyers as pointers only. That is the price of a credible yes.
 
 **To:** `info@archive.org` (and the TV News Archive contact form)
 **Subject:** Research access request — TV News Archive caption files
 
 > Hello,
 >
-> I'm seeking guidance on research access to caption/transcript files in the TV News Archive.
+> I'm seeking guidance on research access to caption and transcript files in the TV News Archive.
 >
-> **The project:** a non-commercial congressional accountability platform that extracts public policy
-> commitments made by candidates and sitting members, and compares them against subsequent recorded votes.
-> Everything published cites its source, links back to the original, and carries a timestamp.
+> **The project:** democracy.watch, a nonpartisan site that shows what members of Congress and candidates have
+> said about public policy beside how they later voted. I want to be clear up front that it's a for-profit
+> company. The voter-facing site is free, and what I'd use archive material for there is citation, not
+> resale.
 >
 > **What I'm asking about:** programmatic access to caption files for congressional debate and candidate
-> coverage. Item metadata via `advancedsearch.php` and `/metadata/` is openly available and I'm using it
-> already; the caption files themselves are access-restricted and return 403.
+> coverage. Item metadata via `advancedsearch.php` and `/metadata/` is openly available and I already use
+> it; the caption files themselves are access-restricted and return 403.
 >
-> **What I would and would not do:** extract, quote, cite and link back to the archive item for every claim.
-> I would **not** train or fine-tune any model on archive content, and I'd commit to that in writing. Quotes
-> would be short, attributed, and carry a timecode so any reader can verify them against your copy.
+> **What I would and would not do**, and would commit to in writing:
 >
-> If there's an established process for this, or if the answer is simply no, I'd be grateful to know either
-> way — it determines whether a whole component of the project gets built.
+> - quote briefly, with attribution, a timecode and a link back to the archive item, so any reader can check
+>   the quote against your copy;
+> - **not** train or fine-tune any model on archive content;
+> - **not** include archive caption text in any dataset or deliverable I provide to anyone else. Where a
+>   statement comes from the archive, those carry only a pointer (the item identifier and timecode), never
+>   the text.
+>
+> If there's an established process for this, or a commercial arrangement you would prefer, I'd be glad to
+> hear it. If the answer is simply no, I'd be grateful to know that too, because it decides whether a whole
+> component of the project gets built.
 >
 > Thanks for the archive, and for your time.
-> Daniel Henley
+> Daniel Henley · democracy.watch
 
 ---
 
-## 4. Vote Smart — Political Courage Test API quote
+## 6. Vote Smart — Political Courage Test API quote
 
-> The only structured, candidate-authored, **challenger-inclusive** promise artifact that exists. Now
-> sales-gated with undisclosed fees. A $500/yr answer and a $25,000/yr answer imply completely different
-> products — and the answer directly shapes Phase 4 scope.
+> This is the only structured, candidate-authored position data that covers **challengers**. Access is now
+> sales-gated with undisclosed fees. A $500/yr answer and a $25,000/yr answer imply different products.
+> Ask for both uses separately, because "site only" is a perfectly good outcome.
 
 **Subject:** API access and pricing — Political Courage Test data
 
@@ -100,75 +214,42 @@ Store as `CONGRESS_API_KEY` and `FEC_API_KEY` — Fly secrets, not `.env`.
 >
 > I'd like a quote for programmatic access to Political Courage Test responses.
 >
-> I'm building a non-commercial congressional accountability platform comparing candidates' stated policy
-> positions against subsequent voting records. PCT responses are the only structured, candidate-authored
-> position data I'm aware of that covers challengers as well as incumbents, which makes them uniquely
-> valuable for the comparison I'm trying to make.
+> I'm building democracy.watch, a nonpartisan site that shows candidates' stated policy positions beside
+> their voting records. It's a for-profit company: the voter-facing site is free, and revenue comes from data
+> licensing and research services. As far as I know, PCT responses are the only structured,
+> candidate-authored position data that covers challengers as well as incumbents, which makes them uniquely
+> valuable for this comparison.
 >
 > **What I'd need:** current-cycle federal candidate responses, ideally with historical cycles for
-> longitudinal comparison. Attribution to Vote Smart on every derived page, with links back to the source
-> record.
+> longitudinal comparison. Every derived page would attribute Vote Smart and link back to the source record.
 >
-> Could you share pricing tiers and any restrictions on redistribution or derived analysis? If there's a
-> non-commercial or academic tier, I'd like to know about that too.
+> **Pricing, in two parts:** (1) display on the free public site only; and (2) whether PCT-derived data may
+> appear in paid products, such as an API or research datasets, and on what terms. If (2) is off the table
+> or priced separately, that's useful to know; I'd keep PCT data on the free site.
 >
 > Thanks,
-> Daniel Henley
+> Daniel Henley · democracy.watch
 
 ---
 
-## 5. Media liability insurance — three quotes, AI pipeline fully disclosed
+## 7. Market validation — five emails
 
-> **~$208/mo is the single largest recurring line in the product — roughly 6× infrastructure.** It is
-> claims-made, therefore pause-hostile. A carrier declining *with the AI pipeline disclosed* caps this product
-> at the Phase 3 ledger permanently — and that is decisive product information worth having in week 1 rather
-> than month 10, when ~400 hours would already be sunk.
-
-**Brokers to approach:** specialty media/tech E&O brokers — Hiscox, Chubb, Axis, and any broker placing
-media liability for small digital publishers. Ask each the same questions.
-
-**Disclose fully. Do not soften this — a policy obtained on an incomplete description is not a policy.**
-
-> I'm seeking a media liability / publishers E&O quote for a civic transparency website.
->
-> **What it publishes:** (1) verbatim public records — congressional roll-call votes, bill metadata, FEC
-> committee aggregates; (2) verbatim quoted public statements by candidates and members of Congress, with
-> source links and archived snapshots; and (3) evaluative findings comparing (2) against (1) — i.e. that a
-> named member of Congress did or did not vote consistently with a stated commitment.
->
-> **How findings are produced — please read this carefully, it is central to the risk:** candidate statements
-> are extracted from public text and (later) from audio transcription, and matched to votes using large
-> language models. **Every evaluative finding is reviewed by a human before publication** and no model output
-> publishes automatically. Each published finding carries its full evidentiary basis: the verbatim quote with
-> a link to an archived source, the specific roll call with a link to the official record, and a stated
-> confidence. Records and evaluative claims are separated structurally, not just visually.
->
-> **Editorial controls:** a versioned public methodology page; a pre-publication notice to the subject's
-> office with a 7-business-day response window, published verbatim alongside the finding; a public
-> corrections index with prior versions retained at stable URLs; and no rankings, leaderboards or aggregate
-> "percent of promises kept" scores.
->
-> **Questions:** (a) Is AI-assisted analysis excluded or sub-limited under your form? (b) What are the
-> retroactive-date and tail terms — specifically, if I pause the project but leave the archive published,
-> what coverage lapses? (c) Does the pre-publication notice process affect pricing?
->
-> Volume: roughly 30–60 published evaluative findings per month at steady state. Single operator.
-
-**Also book:** a media-law attorney intro call. Scope for later review — the claim taxonomy, the corrections
-and right-of-reply policy, the FEC commercial-use question (52 U.S.C. § 30111(a)(4) / 11 C.F.R. § 104.15) if
-the project ever monetises, and entity structure.
+These test the riskiest assumption in the revenue model: that a state newsroom or a research lab will pay
+$10–25K for a delegation run. The drafts, the recipient mix and the scoring rule are in
+**`docs/phase-0-validation-emails.md`**. Send them only after §0 passes.
 
 ---
 
 ## Exit criteria
 
-Five clocks running. Nothing depends on the answers yet — Phase 1 proceeds in parallel.
-
 Record answers here as they arrive:
 
-- [ ] **FEC** — tier granted: `____` · date: `____`
-- [ ] **api.data.gov** — two keys registered: `____`
-- [ ] **Internet Archive** — response: `____` · *(no ⇒ Phase 6 scopes down to independently obtainable audio)*
-- [ ] **Vote Smart** — quote: `$____/yr` · *(sets Phase 4 challenger coverage)*
-- [ ] **Insurance** — quotes: `$____` / `$____` / `$____` · AI exclusion? `____` · *(decline ⇒ ledger is the permanent product)*
-- [ ] **Attorney** — intro call booked: `____`
+- [ ] **Mail auth** — SPF / DKIM / DMARC all PASS on a test message: `____`
+- [x] **api.data.gov** — two keys: FEC → `dan@democracy.watch`; Congress.gov → `dhenley@utexas.edu`
+- [x] **FEC** — elevated tier not granted (2026-10-31); superseded by bulk files
+- [ ] **Attorney** — call booked: `____` · entity decision: `____` · formed: `____`
+- [ ] **Insurance** — (A) `$____` / `$____` / `$____` · (B) `$____` / `$____` / `$____` · AI exclusion? `____`
+      · *(decline on B ⇒ Q1 is "no verdicts" permanently; decline on A ⇒ the records-only ledger is the permanent product)*
+- [ ] **Internet Archive** — response: `____` · *(no ⇒ Phase 6 uses floor and committee video only; the services product drops archived broadcast)*
+- [ ] **Vote Smart** — site only: `$____/yr` · paid products: `$____/yr` or excluded · *(sets Phase 4 challenger coverage)*
+- [ ] **Validation** — sent: `__/5` · strong signals: `__/5` · *(see the scoring rule in that doc)*
