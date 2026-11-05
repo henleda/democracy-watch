@@ -49,3 +49,6 @@ cdk.out*/
 # Agent tooling residue
 .claude-flow/
 .swarm/
+
+# Cloudflare Wrangler local state
+.wrangler/
