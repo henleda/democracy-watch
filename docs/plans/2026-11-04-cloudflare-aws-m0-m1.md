@@ -893,3 +893,14 @@ rendering decision.
   Squarespace; RDAP shows status `active` with no `clientTransferProhibited` (changed 16:42 UTC), no DS records,
   and an expiry of 2027-01-26. Next: request the auth code at Squarespace (it is emailed to the registrant
   contact), enter it at Cloudflare → Domain Registration → Transfer, then approve the release at Squarespace.
+- **2026-12-08 — Task 11 done: CI is green** (run `48137810694`, 1m34s). On `pgvector/pgvector:pg17` all 14
+  migrations apply, and the second run skips every one. tsc is clean in every package, the build (the web app
+  included) passes, and all **249 tests** run and pass. Deviations from the plan's YAML: current action majors
+  (checkout v7, setup-node v7 with an explicit `cache: pnpm`, pnpm/action-setup v6 reading `packageManager`),
+  Node from `.nvmrc` (20 → 24), `shell: bash` for pipefail, and an added typecheck step. **Gotchas:** the
+  typecheck must run *after* `pnpm build`, because packages resolve `@democracy-watch/shared` types from its
+  `dist/` (run 1 failed on a fresh checkout; a laptop with a stale dist hides it). Writing CI also exposed two
+  breakages nobody had seen: all 56 web tests had failed since `ec06be2` (the holding package's vite 8 pin let
+  @vitejs/plugin-react link vite 8 and set JSX via `oxc`, which vitest 2's vite 5 ignores; fixed in `a1e0f66` by
+  declaring vite ^5.4.21 in web), and infrastructure's empty test suite exited 1 (`bf1d3d1`). The branch is now
+  pushed; push with `gh auth git-credential` because the keychain credential is kubenetlabs.
