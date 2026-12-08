@@ -1,6 +1,7 @@
 import { readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { Pool } from 'pg';
+import { sslConfigFromUrl } from './ssl-config';
 import {
   SecretsManagerClient,
   GetSecretValueCommand,
@@ -56,7 +57,9 @@ async function runMigrations(): Promise<void> {
     database: credentials.dbname,
     user: credentials.username,
     password: credentials.password,
-    ssl: process.env.DATABASE_URL ? false : { rejectUnauthorized: false },
+    ssl: process.env.DATABASE_URL
+      ? sslConfigFromUrl(process.env.DATABASE_URL, (path) => readFileSync(path, 'utf-8'))
+      : { rejectUnauthorized: false },
   });
 
   try {

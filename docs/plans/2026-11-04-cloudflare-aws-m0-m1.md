@@ -851,3 +851,25 @@ rendering decision.
   (version `b5519043`). Verified with curl: `/` 200 · legacy paths 503 + `retry-after: 86400` + `no-store` ·
   robots 200 · favicon 404 · POST 405 · CSP/HSTS/nosniff present.
   **Gotcha:** `pnpm --filter X deploy` runs pnpm's built-in `deploy`, not the script. Use `pnpm --filter X run deploy`.
+- **2026-11-05 — Task 6 done; Task 5 folded into it.** The zone `democracy.watch` (id
+  `3c01181e602a67eed3a15f61a0179897`, Free, **pending**) was created with `cf` in the railheadlabs account.
+  Assigned nameservers: **`tadeo.ns.cloudflare.com`, `vita.ns.cloudflare.com`**. Nine records: 3× Google MX,
+  `google-site-verification` TXT (found at the apex; the Oct snapshot missed it), apex A `76.76.21.21` and
+  `www` CNAME `cname.vercel-dns.com` (DNS-only, Vercel until Task 8), plus the mail fixes: SPF; DKIM **moved**
+  to `google._domainkey` (byte-identical 410-char key); DMARC `p=none`. Parity was checked against
+  `ns-cloud-b1.googledomains.com`: every A/AAAA/CNAME/MX is identical, and the apex TXT differs only by
+  removing the stray DKIM and adding SPF. Squarespace DNS was left untouched, so it is the rollback path.
+- **2026-11-05 — Task 7 started.** Daniel found a `dev` CNAME → `cname.vercel-dns.com` in the Squarespace UI (the
+  name-probing missed it, which is exactly why the UI check is a step). It was added to the zone as DNS-only. The
+  DKIM key in Google Admin (selector `google`) is byte-identical to the zone's `google._domainkey`. The
+  nameservers were switched at Squarespace, and registry RDAP shows `tadeo`/`vita` as of 19:35 UTC; resolvers are
+  propagating. Next: zone Active → Daniel clicks "Start authentication" and sends a test email → Task 8.
+  Squarespace locks DNS editing after a nameserver change, so nothing can bridge the gap there. Google's
+  resolver had the old delegation cached at a 21600 s TTL, so DKIM verification waits up to about 6 h.
+- **2026-11-05 — Task 10 done (uncommitted).** `sslConfigFromUrl` is wired into **both** `migrate.ts` and
+  `seed.ts` (seed had the same `ssl: false` bug); 6 tests pass and `tsc` is clean. The old Lambda
+  `*-handler.ts` files were left alone. **Docker isn't available on this laptop**, so real-Postgres tests
+  run in CI only, unless Docker or a local Postgres is installed.
+- **2026-11-05 19:42 UTC — Task 7 done.** The zone is **active**, and Google's resolver sees the Cloudflare
+  nameservers plus DKIM and DMARC. It took about 8 minutes, not 6 hours: Google refreshed early. Next:
+  Daniel retries "Start authentication" and sends a test email; then Task 8.
