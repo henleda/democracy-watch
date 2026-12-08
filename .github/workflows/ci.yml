@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # An explicit `shell: bash` adds -o pipefail, so a failure piped into `tee` still fails the step.
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: dw
+          POSTGRES_PASSWORD: dw
+          POSTGRES_DB: democracy_watch
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U dw -d democracy_watch"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      DATABASE_URL: postgres://dw:dw@localhost:5432/democracy_watch
+      CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE: postgres://dw:dw@localhost:5432/democracy_watch
+    steps:
+      - uses: actions/checkout@v7
+      # The pnpm version comes from `packageManager` in package.json; setting it here as well is an error.
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Apply all migrations to a real Postgres
+        run: pnpm --filter @democracy-watch/database migrate
+      - name: Migrations are idempotent (second run is all skips)
+        run: pnpm --filter @democracy-watch/database migrate | tee /tmp/m2.log && ! grep -q '^Running ' /tmp/m2.log
+
+      - name: Typecheck every package
+        run: pnpm -r exec tsc --noEmit
+      - run: pnpm build
+      - run: pnpm test
