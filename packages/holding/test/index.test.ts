@@ -47,6 +47,28 @@ describe('holding Worker', () => {
     expect(res.headers.get('allow')).toBe('GET, HEAD');
   });
 
+  it('lets the production hosts be indexed', async () => {
+    for (const origin of [ORIGIN, 'https://www.democracy.watch']) {
+      for (const path of ['/', '/members', '/robots.txt']) {
+        const res = await SELF.fetch(`${origin}${path}`);
+        expect(res.headers.get('x-robots-tag'), `${origin}${path}`).toBeNull();
+      }
+      const robots = await (await SELF.fetch(`${origin}/robots.txt`)).text();
+      expect(robots, origin).toContain('Allow: /');
+    }
+  });
+
+  it('keeps every other host (dev, workers.dev) out of search indexes', async () => {
+    for (const origin of ['https://dev.democracy.watch', 'https://democracy-watch-holding.example.workers.dev']) {
+      for (const path of ['/', '/members', '/robots.txt', '/favicon.ico']) {
+        const res = await SELF.fetch(`${origin}${path}`);
+        expect(res.headers.get('x-robots-tag'), `${origin}${path}`).toBe('noindex, nofollow');
+      }
+      const robots = await (await SELF.fetch(`${origin}/robots.txt`)).text();
+      expect(robots, origin).toBe('User-agent: *\nDisallow: /\n');
+    }
+  });
+
   it('sets security headers on every response', async () => {
     for (const path of ['/', '/members', '/robots.txt', '/favicon.ico']) {
       const res = await SELF.fetch(`${ORIGIN}${path}`);
