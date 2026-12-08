@@ -940,3 +940,20 @@ rendering decision.
   aws-cdk-lib 2.278, CLI 2.1149. **Gotchas:** synth warns `PubliclyAccessible` (CloudFormation-Validate W9011).
   It's deliberate, and neither `Annotations.acknowledgeWarning` on the L2 nor on the L1 silences this CLI-side
   check, so it's documented in a comment instead. The default-SG restriction adds a tiny custom-resource Lambda.
+- **2026-12-08 — Task 15 done; a $100/month budget was added at Daniel's request.** The pre-flight passed:
+  the asset bucket, all five cdk roles, and bootstrap v30 are present, so no re-bootstrap. The only other VPC is
+  10.20.0.0/16 (quota 5). `cdk deploy --no-rollback` created the stack in 597 s. Endpoint
+  `democracy-watch.csj8u08qkf6m.us-east-1.rds.amazonaws.com`, Postgres **17.9**, pgvector **0.8.1**, pg_trgm 1.6.
+  Migrations 001–014 ran over `sslmode=verify-full` (TLS 1.3, RDS global bundle); a second run skipped all 14.
+  The server refused three bad connections: no TLS (`pg_hba … no encryption`), the right CA with the IP instead of
+  the hostname (altname mismatch), and the system CA store (chain not trusted). The operator /32 was then removed
+  by redeploying without `-c adminCidr`. The live SG matches the 15 Cloudflare IPv4 CIDRs in code exactly, and
+  the laptop now times out. **Admin access from now on:** redeploy with `-c adminCidr=<ip>/32`, do the work,
+  redeploy without it. **Budget:** a separate stack, `DemocracyWatch-Cost` (`cost-stack.ts`, 3 tests), deployed
+  in 13 s. AWS Budget `democracy-watch-monthly`: $100/month, `TagKeyValue user:project$democracy-watch`, because
+  the account is shared (it spent $33.47 in November on other work, and it already has a $325 account-wide
+  budget). Alerts at 50/80/100% actual and 100% forecast. The recipient comes from SSM
+  `/democracy-watch/alerts/email` at deploy time, so no address is in the repo. **Open:** the `project` cost
+  allocation tag can't be activated until Billing has seen it ("Tag keys not found: project", up to 24 h).
+  Until then the budget reads $0. On 12-09, run `aws ce update-cost-allocation-tags-status
+  --cost-allocation-tags-status TagKey=project,Status=Active`.
