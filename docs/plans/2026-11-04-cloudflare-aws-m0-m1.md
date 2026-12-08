@@ -887,3 +887,9 @@ rendering decision.
   can't refresh non-interactively (Daniel re-ran `wrangler login`); `cf dns records delete` needs `--force` or
   it prints "Aborted." and exits 0. **Open:** plain `http://` serves 200 instead of redirecting (Vercel used
   to redirect); the fix is the zone setting `always_use_https=on`, which awaits Daniel's OK.
+- **2026-12-08 — Follow-ups, approved by Daniel.** Zone setting `always_use_https=on`: `http://` on all three
+  hosts now 301s to the same path over https. DMARC tightened to `p=quarantine` (`rua` unchanged). Daniel
+  removed the three domains from the Vercel project. **Task 9 started:** Daniel unlocked the domain at
+  Squarespace; RDAP shows status `active` with no `clientTransferProhibited` (changed 16:42 UTC), no DS records,
+  and an expiry of 2027-01-26. Next: request the auth code at Squarespace (it is emailed to the registrant
+  contact), enter it at Cloudflare → Domain Registration → Transfer, then approve the release at Squarespace.
