@@ -8,7 +8,7 @@
 import { randomUUID } from 'crypto';
 import { afterAll, describe, expect, it } from 'vitest';
 import { closePool, query, queryOne } from '../../utils/database';
-import { claim, enqueue, getQueueStats, reapExpiredLeases, type WorkItem } from '../work-items';
+import { claim, enqueue, enqueueMany, getQueueStats, reapExpiredLeases, type WorkItem } from '../work-items';
 import { DATABASE_URL, requireDatabaseInCi } from './integration-db';
 
 requireDatabaseInCi('ops.work_items');
@@ -27,6 +27,47 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
       await query('DELETE FROM ops.work_items WHERE kind = ANY($1)', [kinds]);
     }
     await closePool();
+  });
+
+  it('#1 concurrent workers never claim the same row', async () => {
+    const kind = newKind('contention');
+    const ITEMS = 400;
+    // Below the pool's max of 10, so every worker holds its own connection and the claims genuinely contend.
+    // One connection issuing statements in turn cannot contend with itself.
+    const WORKERS = 8;
+    expect(await enqueueMany(kind, Array.from({ length: ITEMS }, (_, i) => ({ naturalKey: `item-${i}` })))).toBe(ITEMS);
+
+    const claimedBy = new Map<string, string[]>();
+    const worker = async (workerId: string): Promise<number> => {
+      let batches = 0;
+      for (;;) {
+        const items = await claim(kind, workerId, { limit: 5, leaseSeconds: 300 });
+        if (items.length === 0) return batches;
+        batches++;
+        for (const item of items) {
+          claimedBy.set(item.id, [...(claimedBy.get(item.id) ?? []), workerId]);
+        }
+      }
+    };
+    const batchesPerWorker = await Promise.all(
+      Array.from({ length: WORKERS }, (_, i) => worker(`worker-${i}`))
+    );
+
+    const doubleClaimed = [...claimedBy].filter(([, owners]) => owners.length > 1);
+    expect(doubleClaimed).toEqual([]);
+    expect(claimedBy.size).toBe(ITEMS);
+    // Contention really happened: the work was spread over several workers, not drained by the first one.
+    expect(batchesPerWorker.filter((n) => n > 0).length).toBeGreaterThan(1);
+
+    // And the database agrees with what the workers were told: every row is claimed once, by its reported owner.
+    const rows = await query<{ id: string; claimed_by: string; attempts: number; status: string }>(
+      'SELECT id, claimed_by, attempts, status FROM ops.work_items WHERE kind = $1',
+      [kind]
+    );
+    expect(rows).toHaveLength(ITEMS);
+    for (const row of rows) {
+      expect(row).toMatchObject({ status: 'claimed', attempts: 1, claimed_by: claimedBy.get(row.id)?.[0] });
+    }
   });
 
   it('#2 a poison item whose worker always dies is dead-lettered at max_attempts, not re-claimed forever', async () => {
