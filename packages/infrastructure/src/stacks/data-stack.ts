@@ -36,6 +36,10 @@ export class DataStack extends cdk.Stack {
       sg.addIngressRule(ec2.Peer.ipv4(cidr), ec2.Port.tcp(5432), `Cloudflare ${cidr}`);
     }
     if (props.adminCidr) {
+      // One address only. A typo such as 0.0.0.0/0 would otherwise open 5432 to the whole internet.
+      if (!/^(\d{1,3})(\.\d{1,3}){3}\/32$/.test(props.adminCidr)) {
+        throw new Error(`adminCidr must be a single IPv4 address as a /32, got '${props.adminCidr}'`);
+      }
       sg.addIngressRule(ec2.Peer.ipv4(props.adminCidr), ec2.Port.tcp(5432), 'Operator');
     }
 
@@ -46,6 +50,9 @@ export class DataStack extends cdk.Stack {
     });
 
     const db = new rds.DatabaseInstance(this, 'Postgres', {
+      // A fixed name makes CloudFormation refuse any change that would replace the instance, instead of quietly
+      // creating a new, empty database and orphaning the real one. It can only be set before the first deploy.
+      instanceIdentifier: 'democracy-watch',
       engine,
       instanceType: ec2.InstanceType.of(ec2.InstanceClass.BURSTABLE4_GRAVITON, ec2.InstanceSize.MICRO),
       vpc,

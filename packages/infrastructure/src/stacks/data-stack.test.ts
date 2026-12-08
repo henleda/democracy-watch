@@ -58,4 +58,14 @@ describe('DataStack', () => {
     expect(ingressRules(synth('203.0.113.7/32')).map((r) => r.CidrIp)).toContain('203.0.113.7/32');
     expect(ingressRules(synth()).map((r) => r.CidrIp)).not.toContain('203.0.113.7/32');
   });
+
+  it('has a fixed instance identifier, so a replacing change fails instead of creating an empty database', () => {
+    synth().hasResourceProperties('AWS::RDS::DBInstance', { DBInstanceIdentifier: 'democracy-watch' });
+  });
+
+  it('refuses an operator CIDR wider than a single address (a typo must not open 5432 to the internet)', () => {
+    for (const bad of ['0.0.0.0/0', '203.0.113.0/24', '203.0.113.7', 'not-an-ip/32']) {
+      expect(() => synth(bad), bad).toThrow(/adminCidr/);
+    }
+  });
 });

@@ -751,15 +751,30 @@ Run: `pnpm --filter @democracy-watch/infrastructure test` → 5 PASS; then `pnpm
 
 ### Task 15: Deploy the data stack and migrate (needs Daniel's go-ahead)
 
+**Step 0: Pre-flight** (added 2026-12-08 after the pre-deploy review). Daniel runs `aws sso login --profile
+vpcopilot`. Then run these read-only checks:
+
 ```bash
 export AWS_PROFILE=vpcopilot AWS_REGION=us-east-1
-pnpm --filter @democracy-watch/infrastructure exec cdk diff     # review: one VPC, one SG, one RDS, one secret
-pnpm --filter @democracy-watch/infrastructure exec cdk deploy \
-  -c adminCidr=$(curl -s https://checkip.amazonaws.com)/32
+aws s3api head-bucket --bucket cdk-hnb659fds-assets-113938649684-us-east-1 --expected-bucket-owner 113938649684
+aws ssm get-parameter --name /cdk-bootstrap/hnb659fds/version --query Parameter.Value   # needs >= 6
+for r in deploy file-publishing cfn-exec lookup; do aws iam get-role --role-name cdk-hnb659fds-$r-role-113938649684-us-east-1 --query Role.RoleName; done
+aws ec2 describe-vpcs --query 'Vpcs[].CidrBlock'     # 10.40.0.0/16 must be free; count vs the VPC quota
 ```
 
-If the `CDKToolkit` bootstrap version is too old for the current `aws-cdk-lib`, run `cdk bootstrap
-aws://113938649684/us-east-1` first.
+The September teardown found "zero buckets; only CDKToolkit remains". If the asset bucket or the SSM parameter
+is gone, `cdk bootstrap` alone **won't** recreate a Retain bucket that was deleted outside CloudFormation.
+Delete the `CDKToolkit` stack, then run `cdk bootstrap aws://113938649684/us-east-1` (with Daniel's go-ahead).
+
+**Step 1: Deploy.** Use `--no-rollback` on the first create. The instance is deletion-protected, so a rollback
+after it exists would end in ROLLBACK_FAILED, leaving a billed orphan. With `--no-rollback`, fix the cause and
+deploy again.
+
+```bash
+pnpm --filter @democracy-watch/infrastructure exec cdk diff     # review: one VPC, one SG, one RDS, one secret
+pnpm --filter @democracy-watch/infrastructure exec cdk deploy --no-rollback \
+  -c adminCidr=$(curl -s https://checkip.amazonaws.com)/32
+```
 
 Then migrate over verified TLS:
 
