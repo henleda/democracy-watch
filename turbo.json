@@ -26,7 +26,8 @@
       "env": [
         "DATABASE_URL",
         "CI"
-      ]
+      ],
+      "cache": false
     },
     "lint": {
       "dependsOn": [

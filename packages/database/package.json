@@ -3,8 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "migrate": "ts-node src/migrate.ts",
-    "seed": "ts-node src/seed.ts",
+    "migrate": "pnpm --filter @democracy-watch/shared run build && ts-node src/migrate.ts",
+    "seed": "pnpm --filter @democracy-watch/shared run build && ts-node src/seed.ts",
     "build": "esbuild src/migrate-handler.ts src/seed-handler.ts src/diagnose-handler.ts --bundle --platform=node --target=node20 --outdir=dist && cp -r src/migrations dist/ && cp -r src/seeds dist/",
     "clean": "rm -rf dist"
   },
