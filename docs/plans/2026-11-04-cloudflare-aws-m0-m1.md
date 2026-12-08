@@ -904,3 +904,15 @@ rendering decision.
   @vitejs/plugin-react link vite 8 and set JSX via `oxc`, which vitest 2's vite 5 ignores; fixed in `a1e0f66` by
   declaring vite ^5.4.21 in web), and infrastructure's empty test suite exited 1 (`bf1d3d1`). The branch is now
   pushed; push with `gh auth git-credential` because the keychain credential is kubenetlabs.
+- **2026-12-08 — Task 12 done.** Real-Postgres tests #2 (`5e2c6a7`), #1 (`4417890`) and #10 (`f891187`), each
+  committed separately and each **seen to fail against its defect**: #2 with the September defect restored, and
+  with only the reaper half of it ("expected 'pending' to be 'dead'"); #1 without `FOR UPDATE SKIP LOCKED`, 5/5
+  runs, 320 of 400 items double-claimed; #10 with a read-then-write `tryConsume`, 5/5 runs, 40 of 40 granted
+  against capacity 10. **Prerequisite (`bf669b0`):** the shared pool only read Secrets Manager and always forced
+  TLS, so the queue could not reach any Postgres by URL. `pgConfigFromUrl` (moved to shared, percent-decoding,
+  no `connectionString`, because pg lets the URL's `sslmode` override `ssl`) now serves getPool, migrate and seed.
+  **Gotchas:** turbo's strict env mode stripped `DATABASE_URL`, so CI would have *skipped* these tests and stayed
+  green. turbo.json now declares it, and the suites throw when `CI` is set without it. An 11-agent adversarial
+  review surfaced two minor, local-only issues, fixed in the following commit (test results no longer cached;
+  migrate/seed build shared first). Docker Desktop is now on the laptop: local runs use
+  `pgvector/pgvector:pg17` on 127.0.0.1:54329.
