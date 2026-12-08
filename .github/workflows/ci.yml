@@ -49,7 +49,8 @@ jobs:
       - name: Migrations are idempotent (second run is all skips)
         run: pnpm --filter @democracy-watch/database migrate | tee /tmp/m2.log && ! grep -q '^Running ' /tmp/m2.log
 
+      - run: pnpm build
+      # After the build: packages resolve @democracy-watch/shared's types from its dist/.
       - name: Typecheck every package
         run: pnpm -r exec tsc --noEmit
-      - run: pnpm build
       - run: pnpm test
