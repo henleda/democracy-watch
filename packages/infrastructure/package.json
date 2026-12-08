@@ -8,21 +8,18 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "cdk": "cdk",
-    "deploy": "cdk deploy --all",
-    "deploy:network": "cdk deploy DemocracyWatch-Network",
-    "deploy:database": "cdk deploy DemocracyWatch-Database",
-    "deploy:secrets": "cdk deploy DemocracyWatch-Secrets",
+    "deploy": "cdk deploy DemocracyWatch-Data",
     "synth": "cdk synth",
     "diff": "cdk diff",
     "clean": "rm -rf dist cdk.out"
   },
   "dependencies": {
-    "aws-cdk-lib": "^2.178.0",
-    "constructs": "^10.4.2"
+    "aws-cdk-lib": "^2.278.0",
+    "constructs": "^10.8.1"
   },
   "devDependencies": {
     "@types/node": "^22.10.7",
-    "aws-cdk": "^2.178.0",
+    "aws-cdk": "^2.1149.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.7.3",
     "vitest": "^2.1.8"
