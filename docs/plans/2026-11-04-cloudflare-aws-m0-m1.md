@@ -873,3 +873,17 @@ rendering decision.
 - **2026-11-05 19:42 UTC — Task 7 done.** The zone is **active**, and Google's resolver sees the Cloudflare
   nameservers plus DKIM and DMARC. It took about 8 minutes, not 6 hours: Google refreshed early. Next:
   Daniel retries "Start authentication" and sends a test email; then Task 8.
+- **2026-12-08 — Task 5 verified.** Daniel's test message from `dan@democracy.watch` to an outside Gmail account
+  showed `dkim=pass header.i=@democracy.watch header.s=google`, `spf=pass` and `dmarc=pass (p=NONE)`, so Google
+  Admin's DKIM signing is on. DMARC is still `p=none`; moving it to `p=quarantine` awaits Daniel's OK.
+- **2026-12-08 — Task 8 done (Vercel cleanup is Daniel's).** `dev.democracy.watch` was added: Daniel wants it on
+  Cloudflare too. It was a Vercel SSO-protected preview, so the Worker (`f91faa8`) sends
+  `x-robots-tag: noindex, nofollow` and a disallow-all robots.txt on every host except the apex and www. Sequence:
+  the old zone was exported as a backup, the apex A and the `www`/`dev` CNAMEs (Vercel) were deleted, and the
+  Worker was immediately deployed with three custom domains (version `7bae8b09`). Verified with curl on all
+  three hosts: `/` 200 from Cloudflare, `/members` 503 + `retry-after: 86400`, the security headers present, the
+  noindex header only on dev, and MX/DKIM/DMARC unchanged via 8.8.8.8. Then `workers_dev: false` was redeployed
+  (version `6a61a76c`), and workers.dev now returns 404. **Gotchas:** wrangler's OAuth token had expired and
+  can't refresh non-interactively (Daniel re-ran `wrangler login`); `cf dns records delete` needs `--force` or
+  it prints "Aborted." and exits 0. **Open:** plain `http://` serves 200 instead of redirecting (Vercel used
+  to redirect); the fix is the zone setting `always_use_https=on`, which awaits Daniel's OK.

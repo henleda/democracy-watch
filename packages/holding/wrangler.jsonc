@@ -3,7 +3,13 @@
   "name": "democracy-watch-holding",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
-  "workers_dev": true,
-  "observability": { "enabled": true }
-  // Custom-domain routes are added in Task 8, after the Cloudflare zone is active.
+  "workers_dev": false,
+  "observability": { "enabled": true },
+  // apex and www are the public site. dev replaces the old Vercel dev deploy; the Worker serves it
+  // noindex until a real staging app takes the hostname over.
+  "routes": [
+    { "pattern": "democracy.watch", "custom_domain": true },
+    { "pattern": "www.democracy.watch", "custom_domain": true },
+    { "pattern": "dev.democracy.watch", "custom_domain": true }
+  ]
 }
