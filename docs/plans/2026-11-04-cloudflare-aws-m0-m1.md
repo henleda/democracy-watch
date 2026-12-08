@@ -916,3 +916,12 @@ rendering decision.
   review surfaced two minor, local-only issues, fixed in the following commit (test results no longer cached;
   migrate/seed build shared first). Docker Desktop is now on the laptop: local runs use
   `pgvector/pgvector:pg17` on 127.0.0.1:54329.
+- **2026-12-08 — Tasks 13 and 14 done (CI green).** T13 `86e0cbf`: Hyperdrive connects from Cloudflare's
+  standard published ranges (its firewall docs, since 2025-03), so `src/cloudflare-ips.ts` is **generated** by
+  `scripts/refresh-cloudflare-ips.mjs` (15 IPv4 + 7 IPv6, etag `38f79d05…`, unchanged since 11-04). The tests also
+  reject host bits set (EC2 refuses them; verified by injection), duplicates and 0.0.0.0/0. T14 `bc91ec8`: the old
+  stacks are deleted, and `DataStack` matches the plan, plus `caCertificate: RDS_CA_RSA2048_G1` (so the CA Task 16
+  verifies against can't drift). 12 assertions pass; `cdk synth` with no AWS credentials gives one stack.
+  aws-cdk-lib 2.278, CLI 2.1149. **Gotchas:** synth warns `PubliclyAccessible` (CloudFormation-Validate W9011).
+  It's deliberate, and neither `Annotations.acknowledgeWarning` on the L2 nor on the L1 silences this CLI-side
+  check, so it's documented in a comment instead. The default-SG restriction adds a tiny custom-resource Lambda.
