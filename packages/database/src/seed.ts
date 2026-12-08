@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { Pool } from 'pg';
-import { sslConfigFromUrl } from './ssl-config';
+import { pgConfigFromUrl } from '@democracy-watch/shared';
 import {
   SecretsManagerClient,
   GetSecretValueCommand,
@@ -49,16 +49,19 @@ async function runSeeds(): Promise<void> {
 
   const credentials = await getCredentials();
 
-  const pool = new Pool({
-    host: credentials.host,
-    port: credentials.port,
-    database: credentials.dbname,
-    user: credentials.username,
-    password: credentials.password,
-    ssl: process.env.DATABASE_URL
-      ? sslConfigFromUrl(process.env.DATABASE_URL, (path) => readFileSync(path, 'utf-8'))
-      : { rejectUnauthorized: false },
-  });
+  // DATABASE_URL: TLS from its sslmode, components percent-decoded. Secrets Manager: TLS, unverified, as before.
+  const pool = new Pool(
+    process.env.DATABASE_URL
+      ? pgConfigFromUrl(process.env.DATABASE_URL, (path) => readFileSync(path, 'utf-8'))
+      : {
+          host: credentials.host,
+          port: credentials.port,
+          database: credentials.dbname,
+          user: credentials.username,
+          password: credentials.password,
+          ssl: { rejectUnauthorized: false },
+        }
+  );
 
   try {
     const seedsDir = join(__dirname, 'seeds');

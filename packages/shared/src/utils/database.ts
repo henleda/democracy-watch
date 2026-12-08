@@ -1,5 +1,7 @@
+import { readFileSync } from 'fs';
 import { Pool, PoolConfig } from 'pg';
 import { getDatabaseCredentials } from './secrets';
+import { pgConfigFromUrl } from './ssl-config';
 
 let pool: Pool | null = null;
 
@@ -16,20 +18,11 @@ export async function getPool(): Promise<Pool> {
     return pool;
   }
 
-  const credentials = await getDatabaseCredentials();
-
   const config: PoolConfig = {
-    host: credentials.host,
-    port: credentials.port,
-    database: credentials.database,
-    user: credentials.username,
-    password: credentials.password,
+    ...(await connectionConfig()),
     max: 10,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 5000,
-    ssl: {
-      rejectUnauthorized: false,
-    },
   };
 
   pool = new Pool(config);
@@ -39,6 +32,26 @@ export async function getPool(): Promise<Pool> {
   });
 
   return pool;
+}
+
+/**
+ * DATABASE_URL wins when set (local, CI, Hyperdrive), with TLS taken from its `sslmode`. Otherwise the AWS
+ * Secrets Manager secret named by DATABASE_SECRET_ARN, over TLS without certificate verification, as before.
+ */
+async function connectionConfig(): Promise<PoolConfig> {
+  const databaseUrl = process.env.DATABASE_URL;
+  if (databaseUrl) {
+    return pgConfigFromUrl(databaseUrl, (path) => readFileSync(path, 'utf-8'));
+  }
+  const credentials = await getDatabaseCredentials();
+  return {
+    host: credentials.host,
+    port: credentials.port,
+    database: credentials.database,
+    user: credentials.username,
+    password: credentials.password,
+    ssl: { rejectUnauthorized: false },
+  };
 }
 
 export async function query<T>(text: string, params?: unknown[]): Promise<T[]> {

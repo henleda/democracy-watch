@@ -22,3 +22,31 @@ export function sslConfigFromUrl(databaseUrl: string, readCa: (path: string) => 
   }
   throw new Error(`Unsupported sslmode: ${mode}`);
 }
+
+export interface PgConnectionConfig {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string;
+  ssl: SslConfig;
+}
+
+/**
+ * pg connection fields from a DATABASE_URL.
+ *
+ * Deliberately returns discrete fields rather than `connectionString`: pg re-parses a connection string and lets
+ * the URL's own `sslmode` override an explicit `ssl` option, which would bypass `sslConfigFromUrl`. Components
+ * are percent-decoded because generated passwords (RDS, Secrets Manager) contain reserved URL characters.
+ */
+export function pgConfigFromUrl(databaseUrl: string, readCa: (path: string) => string): PgConnectionConfig {
+  const url = new URL(databaseUrl);
+  return {
+    host: url.hostname,
+    port: url.port ? Number(url.port) : 5432,
+    database: decodeURIComponent(url.pathname.slice(1)),
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    ssl: sslConfigFromUrl(databaseUrl, readCa),
+  };
+}

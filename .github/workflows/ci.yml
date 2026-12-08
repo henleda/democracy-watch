@@ -43,14 +43,14 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # Build first: packages (the migration runner included) resolve @democracy-watch/shared from its dist/.
+      - run: pnpm build
 
       - name: Apply all migrations to a real Postgres
         run: pnpm --filter @democracy-watch/database migrate
       - name: Migrations are idempotent (second run is all skips)
         run: pnpm --filter @democracy-watch/database migrate | tee /tmp/m2.log && ! grep -q '^Running ' /tmp/m2.log
 
-      - run: pnpm build
-      # After the build: packages resolve @democracy-watch/shared's types from its dist/.
       - name: Typecheck every package
         run: pnpm -r exec tsc --noEmit
       - run: pnpm test

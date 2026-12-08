@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { sslConfigFromUrl } from './ssl-config';
+import { pgConfigFromUrl, sslConfigFromUrl } from '../ssl-config';
 
 const readCa = (path: string) => `CA(${path})`;
 
@@ -34,5 +34,35 @@ describe('sslConfigFromUrl', () => {
     expect(() => sslConfigFromUrl('postgres://u:p@h/db?sslmode=prefer', readCa)).toThrow(
       /Unsupported sslmode: prefer/,
     );
+  });
+});
+
+describe('pgConfigFromUrl', () => {
+  it('splits the URL into pg fields', () => {
+    expect(pgConfigFromUrl('postgres://dw:secret@db.example:6543/democracy_watch', readCa)).toEqual({
+      host: 'db.example',
+      port: 6543,
+      database: 'democracy_watch',
+      user: 'dw',
+      password: 'secret',
+      ssl: false,
+    });
+  });
+
+  it('defaults the port to 5432', () => {
+    expect(pgConfigFromUrl('postgres://u:p@h/db', readCa).port).toBe(5432);
+  });
+
+  it('percent-decodes the user, password and database (RDS passwords contain reserved characters)', () => {
+    const cfg = pgConfigFromUrl('postgres://app%40dw:p%40ss%2Fw%3Ard@h/my%20db', readCa);
+    expect(cfg.user).toBe('app@dw');
+    expect(cfg.password).toBe('p@ss/w:rd');
+    expect(cfg.database).toBe('my db');
+  });
+
+  it('takes TLS settings from sslmode and never hands pg a connectionString it would re-parse', () => {
+    const cfg = pgConfigFromUrl('postgres://u:p@h/db?sslmode=verify-full&sslrootcert=/tmp/rds.pem', readCa);
+    expect(cfg.ssl).toEqual({ rejectUnauthorized: true, ca: 'CA(/tmp/rds.pem)' });
+    expect(cfg).not.toHaveProperty('connectionString');
   });
 });
