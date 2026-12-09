@@ -37,6 +37,10 @@ export interface WorkItem<P = Record<string, unknown>> {
   lease_expires_at: Date | null;
   claimed_by: string | null;
   last_error: string | null;
+  /** Upstream version token, set by upsertWork (migration 015). */
+  version: string | null;
+  /** The ingest run that last armed the item, set by upsertWork (migration 015). */
+  run_id: string | null;
   created_at: Date;
   updated_at: Date;
 }

@@ -6,6 +6,7 @@
  * skip, loudly, when it is unset, so the unit suite still runs offline.
  */
 import { randomUUID } from 'crypto';
+import type { PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { closePool, getPool, nodeDb, query, queryOne } from '../../utils/database';
 import type { Queryable } from '../types';
@@ -26,6 +27,15 @@ import {
 import { DATABASE_URL, requireDatabaseInCi } from './integration-db';
 
 requireDatabaseInCi('ops.work_items');
+
+/**
+ * Release a client that may still be inside a transaction (a failed assertion skips its COMMIT). Back in the pool
+ * mid-transaction, it could carry afterAll's cleanup into a transaction that is never committed.
+ */
+async function endTransaction(client: PoolClient): Promise<void> {
+  await client.query('ROLLBACK').catch(() => undefined); // only warns when no transaction is open
+  client.release();
+}
 
 describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
   let db: Queryable;
@@ -141,7 +151,7 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
     await set('pending', `attempts = 1, run_after = NOW() + INTERVAL '1 day', last_error = 'retrying'`);
     await set('claimed', `status = 'claimed', attempts = 1, claimed_by = 'w', lease_expires_at = NOW() + INTERVAL '5 minutes'`);
     const before = new Map(
-      (await query<WorkItem & { version: string }>('SELECT * FROM ops.work_items WHERE kind = $1', [kind])).map((r) => [
+      (await query<WorkItem>('SELECT * FROM ops.work_items WHERE kind = $1', [kind])).map((r) => [
         r.natural_key,
         r,
       ])
@@ -164,7 +174,7 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
     );
     expect(second).toEqual({ created: 1, rearmed: 3, skippedClaimed: ['claimed'] });
 
-    const rows = await query<WorkItem & { version: string; run_id: string; seconds_until_run: number }>(
+    const rows = await query<WorkItem & { seconds_until_run: number }>(
       `SELECT *, EXTRACT(EPOCH FROM (run_after - NOW()))::float AS seconds_until_run
          FROM ops.work_items WHERE kind = $1`,
       [kind]
@@ -190,6 +200,9 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
       });
       expect(byKey.get(key)!.seconds_until_run).toBeLessThanOrEqual(0);
     }
+    // WorkItem carries migration 015's columns.
+    const fresh: WorkItem = byKey.get('new')!;
+    expect([fresh.version, fresh.run_id]).toEqual(['v2', run2]);
     // COALESCE: an omitted payload and priority take the column defaults' values, not NULL.
     expect(byKey.get('new')).toMatchObject({
       status: 'pending',
@@ -271,7 +284,7 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
       count = await succeedMany(client, batch.map((i) => i.id), 'worker-A');
       await client.query(count === batch.length ? 'COMMIT' : 'ROLLBACK');
     } finally {
-      client.release();
+      await endTransaction(client);
     }
     expect(count).toBe(1);
 
@@ -348,7 +361,7 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
       expect(seen.rows[0]).toEqual({ status: 'claimed', expired_by_wall_clock: true });
       await client.query('COMMIT');
     } finally {
-      client.release();
+      await endTransaction(client);
     }
 
     // Outside a transaction each statement reads the clock afresh, and the same reap takes the item back.

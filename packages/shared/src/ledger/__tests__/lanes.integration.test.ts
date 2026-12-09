@@ -110,9 +110,11 @@ describe.skipIf(!DATABASE_URL)('ops.drain_lanes on real Postgres', () => {
       expect(await acquireLane(acquirer, pool, 'second', { lanes: 2, leaseSeconds: 60 })).toBe(2);
       await acquirer.query('COMMIT');
     } finally {
-      await holder.query('ROLLBACK');
-      holder.release();
-      acquirer.release();
+      // ROLLBACK both, even after a failed assertion, so neither goes back to the pool mid-transaction.
+      for (const client of [holder, acquirer]) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        client.release();
+      }
     }
   });
 });
