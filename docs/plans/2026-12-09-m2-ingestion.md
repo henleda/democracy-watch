@@ -95,7 +95,7 @@ Counted with DuckDB over `indiv26.zip` (2,700,620,991 B, Last-Modified 2026-12-0
 | govinfo BILLSTATUS | `https://www.govinfo.gov/bulkdata/json/BILLSTATUS/{c}/{type}` (per-file `name`, `size`, `formattedLastModifiedTime`) | `https://www.govinfo.gov/bulkdata/BILLSTATUS/{c}/{type}/BILLSTATUS-{c}{type}{n}.xml` | 20,371 files for the 119th, 19,315 for the 118th; ~930 change a week; `If-Modified-Since` works; one file can be 2.6 MB |
 | House Clerk | **none** (`index.asp` and the directory are 404). Probe roll numbers; cross-check Congress.gov `/house-vote/{c}/{s}` counts | `https://clerk.house.gov/evs/{year}/roll{NNN}.xml` | **A missing roll is HTTP 200 with a 65-byte body** `<xml>Error sanitizing file …</xml>`; HEAD is 405; Range GET works; no validators |
 | Senate LIS | `https://www.senate.gov/legislative/LIS/roll_call_lists/vote_menu_{c}_{s}.xml` | `…/roll_call_votes/vote{c}{s}/vote_{c}_{s}_{NNNNN}.xml` | **A missing vote is a 301 to an HTML page**; Akamai Bot Manager in front; a vote can have 99 members |
-| FEC bulk | `https://www.fec.gov/files/bulk-downloads/{yyyy}/{file}` (302 → gov-cloud S3; Range supported) | same | `indiv` zips hold `itcont.txt` **and** a `by_date/` copy of the same rows (use only `by_date/` members, by byte range); `itcont.txt` is zip64; summary-file header CSVs don't exist |
+| FEC bulk | `https://www.fec.gov/files/bulk-downloads/{yyyy}/{file}` (302 → gov-cloud S3; Range and If-Match work **only sent directly to the S3 Location**, Task 6) | same | `indiv` zips hold `itcont.txt` **and** a `by_date/` copy of the same rows (use only `by_date/` members, by byte range); `itcont.txt` is zip64; summary-file header CSVs don't exist |
 | OpenFEC | `https://api.open.fec.gov/v1/committees/?designation=D&cycle=Y` | same | 1,000 requests/hour per key |
 | Census | ZCTA5 ↔ CD119 relationship file (exact URL verified in Task 24) | same | — |
 
@@ -1626,6 +1626,10 @@ real file, re-zipped with the same layout; the real IE CSV head).
   enqueues nothing when neither the member CRCs nor the `scope_sha` changed (a scope-only change still
   re-filters). Read the zip's EOCD and central directory with Range
   GETs (bucket `fec-bulk`) and record the zip's ETag in the run's `config`; **never download the whole zip or `itcont.txt`.**
+  **Every Range GET goes directly to the S3 Location** (Task 6): resolve it each run with a `HEAD` on the fec.gov URL
+  with `redirect: 'manual'` (never hard-code the cloud.gov bucket host) and record it in `config` with the ETag. Through
+  www.fec.gov, a range past byte 138 answers 416 and any `If-Match` answers 412, so a 412 there can't tell a
+  regenerated zip from an unchanged one. Both zips carry a ZIP64 EOCD; the `by_date` members need no ZIP64 extras.
   - **Assert Σ uncompressed size(`by_date/*`) = uncompressed size(`itcont.txt`)**, counting the tail member and
     `itcont_{yyyy}_invalid_dates.txt`. A mismatch fails the run.
   - Per `by_date` member, version = `{crc32}:{csize}:{scope_sha}`: CRC changed → `fec.member.fetch`; only the
@@ -1876,7 +1880,9 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
   - **fec**: `HEAD cn26.zip` 200 after following the 302 to
     `cg-519a459a-….s3-us-gov-west-1.amazonaws.com` (`res.redirected` true), `content-length: 316232`, ETag, Last-Modified
     2026-12-09 06:41:02 GMT. `Range: bytes=0-1023` GET **206** with `content-range: bytes 0-1023/316232`, body `PK\x03\x04…cn.txt`.
-    The Range header survives the redirect.
+    The Range header survives the redirect. **Corrected by Task 6:** only because this range started at 0. www.fec.gov
+    is CloudFront serving a cached 302 with a 138-byte body and checks Range against that body (a range starting
+    past byte 138 → 416 `bytes */138`), and any If-Match, even the right ETag, → 412 from CloudFront.
   - **apis**: Congress.gov `house-vote/119/2` 200 `{"houseRollCallVotes":[{"congress":119,…` (both runs). It sets a `__cf_bm`
     cookie on Cloudflare egress (both runs), so Cloudflare Bot Management fronts api.congress.gov, yet it answered 200 JSON
     with no cookie sent and no challenge. Task 12's `pagination.count` cross-check (run live in Task 15)
@@ -2216,3 +2222,35 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     Whole repo with `CI=true` (install `--frozen-lockfile`, build, `pnpm -r exec tsc --noEmit`, `pnpm test`
     `--force` with the superuser `DATABASE_URL`): exit 0, 17/17 tasks, 0 cached; shared 170 tests.
     `wrangler types --check` up to date. No test rows were left and no `prod` lane was held.
+- **2026-12-09 (21:45–22:40 UTC): Task 6 (Spike S2) passed, with Daniel's go-ahead.** Throwaway Worker
+  `dw-spike-fec-filter` (`workers_dev`/`preview_urls` false, no routes, `cpu_ms` 300000, cron `* * * * *` with an R2
+  state lock; files in the session scratch dir, not `packages/ingest/spikes/`, so a concurrent task's commits couldn't
+  pick them up). From `wrangler tail`, every outcome ok:
+  - indiv26 largest (`itcont_2026_20260917_20261010.txt`, csize 69.5 MB, usize 379.6 MB): archive 4 ms CPU / 8.0 s wall;
+    filter **1.34 s CPU** / 5.8 s; inflated bytes and CRC32 `a30e3bc4` match the central directory; 1,982,816 lines,
+    526,422 kept against 6,900 real CMTE_IDs from cm26.
+  - indiv24 largest uncompressed (`itcont_2024_20000101_20230330.txt`, 386.1 MB): filter 1.24 s CPU, CRC/bytes match.
+  - indiv24 largest compressed (`itcont_2024_20230710_20230811.txt`, 78.8 MB → 382.9 MB): filter **3.08 s CPU**
+    (the worst, 29x under the 90 s bar), CRC/bytes match. No exceededMemory; DecompressionStream emits 4,096-byte chunks.
+  - `node:zlib` `crc32` works under `nodejs_compat`. Local extra length 28 vs 24 in the central directory on every
+    member (the plan's warning holds). Both zips are ZIP64 at the EOCD.
+  - **Finding:** Range/If-Match only work sent directly to the S3 Location (direct: correct If-Match → 206, wrong →
+    412 with no data). Through www.fec.gov (CloudFront): ranges past byte 138 → 416, any If-Match → 412. Task 21 and
+    the ground-truth table are corrected; the Task 1 entry carries a correction.
+  - First cron fired ~7 min after the first deploy (Task 7 saw ~10 min); expect that at Task 15.
+  - Cleanup: the Worker deleted (`deployments list` → 10007), 5 objects under `spike/s2/` deleted (220.8 MB written),
+    each confirmed absent with `r2 object get --remote`. An independent verifier recomputed every number from the
+    raw tail log and confirmed the cleanup. Not measured: memory directly (inferred from no exceededMemory), parsing and
+    stage-part writes (production CPU will be higher, with ~30x headroom).
+- **2026-12-09 (21:45–22:35 UTC): Task 7 (Spike S3) passed, with Daniel's go-ahead.** Throwaway Worker
+  `dw-spike-upsert` through `dw-ingest`; one `INSERT … SELECT FROM UNNEST` (8 typed arrays) per batch into
+  `ops.fetch_log`, rows tagged `spike.a3dc2b07-…`, 20 batches per size, every rowCount right, every outcome ok:
+  - 1k rows: p50 201 ms, p95 216 ms, max 407. 2k: p50 237, p95 258, max 638. **5k: p50 616, p95 653, max 1,375 ms**
+    (bar: 5 s). The first statement of each invocation is ~2x (fresh client). ~8,100 rows/s at 5k.
+  - Worker CPU per invocation ≤ 495 ms (20 x 5k, 13.4 s wall).
+  - RDS (t4g.micro): CPU peak 7.64% (baseline 3.4–4.9%); CPUCreditBalance never dropped (154.78 → 158.69); ~0.33
+    credits above baseline in total; connections peaked at 3.
+  - Caveats for Task 22: plain inserts on an empty table with 3 indexes, no ON CONFLICT (fetch_log has no natural
+    unique key); real upserts will be slower, but the margin is ~7x.
+  - Cleanup: 160,000 rows deleted, COUNT 0 logged twice (the sequence advanced by 160,000; autovacuum takes the
+    dead tuples); the Worker deleted (10007). An independent verifier recomputed the percentiles from the raw log.
