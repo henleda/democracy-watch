@@ -7,7 +7,8 @@
     "seed": "pnpm --filter @democracy-watch/shared run build && ts-node src/seed.ts",
     "app-role": "pnpm --filter @democracy-watch/shared run build && ts-node src/apply-app-role.ts",
     "build": "esbuild src/migrate-handler.ts src/seed-handler.ts src/diagnose-handler.ts --bundle --platform=node --target=node20 --outdir=dist && cp -r src/migrations dist/ && cp -r src/seeds dist/",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "test": "vitest run"
   },
   "dependencies": {
     "@aws-sdk/client-secrets-manager": "^3.712.0",
@@ -19,6 +20,7 @@
     "@types/pg": "^8.11.10",
     "esbuild": "^0.27.2",
     "ts-node": "^10.9.2",
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.8"
   }
 }

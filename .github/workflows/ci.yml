@@ -34,6 +34,8 @@ jobs:
     env:
       DATABASE_URL: postgres://dw:dw@localhost:5432/democracy_watch
       CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE: postgres://dw:dw@localhost:5432/democracy_watch
+      # dw_app, the Workers' role (Hyperdrive dw-ingest). The migration and ingest tests connect through it.
+      CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_INGEST: postgres://dw_app:dw_app_ci_only_password@localhost:5432/democracy_watch
     steps:
       - uses: actions/checkout@v7
       # The pnpm version comes from `packageManager` in package.json; setting it here as well is an error.
@@ -46,10 +48,37 @@ jobs:
       # Build first: packages (the migration runner included) resolve @democracy-watch/shared from its dist/.
       - run: pnpm build
 
-      - name: Apply all migrations to a real Postgres
+      # Production's privileges, not the container superuser's. On RDS the master user dw_admin owns the database
+      # but is not a superuser, so migrations and app-role.sql run as a stand-in for it here.
+      - name: Stand in for what RDS gives dw_admin
+        run: |
+          docker exec -i ${{ job.services.postgres.id }} psql -U dw -d democracy_watch -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE dw_admin LOGIN PASSWORD 'dw_admin' CREATEROLE CREATEDB;  -- the RDS master user has both
+          ALTER DATABASE democracy_watch OWNER TO dw_admin;
+          -- pgvector isn't a trusted extension: only a superuser (on RDS, rds_superuser) may create it.
+          CREATE EXTENSION IF NOT EXISTS vector;
+          CREATE EXTENSION IF NOT EXISTS pg_trgm;
+          SQL
+
+      # These scripts read DATABASE_URL, which the job sets to the superuser: without the override the migrations
+      # would silently run as superuser.
+      - name: Apply all migrations to a real Postgres (as dw_admin)
+        env:
+          DATABASE_URL: postgres://dw_admin:dw_admin@localhost:5432/democracy_watch
         run: pnpm --filter @democracy-watch/database migrate
       - name: Migrations are idempotent (second run is all skips)
+        env:
+          DATABASE_URL: postgres://dw_admin:dw_admin@localhost:5432/democracy_watch
         run: pnpm --filter @democracy-watch/database migrate | tee /tmp/m2.log && ! grep -q '^Running ' /tmp/m2.log
+      - name: Seed reference data (as dw_admin)
+        env:
+          DATABASE_URL: postgres://dw_admin:dw_admin@localhost:5432/democracy_watch
+        run: pnpm --filter @democracy-watch/database seed
+      - name: Create dw_app and its grants (as dw_admin)
+        env:
+          DATABASE_URL: postgres://dw_admin:dw_admin@localhost:5432/democracy_watch
+          DW_APP_PASSWORD: dw_app_ci_only_password  # app-role refuses passwords under 16 characters
+        run: pnpm --filter @democracy-watch/database app-role
 
       - name: Typecheck every package
         run: pnpm -r exec tsc --noEmit
