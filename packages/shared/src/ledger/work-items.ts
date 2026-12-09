@@ -116,6 +116,89 @@ export async function enqueueMany(
   return rows.length;
 }
 
+export interface UpsertWorkItem {
+  naturalKey: string;
+  /** The upstream version token (e.g. govinfo `size:lastmod`). A change re-arms the item. */
+  version: string;
+  /** Default {}. */
+  payload?: Record<string, unknown>;
+  /** Default 0. */
+  priority?: number;
+}
+
+export interface UpsertWorkResult {
+  /** New rows. */
+  created: number;
+  /** Existing rows whose version changed, reset to pending with a fresh attempt budget (dead rows included). */
+  rearmed: number;
+  /** Keys whose version changed but that are claimed right now, so were left alone. */
+  skippedClaimed: string[];
+}
+
+/**
+ * The planner's enqueue: insert new work, and re-arm existing work whose upstream version changed.
+ *
+ * A re-armed row (succeeded, pending or DEAD) goes back to pending with attempts 0, the new version, payload and
+ * run, run_after now and no last_error: a poison item stays dead only until upstream changes. Same-version rows
+ * are untouched, so re-running the planner is free.
+ *
+ * A claimed row is never touched mid-flight; its key comes back in `skippedClaimed`. That second query runs after
+ * the upsert, which locks every conflicting row (re-armed or not) until the caller's transaction ends, so inside
+ * a transaction the list is exact. A caller that must not lose a re-arm rolls back and fails when it is non-empty.
+ *
+ * Keys must be unique within one call (Postgres refuses to update a row twice in one statement).
+ */
+export async function upsertWork(
+  db: Queryable,
+  kind: string,
+  items: UpsertWorkItem[],
+  options: { runId: string; maxAttempts: number }
+): Promise<UpsertWorkResult> {
+  if (items.length === 0) return { created: 0, rearmed: 0, skippedClaimed: [] };
+
+  const keys = items.map((i) => i.naturalKey);
+  const versions = items.map((i) => i.version);
+  // Rows the WHERE filters out return nothing, so created + rearmed = rows returned.
+  const rows = await rowsOf<{ created: boolean }>(
+    db,
+    `
+    INSERT INTO ops.work_items (kind, natural_key, version, payload, priority, max_attempts, run_id)
+    SELECT $1, k, v, COALESCE(p, '{}'::jsonb), COALESCE(pr, 0), $6, $7 FROM UNNEST($2::text[], $3::text[], $4::jsonb[], $5::int[]) AS t(k, v, p, pr)
+    ON CONFLICT (kind, natural_key) DO UPDATE
+      SET status = 'pending', attempts = 0, version = EXCLUDED.version, payload = EXCLUDED.payload,
+          run_id = EXCLUDED.run_id, run_after = NOW(), last_error = NULL, updated_at = NOW()
+      WHERE ops.work_items.version IS DISTINCT FROM EXCLUDED.version
+        AND ops.work_items.status <> 'claimed'
+    RETURNING (xmax = 0) AS created
+    `,
+    [
+      kind,
+      keys,
+      versions,
+      items.map((i) => (i.payload === undefined ? null : JSON.stringify(i.payload))),
+      items.map((i) => i.priority ?? null),
+      options.maxAttempts,
+      options.runId,
+    ]
+  );
+  const skipped = await rowsOf<{ natural_key: string }>(
+    db,
+    `
+    SELECT w.natural_key
+    FROM ops.work_items w
+    JOIN UNNEST($2::text[], $3::text[]) AS t(k, v) ON w.natural_key = t.k
+    WHERE w.kind = $1
+      AND w.status = 'claimed'
+      AND w.version IS DISTINCT FROM t.v
+    ORDER BY w.natural_key
+    `,
+    [kind, keys, versions]
+  );
+
+  const created = rows.filter((r) => r.created).length;
+  return { created, rearmed: rows.length - created, skippedClaimed: skipped.map((r) => r.natural_key) };
+}
+
 export interface ClaimOptions {
   /** How long the claim is held before the reaper can take it back. Default 300s. */
   leaseSeconds?: number;

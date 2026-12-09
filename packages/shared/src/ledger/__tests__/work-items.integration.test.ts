@@ -9,7 +9,15 @@ import { randomUUID } from 'crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { closePool, nodeDb, query, queryOne } from '../../utils/database';
 import type { Queryable } from '../types';
-import { claim, enqueue, enqueueMany, getQueueStats, reapExpiredLeases, type WorkItem } from '../work-items';
+import {
+  claim,
+  enqueue,
+  enqueueMany,
+  getQueueStats,
+  reapExpiredLeases,
+  upsertWork,
+  type WorkItem,
+} from '../work-items';
 import { DATABASE_URL, requireDatabaseInCi } from './integration-db';
 
 requireDatabaseInCi('ops.work_items');
@@ -104,5 +112,87 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
     // The original defect also reported the crash loop as healthy pending work. Stats must say dead.
     const [stats] = await getQueueStats(db, kind);
     expect(stats).toMatchObject({ pending: 0, claimed: 0, dead: 1 });
+  });
+
+  it('upsertWork inserts new keys, re-arms changed versions (dead ones too), leaves same versions and claimed rows', async () => {
+    const kind = newKind('upsert');
+    const run1 = randomUUID();
+    const run2 = randomUUID();
+    const keys = ['same', 'succeeded', 'dead', 'pending', 'claimed'];
+    const first = await upsertWork(
+      db,
+      kind,
+      keys.map((naturalKey) => ({ naturalKey, version: 'v1', payload: { n: 1 } })),
+      { runId: run1, maxAttempts: 3 }
+    );
+    expect(first).toEqual({ created: 5, rearmed: 0, skippedClaimed: [] });
+
+    // Put each row in the state under test. 'pending' waits on a future run_after; 'dead' has burnt its attempts.
+    const set = (key: string, sql: string) =>
+      query(`UPDATE ops.work_items SET ${sql} WHERE kind = $1 AND natural_key = $2`, [kind, key]);
+    await set('same', `status = 'succeeded', attempts = 1, result = '{"kept":true}'`);
+    await set('succeeded', `status = 'succeeded', attempts = 2`);
+    await set('dead', `status = 'dead', attempts = 3, last_error = 'boom', run_after = NOW() + INTERVAL '1 day'`);
+    await set('pending', `attempts = 1, run_after = NOW() + INTERVAL '1 day', last_error = 'retrying'`);
+    await set('claimed', `status = 'claimed', attempts = 1, claimed_by = 'w', lease_expires_at = NOW() + INTERVAL '5 minutes'`);
+    const before = new Map(
+      (await query<WorkItem & { version: string }>('SELECT * FROM ops.work_items WHERE kind = $1', [kind])).map((r) => [
+        r.natural_key,
+        r,
+      ])
+    );
+
+    // The second batch crosses every case: unchanged, four changed, one new key with payload and priority omitted.
+    const second = await upsertWork(
+      db,
+      kind,
+      [
+        { naturalKey: 'same', version: 'v1', payload: { n: 2 } },
+        ...['succeeded', 'dead', 'pending', 'claimed'].map((naturalKey) => ({
+          naturalKey,
+          version: 'v2',
+          payload: { n: 2 },
+        })),
+        { naturalKey: 'new', version: 'v2' },
+      ],
+      { runId: run2, maxAttempts: 3 }
+    );
+    expect(second).toEqual({ created: 1, rearmed: 3, skippedClaimed: ['claimed'] });
+
+    const rows = await query<WorkItem & { version: string; run_id: string; seconds_until_run: number }>(
+      `SELECT *, EXTRACT(EPOCH FROM (run_after - NOW()))::float AS seconds_until_run
+         FROM ops.work_items WHERE kind = $1`,
+      [kind]
+    );
+    const byKey = new Map(rows.map((r) => [r.natural_key, r]));
+    const stored = (key: string) => {
+      const { seconds_until_run: _, ...row } = byKey.get(key)!;
+      return row;
+    };
+
+    // Same version: untouched, payload and run included.
+    expect(stored('same')).toEqual(before.get('same'));
+    // Claimed: never touched mid-flight; the caller hears about it through skippedClaimed.
+    expect(stored('claimed')).toEqual(before.get('claimed'));
+    for (const key of ['succeeded', 'dead', 'pending']) {
+      expect(byKey.get(key)).toMatchObject({
+        status: 'pending',
+        attempts: 0,
+        version: 'v2',
+        payload: { n: 2 },
+        run_id: run2,
+        last_error: null,
+      });
+      expect(byKey.get(key)!.seconds_until_run).toBeLessThanOrEqual(0);
+    }
+    // COALESCE: an omitted payload and priority take the column defaults' values, not NULL.
+    expect(byKey.get('new')).toMatchObject({
+      status: 'pending',
+      version: 'v2',
+      payload: {},
+      priority: 0,
+      max_attempts: 3,
+      run_id: run2,
+    });
   });
 });

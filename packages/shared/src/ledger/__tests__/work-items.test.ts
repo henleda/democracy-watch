@@ -10,6 +10,7 @@ import {
   extendLease,
   redriveDeadItems,
   getQueueStats,
+  upsertWork,
 } from '../work-items';
 
 const mockQuery = vi.fn();
@@ -283,5 +284,81 @@ describe('getQueueStats', () => {
     const [sql] = mockQuery.mock.calls[0];
     expect(sql).toMatch(/MIN\(run_after\)\s+FILTER \(WHERE status = 'pending' AND run_after <= NOW\(\)\)/);
     expect(sql).toMatch(/MAX\(updated_at\) FILTER \(WHERE status = 'succeeded'\)/);
+  });
+});
+
+describe('upsertWork', () => {
+  const opts = { runId: '00000000-0000-4000-8000-000000000001', maxAttempts: 7 };
+
+  it('is a no-op on an empty list without touching the database', async () => {
+    await expect(upsertWork(db, 'k', [], opts)).resolves.toEqual({ created: 0, rearmed: 0, skippedClaimed: [] });
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it('upserts in ONE statement, re-arming only rows whose version changed and that are not claimed', async () => {
+    mockQuery.mockResolvedValue([]);
+    await upsertWork(db, 'k', [{ naturalKey: 'a', version: 'v1' }], opts);
+
+    const [sql] = mockQuery.mock.calls[0];
+    expect(sql).toMatch(/UNNEST\(\$2::text\[\], \$3::text\[\], \$4::jsonb\[\], \$5::int\[\]\)/);
+    expect(sql).toMatch(/ON CONFLICT \(kind, natural_key\) DO UPDATE/);
+    expect(sql).toMatch(/WHERE ops\.work_items\.version IS DISTINCT FROM EXCLUDED\.version/);
+    expect(sql).toMatch(/AND ops\.work_items\.status <> 'claimed'/);
+    // A re-armed row starts over: a dead row comes back with a fresh attempt budget.
+    expect(sql).toMatch(/status = 'pending', attempts = 0/);
+    expect(sql).toMatch(/run_after = NOW\(\), last_error = NULL/);
+    expect(sql).toMatch(/RETURNING \(xmax = 0\) AS created/);
+  });
+
+  it('sends parallel arrays, with NULL for an omitted payload or priority so COALESCE supplies the default', async () => {
+    mockQuery.mockResolvedValue([]);
+    await upsertWork(
+      db,
+      'k',
+      [
+        { naturalKey: 'a', version: 'v1', payload: { force: true }, priority: 5 },
+        { naturalKey: 'b', version: 'v2' },
+      ],
+      opts
+    );
+
+    const [sql, params] = mockQuery.mock.calls[0];
+    expect(sql).toMatch(/COALESCE\(p, '\{\}'::jsonb\), COALESCE\(pr, 0\)/);
+    expect(params).toEqual(['k', ['a', 'b'], ['v1', 'v2'], ['{"force":true}', null], [5, null], 7, opts.runId]);
+  });
+
+  it('counts created and re-armed rows from the RETURNING flag', async () => {
+    mockQuery
+      .mockResolvedValueOnce([{ created: true }, { created: false }, { created: true }])
+      .mockResolvedValueOnce([]);
+    const result = await upsertWork(
+      db,
+      'k',
+      ['a', 'b', 'c', 'd'].map((naturalKey) => ({ naturalKey, version: 'v' })),
+      opts
+    );
+    // 'd' returned nothing: same version, untouched.
+    expect(result).toEqual({ created: 2, rearmed: 1, skippedClaimed: [] });
+  });
+
+  it('reports the keys it could not re-arm because they are claimed', async () => {
+    mockQuery.mockResolvedValueOnce([]).mockResolvedValueOnce([{ natural_key: 'b' }]);
+    const result = await upsertWork(
+      db,
+      'k',
+      [
+        { naturalKey: 'a', version: 'v' },
+        { naturalKey: 'b', version: 'v2' },
+      ],
+      opts
+    );
+    expect(result.skippedClaimed).toEqual(['b']);
+
+    // Asked AFTER the upsert: inside the caller's transaction the upsert has locked every conflicting row, so a
+    // claimed row cannot finish (and be missed) between the two statements.
+    const [sql, params] = mockQuery.mock.calls[1];
+    expect(sql).toMatch(/status = 'claimed'/);
+    expect(sql).toMatch(/version IS DISTINCT FROM t\.v/);
+    expect(params).toEqual(['k', ['a', 'b'], ['v', 'v2']]);
   });
 });
