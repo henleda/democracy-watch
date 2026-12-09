@@ -6,6 +6,7 @@ import {
   claim,
   claimKinds,
   succeed,
+  succeedMany,
   fail,
   reapExpiredLeases,
   extendLease,
@@ -391,6 +392,30 @@ describe('claimKinds', () => {
 
   it('claims nothing for an empty kind list without touching the database', async () => {
     await expect(claimKinds(db, [], 'w')).resolves.toEqual([]);
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+});
+
+describe('succeedMany', () => {
+  it('is fenced on status and claimed_by, so a worker whose lease was reclaimed updates nothing', async () => {
+    mockQuery.mockResolvedValue([{}, {}]);
+    await expect(succeedMany(db, ['a', 'b'], 'worker-3', { rows: 2 })).resolves.toBe(2);
+
+    const [sql, params] = mockQuery.mock.calls[0];
+    expect(sql).toMatch(/WHERE id = ANY\(\$1::uuid\[\]\)/);
+    expect(sql).toMatch(/AND status = 'claimed'/);
+    expect(sql).toMatch(/AND claimed_by = \$2/);
+    expect(sql).toMatch(/SET status = 'succeeded'/);
+    expect(params).toEqual([['a', 'b'], 'worker-3', '{"rows":2}']);
+  });
+
+  it('returns the count updated, so the caller sees a short count and rolls back', async () => {
+    mockQuery.mockResolvedValue([{}]);
+    await expect(succeedMany(db, ['a', 'b'], 'w')).resolves.toBe(1);
+  });
+
+  it('is a no-op on an empty list without touching the database', async () => {
+    await expect(succeedMany(db, [], 'w')).resolves.toBe(0);
     expect(mockQuery).not.toHaveBeenCalled();
   });
 });

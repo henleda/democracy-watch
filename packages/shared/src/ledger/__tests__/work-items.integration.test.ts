@@ -7,7 +7,7 @@
  */
 import { randomUUID } from 'crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { closePool, nodeDb, query, queryOne } from '../../utils/database';
+import { closePool, getPool, nodeDb, query, queryOne } from '../../utils/database';
 import type { Queryable } from '../types';
 import {
   claim,
@@ -15,7 +15,9 @@ import {
   enqueue,
   enqueueMany,
   getQueueStats,
+  fail,
   reapExpiredLeases,
+  succeedMany,
   upsertWork,
   type WorkItem,
 } from '../work-items';
@@ -224,5 +226,61 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
     const next = await claimKinds(db, [first, second], 'lane-w', { limit: 10, leaseSeconds: 60 });
     expect(next.map((i) => i.natural_key).sort()).toEqual(['s-low', 's-mid']);
     expect(await claimKinds(db, [first, second], 'lane-w', { limit: 10 })).toEqual([]);
+  });
+
+  it('#4 after a reap and reclaim, the original worker can neither succeed nor fail the item', async () => {
+    const kind = newKind('fencing');
+    await enqueue(db, kind, 'item');
+    const [itemA] = await claim(db, kind, 'worker-A', { leaseSeconds: 300 });
+
+    // A stalls past its lease; the reaper hands the item back and B claims it.
+    await query(`UPDATE ops.work_items SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, [itemA.id]);
+    await reapExpiredLeases(db, { baseBackoffMs: 0 });
+    const [itemB] = await claimKinds(db, [kind], 'worker-B', { leaseSeconds: 300 });
+    expect(itemB?.id).toBe(itemA.id);
+
+    // A wakes up and reports, while B still holds the item.
+    expect(await succeedMany(db, [itemA.id], 'worker-A', { by: 'A' })).toBe(0);
+    expect(await fail(db, itemA.id, 'worker-A', new Error('late'))).toBe('lost');
+    expect(await queryOne('SELECT status, claimed_by, attempts, last_error FROM ops.work_items WHERE id = $1', [itemA.id]))
+      .toEqual({ status: 'claimed', claimed_by: 'worker-B', attempts: 2, last_error: 'lease expired -- worker died mid-job' });
+
+    // B finishes; A's late report still changes nothing.
+    expect(await succeedMany(db, [itemB.id], 'worker-B', { by: 'B' })).toBe(1);
+    expect(await succeedMany(db, [itemA.id], 'worker-A', { by: 'A' })).toBe(0);
+    expect(await queryOne('SELECT status, claimed_by, result FROM ops.work_items WHERE id = $1', [itemA.id]))
+      .toEqual({ status: 'succeeded', claimed_by: null, result: { by: 'B' } });
+  });
+
+  it('#4 a short succeedMany count inside the data transaction rolls the whole batch back', async () => {
+    const kind = newKind('fencing-batch');
+    await enqueueMany(db, kind, [{ naturalKey: 'kept' }, { naturalKey: 'lost' }]);
+    const batch = await claim(db, kind, 'worker-A', { limit: 2, leaseSeconds: 300 });
+    const lost = batch.find((i) => i.natural_key === 'lost')!;
+    await query(`UPDATE ops.work_items SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, [lost.id]);
+    await reapExpiredLeases(db, { baseBackoffMs: 0 });
+    await claim(db, kind, 'worker-B');
+
+    // The lane's commit step: data writes and succeedMany in one transaction, rolled back on a short count.
+    const client = await (await getPool()).connect();
+    let count: number;
+    try {
+      await client.query('BEGIN');
+      count = await succeedMany(client, batch.map((i) => i.id), 'worker-A');
+      await client.query(count === batch.length ? 'COMMIT' : 'ROLLBACK');
+    } finally {
+      client.release();
+    }
+    expect(count).toBe(1);
+
+    const rows = await query<{ natural_key: string; status: string; claimed_by: string }>(
+      'SELECT natural_key, status, claimed_by FROM ops.work_items WHERE kind = $1 ORDER BY natural_key',
+      [kind]
+    );
+    // Nothing A did landed: its surviving item is still claimed (the reaper retries it), B's is still B's.
+    expect(rows).toEqual([
+      { natural_key: 'kept', status: 'claimed', claimed_by: 'worker-A' },
+      { natural_key: 'lost', status: 'claimed', claimed_by: 'worker-B' },
+    ]);
   });
 });

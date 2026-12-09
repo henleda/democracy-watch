@@ -347,6 +347,39 @@ export async function succeed(
 }
 
 /**
+ * succeed() for a batch, fenced the same way. Returns the number of rows updated.
+ *
+ * Run it INSIDE the transaction that writes the batch's data, and roll back if it returns fewer than ids.length:
+ * a short count means this worker lost the lease on some item to the reaper, and another worker may be
+ * processing it now. Committing would land data the ledger no longer attributes to this worker.
+ */
+export async function succeedMany(
+  db: Queryable,
+  ids: string[],
+  workerId: string,
+  result: Record<string, unknown> = {}
+): Promise<number> {
+  if (ids.length === 0) return 0;
+  const { rowCount } = await db.query(
+    `
+    UPDATE ops.work_items
+    SET status = 'succeeded',
+        result = $3::jsonb,
+        last_error = NULL,
+        claimed_by = NULL,
+        claimed_at = NULL,
+        lease_expires_at = NULL,
+        updated_at = NOW()
+    WHERE id = ANY($1::uuid[])
+      AND status = 'claimed'
+      AND claimed_by = $2
+    `,
+    [ids, workerId, JSON.stringify(result)]
+  );
+  return rowCount ?? 0;
+}
+
+/**
  * Report failure. Reschedules with exponential backoff, or dead-letters once
  * attempts reach max_attempts.
  *
