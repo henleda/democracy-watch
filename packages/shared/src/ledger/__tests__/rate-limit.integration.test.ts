@@ -8,7 +8,7 @@ import { randomUUID } from 'crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { closePool, nodeDb, query, queryOne } from '../../utils/database';
 import type { Queryable } from '../types';
-import { tryConsume, upsertBucket } from '../rate-limit';
+import { takeTokens, tryConsume, upsertBucket } from '../rate-limit';
 import { DATABASE_URL, requireDatabaseInCi } from './integration-db';
 
 requireDatabaseInCi('ops.rate_limit_buckets');
@@ -51,5 +51,22 @@ describe.skipIf(!DATABASE_URL)('ops.rate_limit_buckets on real Postgres', () => 
     const tokens = Number(row?.tokens);
     expect(tokens).toBeGreaterThanOrEqual(0);
     expect(tokens).toBeLessThan(1);
+  });
+
+  it('takeTokens refuses more than the capacity untouched, and waits out a real refill for exactly the capacity', async () => {
+    const bucket = newBucket('take');
+    await upsertBucket(db, bucket, 2, 4);
+    const balance = async () =>
+      Number((await queryOne<{ tokens: string }>('SELECT tokens FROM ops.rate_limit_buckets WHERE bucket_key = $1', [bucket]))?.tokens);
+
+    await expect(takeTokens(db, bucket, 3)).rejects.toThrow(/can never be satisfied/);
+    expect(await balance()).toBe(2);
+
+    expect(await takeTokens(db, bucket, 2)).toBe(0);
+    // Dry now: two more tokens at 4/s is about 500 ms of real sleep (plus up to 50 ms jitter per wait).
+    const waited = await takeTokens(db, bucket, 2);
+    expect(waited).toBeGreaterThanOrEqual(400);
+    expect(waited).toBeLessThan(1_500);
+    expect(await balance()).toBeLessThan(1);
   });
 });

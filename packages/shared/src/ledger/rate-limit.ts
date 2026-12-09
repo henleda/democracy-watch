@@ -15,9 +15,7 @@ import { rowsOf, silentLogger, type LogOptions, type Queryable } from './types';
 /** A row of ops.rate_limit_buckets, seeded by migrations 014 and 015: one per upstream host. */
 export type BucketKey = string;
 
-export interface ConsumeOptions {
-  /** Tokens to take. Default 1. */
-  tokens?: number;
+export interface TakeOptions {
   /**
    * Give up after this long rather than waiting indefinitely. Default 60s.
    * A caller that cannot get a token in a minute should fail its work item and
@@ -28,20 +26,27 @@ export interface ConsumeOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
+export interface ConsumeOptions extends TakeOptions {
+  /** Tokens to take. Default 1. */
+  tokens?: number;
+}
+
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
- * Take `tokens` from the bucket, waiting if necessary.
+ * Take `n` tokens from the bucket, sleeping inside the invocation until they are there. Returns the total time
+ * slept in ms (0 when they were there at once).
  *
- * Throws if the budget cannot be obtained within `maxWaitMs`, so a caller
- * never blocks forever holding a work-item lease.
+ * Throws at once if `n` exceeds the bucket's capacity: tokens are clamped at capacity, so the request could never
+ * be granted, and the caller must split it. Throws RateLimitTimeoutError if the tokens cannot be had within
+ * `maxWaitMs`, so a caller never blocks forever holding a work-item lease.
  */
-export async function consumeToken(
+export async function takeTokens(
   db: Queryable,
   bucketKey: BucketKey,
-  options: ConsumeOptions = {}
-): Promise<void> {
-  const tokens = options.tokens ?? 1;
+  n: number,
+  options: TakeOptions = {}
+): Promise<number> {
   const maxWaitMs = options.maxWaitMs ?? 60_000;
   const sleep = options.sleep ?? defaultSleep;
 
@@ -49,21 +54,34 @@ export async function consumeToken(
   // wall-clock, and the authoritative refill arithmetic happens in Postgres
   // against its own clock, not this one.
   const deadline = Date.now() + maxWaitMs;
+  let waited = 0;
 
   for (;;) {
-    if (await tryConsume(db, bucketKey, tokens)) {
-      return;
+    if (await tryConsume(db, bucketKey, n)) {
+      return waited;
     }
 
-    const waitMs = await estimateWaitMs(db, bucketKey, tokens);
+    // Also where `n > capacity` throws: a dry bucket is the only way to get here with such a request.
+    const waitMs = await estimateWaitMs(db, bucketKey, n);
     if (Date.now() + waitMs > deadline) {
-      throw new RateLimitTimeoutError(bucketKey, tokens, maxWaitMs);
+      throw new RateLimitTimeoutError(bucketKey, n, maxWaitMs);
     }
 
     // Small jitter so concurrent workers do not wake in lockstep and
     // thunder onto the same row.
-    await sleep(waitMs + Math.floor(Math.random() * 50));
+    const sleepMs = waitMs + Math.floor(Math.random() * 50);
+    await sleep(sleepMs);
+    waited += sleepMs;
   }
+}
+
+/** takeTokens without the wait total: `options.tokens` (default 1) from the bucket. */
+export async function consumeToken(
+  db: Queryable,
+  bucketKey: BucketKey,
+  options: ConsumeOptions = {}
+): Promise<void> {
+  await takeTokens(db, bucketKey, options.tokens ?? 1, options);
 }
 
 /**

@@ -3,6 +3,7 @@ import { fakeDb } from './fake-db';
 import {
   tryConsume,
   consumeToken,
+  takeTokens,
   upsertBucket,
   penalizeBucket,
   RateLimitTimeoutError,
@@ -197,5 +198,59 @@ describe('upsertBucket', () => {
     await upsertBucket(db, 'fec.gov', 10, 0.2778);
     const [sql] = mockQuery.mock.calls[0];
     expect(sql).toMatch(/tokens = LEAST\(ops\.rate_limit_buckets\.tokens, EXCLUDED\.capacity\)/);
+  });
+});
+
+describe('takeTokens', () => {
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockQueryOne.mockReset();
+  });
+
+  it('returns 0 when the tokens are there at once', async () => {
+    mockQuery.mockResolvedValue([{ tokens: '3' }]);
+    const sleep = vi.fn();
+    await expect(takeTokens(db, 'www.govinfo.gov', 5, { sleep })).resolves.toBe(0);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(mockQuery.mock.calls[0][1]).toEqual(['www.govinfo.gov', 5]);
+  });
+
+  it('sleeps inside the invocation until granted and returns the total wait', async () => {
+    mockQuery.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce([{ tokens: '0' }]);
+    // 2 tokens short at 4/s => 500 ms, then 1 short => 250 ms (each plus up to 50 ms jitter).
+    mockQueryOne
+      .mockResolvedValueOnce({ deficit: '2', refill_per_sec: '4', capacity: '8', blocked_ms: null })
+      .mockResolvedValueOnce({ deficit: '1', refill_per_sec: '4', capacity: '8', blocked_ms: null });
+    const sleep = vi.fn().mockResolvedValue(undefined);
+
+    const waited = await takeTokens(db, 'www.govinfo.gov', 8, { sleep });
+
+    expect(sleep).toHaveBeenCalledTimes(2);
+    expect(waited).toBe(sleep.mock.calls[0][0] + sleep.mock.calls[1][0]);
+    expect(waited).toBeGreaterThanOrEqual(750);
+    expect(waited).toBeLessThan(850);
+  });
+
+  it('throws when asked for more than the capacity: the caller must split the request', async () => {
+    mockQuery.mockResolvedValue([]);
+    mockQueryOne.mockResolvedValue({ deficit: '9', refill_per_sec: '4', capacity: '8', blocked_ms: null });
+    const sleep = vi.fn();
+    await expect(takeTokens(db, 'www.govinfo.gov', 9, { sleep })).rejects.toThrow(/capacity is 8/);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('allows exactly the capacity', async () => {
+    mockQuery.mockResolvedValueOnce([]).mockResolvedValueOnce([{ tokens: '0' }]);
+    mockQueryOne.mockResolvedValue({ deficit: '8', refill_per_sec: '4', capacity: '8', blocked_ms: null });
+    const sleep = vi.fn().mockResolvedValue(undefined);
+    await expect(takeTokens(db, 'www.govinfo.gov', 8, { sleep })).resolves.toBeGreaterThanOrEqual(2000);
+  });
+
+  it('gives up with RateLimitTimeoutError rather than outliving the lease', async () => {
+    mockQuery.mockResolvedValue([]);
+    mockQueryOne.mockResolvedValue({ deficit: '5', refill_per_sec: '0.25', capacity: '5', blocked_ms: null });
+    await expect(takeTokens(db, 'fec.gov', 5, { maxWaitMs: 10_000, sleep: vi.fn() })).rejects.toBeInstanceOf(
+      RateLimitTimeoutError
+    );
   });
 });
