@@ -8,6 +8,8 @@ import {
   succeed,
   succeedMany,
   fail,
+  failPermanent,
+  defer,
   reapExpiredLeases,
   extendLease,
   redriveDeadItems,
@@ -417,5 +419,65 @@ describe('succeedMany', () => {
   it('is a no-op on an empty list without touching the database', async () => {
     await expect(succeedMany(db, [], 'w')).resolves.toBe(0);
     expect(mockQuery).not.toHaveBeenCalled();
+  });
+});
+
+describe('failPermanent', () => {
+  it('dead-letters now, whatever the attempts, fenced on claimed_by', async () => {
+    mockQuery.mockResolvedValue([{ kind: 'vote.house', attempts: 1 }]);
+    await expect(failPermanent(db, 'id-1', 'w1', new Error('URL year disagrees with the XML'))).resolves.toBe('dead');
+
+    const [sql, params] = mockQuery.mock.calls[0];
+    expect(sql).toMatch(/SET status = 'dead',/);
+    expect(sql).not.toMatch(/CASE/);
+    expect(sql).toMatch(/AND status = 'claimed'/);
+    expect(sql).toMatch(/AND claimed_by = \$2/);
+    expect(params).toEqual(['id-1', 'w1', 'Error: URL year disagrees with the XML']);
+  });
+
+  it('reports "lost" when the lease is gone', async () => {
+    mockQuery.mockResolvedValue([]);
+    await expect(failPermanent(db, 'id-1', 'stale', new Error('x'))).resolves.toBe('lost');
+  });
+
+  it('truncates the stored error, and logs the error class but never its message', async () => {
+    mockQuery.mockResolvedValue([{ kind: 'k', attempts: 1 }]);
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    await failPermanent(db, 'id-1', 'w1', new TypeError('postgres://user:secret@host ' + 'x'.repeat(50_000)), { log });
+
+    expect(mockQuery.mock.calls[0][1][2].length).toBeLessThanOrEqual(4000);
+    expect(log.error).toHaveBeenCalledWith('work_item_dead_lettered', {
+      id: 'id-1',
+      kind: 'k',
+      attempts: 1,
+      route: 'permanent',
+      errorClass: 'TypeError',
+    });
+  });
+});
+
+describe('defer', () => {
+  it('returns the item to pending after the delay, fenced on claimed_by', async () => {
+    mockQuery.mockResolvedValue([{ status: 'pending', kind: 'vote.house', attempts: 1 }]);
+    await expect(defer(db, 'id-1', 'w1', 'unknown bioguide Z900001', 21_600)).resolves.toBe('pending');
+
+    const [sql, params] = mockQuery.mock.calls[0];
+    expect(sql).toMatch(/run_after = NOW\(\) \+ make_interval\(secs => \$4::double precision\)/);
+    expect(sql).toMatch(/AND status = 'claimed'/);
+    expect(sql).toMatch(/AND claimed_by = \$2/);
+    expect(params).toEqual(['id-1', 'w1', 'unknown bioguide Z900001', 21_600]);
+  });
+
+  it("dead-letters once the claim's attempt exhausted the budget, so a dependency that never loads ends", async () => {
+    mockQuery.mockResolvedValue([{ status: 'dead', kind: 'k', attempts: 10 }]);
+    await expect(defer(db, 'id-1', 'w1', 'still missing', 60)).resolves.toBe('dead');
+    expect(mockQuery.mock.calls[0][0]).toMatch(
+      /status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END/
+    );
+  });
+
+  it('reports "lost" when the lease is gone', async () => {
+    mockQuery.mockResolvedValue([]);
+    await expect(defer(db, 'id-1', 'stale', 'r', 60)).resolves.toBe('lost');
   });
 });

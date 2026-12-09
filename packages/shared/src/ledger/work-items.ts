@@ -397,7 +397,6 @@ export async function fail(
   const log = options.log ?? silentLogger;
   const baseBackoffMs = options.baseBackoffMs ?? 1_000;
   const maxBackoffMs = options.maxBackoffMs ?? 15 * 60 * 1_000;
-  const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 
   const [row] = await rowsOf<{ status: 'pending' | 'dead'; attempts: number; kind: string }>(
     db,
@@ -421,7 +420,7 @@ export async function fail(
       AND claimed_by = $5
     RETURNING status, attempts, kind
     `,
-    [id, baseBackoffMs, maxBackoffMs, message.slice(0, 4000), workerId]
+    [id, baseBackoffMs, maxBackoffMs, storedError(error), workerId]
   );
 
   if (!row) {
@@ -447,6 +446,101 @@ export async function fail(
     log.warn('work_item_failed', { id, kind: row.kind, attempts: row.attempts, errorClass: errorClass(error) });
   }
   return row.status;
+}
+
+/**
+ * Dead-letter now, whatever the attempts: the failure is not transient (a parse error, a URL/content mismatch),
+ * so retrying only burns the rate limit and delays the alert. Fenced like fail().
+ */
+export async function failPermanent(
+  db: Queryable,
+  id: string,
+  workerId: string,
+  error: unknown,
+  options: LogOptions = {}
+): Promise<'dead' | 'lost'> {
+  const log = options.log ?? silentLogger;
+  const [row] = await rowsOf<{ kind: string; attempts: number }>(
+    db,
+    `
+    UPDATE ops.work_items
+    SET status = 'dead',
+        last_error = $3,
+        claimed_by = NULL,
+        claimed_at = NULL,
+        lease_expires_at = NULL,
+        updated_at = NOW()
+    WHERE id = $1
+      AND status = 'claimed'
+      AND claimed_by = $2
+    RETURNING kind, attempts
+    `,
+    [id, workerId, storedError(error)]
+  );
+  if (!row) {
+    log.warn('work_item_fail_lost', { id, workerId });
+    return 'lost';
+  }
+  log.error('work_item_dead_lettered', {
+    id,
+    kind: row.kind,
+    attempts: row.attempts,
+    route: 'permanent',
+    errorClass: errorClass(error),
+  });
+  return 'dead';
+}
+
+/**
+ * Not now: a dependency isn't loaded yet (e.g. a vote names a bioguide the members phase hasn't written). Back to
+ * pending with run_after = NOW() + delaySeconds, and `reason` as last_error.
+ *
+ * The claim's attempt still counts, and a deferral on the last attempt dead-letters: a dependency that never
+ * arrives ends in the dead list instead of looping forever. Fenced like fail().
+ */
+export async function defer(
+  db: Queryable,
+  id: string,
+  workerId: string,
+  reason: string,
+  delaySeconds: number,
+  options: LogOptions = {}
+): Promise<'pending' | 'dead' | 'lost'> {
+  const log = options.log ?? silentLogger;
+  const [row] = await rowsOf<{ status: 'pending' | 'dead'; kind: string; attempts: number }>(
+    db,
+    `
+    UPDATE ops.work_items
+    SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
+        run_after = NOW() + make_interval(secs => $4::double precision),
+        last_error = $3,
+        claimed_by = NULL,
+        claimed_at = NULL,
+        lease_expires_at = NULL,
+        updated_at = NOW()
+    WHERE id = $1
+      AND status = 'claimed'
+      AND claimed_by = $2
+    RETURNING status, kind, attempts
+    `,
+    [id, workerId, reason.slice(0, 4000), delaySeconds]
+  );
+  if (!row) {
+    log.warn('work_item_defer_lost', { id, workerId });
+    return 'lost';
+  }
+  if (row.status === 'dead') {
+    log.error('work_item_dead_lettered', { id, kind: row.kind, attempts: row.attempts, route: 'defer' });
+  } else {
+    log.info('work_item_deferred', { id, kind: row.kind, attempts: row.attempts, delaySeconds });
+  }
+  return row.status;
+}
+
+/** What goes in last_error: class and message, truncated so one bad row can't bloat the table. */
+function storedError(error: unknown): string {
+  const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  return message.slice(0, 4000);
 }
 
 export interface ReapResult {

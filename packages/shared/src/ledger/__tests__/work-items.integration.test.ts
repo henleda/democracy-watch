@@ -15,7 +15,9 @@ import {
   enqueue,
   enqueueMany,
   getQueueStats,
+  defer,
   fail,
+  failPermanent,
   reapExpiredLeases,
   succeedMany,
   upsertWork,
@@ -282,5 +284,45 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
       { natural_key: 'kept', status: 'claimed', claimed_by: 'worker-A' },
       { natural_key: 'lost', status: 'claimed', claimed_by: 'worker-B' },
     ]);
+  });
+
+  it('failPermanent dead-letters on the first attempt and only for the lease holder', async () => {
+    const kind = newKind('permanent');
+    await enqueue(db, kind, 'bad-file', {}, { maxAttempts: 5 });
+    const [item] = await claim(db, kind, 'worker-A');
+
+    expect(await failPermanent(db, item.id, 'someone-else', new Error('x'))).toBe('lost');
+    expect(await failPermanent(db, item.id, 'worker-A', new Error('content mismatch'))).toBe('dead');
+    expect(await queryOne('SELECT status, attempts, claimed_by, last_error FROM ops.work_items WHERE id = $1', [item.id]))
+      .toEqual({ status: 'dead', attempts: 1, claimed_by: null, last_error: 'Error: content mismatch' });
+    // Dead means dead: a reset run_after doesn't make it claimable.
+    await query('UPDATE ops.work_items SET run_after = NOW() WHERE id = $1', [item.id]);
+    expect(await claim(db, kind, 'worker-B')).toEqual([]);
+  });
+
+  it('defer reschedules by the delay, counts the attempt, and dead-letters when attempts run out', async () => {
+    const kind = newKind('defer');
+    await enqueue(db, kind, 'vote', {}, { maxAttempts: 2 });
+    const [first] = await claim(db, kind, 'worker-A');
+
+    expect(await defer(db, first.id, 'someone-else', 'unknown bioguide', 3600)).toBe('lost');
+    expect(await defer(db, first.id, 'worker-A', 'unknown bioguide', 3600)).toBe('pending');
+    const row = await queryOne<{ status: string; attempts: number; claimed_by: string | null; last_error: string; delay: number }>(
+      `SELECT status, attempts, claimed_by, last_error, EXTRACT(EPOCH FROM (run_after - NOW()))::float AS delay
+         FROM ops.work_items WHERE id = $1`,
+      [first.id]
+    );
+    expect(row).toMatchObject({ status: 'pending', attempts: 1, claimed_by: null, last_error: 'unknown bioguide' });
+    // Seconds, not milliseconds or hours: the delay lands within a few seconds of 3600.
+    expect(row!.delay).toBeGreaterThan(3590);
+    expect(row!.delay).toBeLessThanOrEqual(3600);
+    expect(await claim(db, kind, 'worker-B')).toEqual([]);
+
+    // The dependency still isn't there on the last attempt: dead, not another loop.
+    await query('UPDATE ops.work_items SET run_after = NOW() WHERE id = $1', [first.id]);
+    const [second] = await claim(db, kind, 'worker-B');
+    expect(second.attempts).toBe(2);
+    expect(await defer(db, second.id, 'worker-B', 'unknown bioguide', 3600)).toBe('dead');
+    expect(await queryOne('SELECT status FROM ops.work_items WHERE id = $1', [first.id])).toEqual({ status: 'dead' });
   });
 });
