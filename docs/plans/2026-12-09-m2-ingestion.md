@@ -1829,3 +1829,37 @@ order, if time runs short: Task 27, Task 24 (moves to M4), then the FEC itemized
 ## Results
 
 Record each task here as it completes: date (UTC), commit, what was verified, numbers, deviations.
+
+- **2026-12-09 (19:30–19:57 UTC): Task 1 (Spike S1) done. Every source answers Cloudflare egress, so no host
+  needs the GitHub Actions fallback.** The throwaway Worker (`packages/ingest/spikes/egress`, `workers_dev` and
+  `preview_urls` false) ran under `npx wrangler dev --remote` on Workers Free, colo PHX, and was deleted
+  afterwards, uncommitted. `wrangler deployments list --name dw-spike-egress` answers 10007 "does not exist", so
+  nothing was deployed. This entry is the task's only commit. UA `democracy-watch-ingest/1.0 (+https://democracy.watch)`;
+  requests ran sequentially at the planned bucket rates, reading 120 bytes of each body. The final run used
+  `cache: 'no-store'`, so every number below came from the origin:
+  - **senate** (1/s, `redirect: 'manual'`): 20/20 HTTP 200 `text/xml`: `vote_menu_119_2.xml` opens
+    `<vote_summary><congress>119</congress><session>2</session>`, and votes 00001–00019 each open `<roll_call_vote>`.
+    No 403, no 3xx, no challenge, no Set-Cookie (Akamai Bot Manager sets none). 25–221 ms, 20.9 s wall.
+  - **house** (2/s, manual): roll001–019 are 20/20 HTTP 200 `application/xml`, each opening `<rollcall-vote><vote-metadata>`. `roll999.xml`
+    is HTTP 200, `content-length: 65`, `<xml>Error sanitizing file "roll999.xml". Please try again.</xml>`, which matches
+    what a residential IP gets. No 403 or challenge from Azure Front Door. 92–358 ms.
+  - **govinfo** (4/s): the `json/BILLSTATUS/119/hr` listing is 200 `{"files":[…` (4,008,500 B, 11,236 files),
+    plus 19 bill XMLs, all 200 `<billStatus><version>3.0.0</version>`. **Gotcha:** the listing takes **7.6–10.4 s**
+    to its first byte uncached (8.1 s from a residential IP as well), so planner fetch timeouts must allow ≥ 30 s.
+  - **legis**: `legislators-current.json` 200 `[{"id":{"bioguide":"C000127",…`, weak ETag, `cache-control: max-age=600`.
+  - **fec**: `HEAD cn26.zip` 200 after following the 302 to
+    `cg-519a459a-….s3-us-gov-west-1.amazonaws.com` (`res.redirected` true), `content-length: 316232`, ETag, Last-Modified
+    2026-12-09 06:41:02 GMT. `Range: bytes=0-1023` GET **206** with `content-range: bytes 0-1023/316232`, body `PK\x03\x04…cn.txt`.
+    The Range header survives the redirect.
+  - **apis**: Congress.gov `house-vote/119/2` 200 `{"houseRollCallVotes":[{"congress":119,…` (both runs).
+    OpenFEC `committees?designation=D` 200 `{"api_version":"1.0","pagination":{"count":949,…` on the first run, then
+    **429 `OVER_RATE_LIMIT`** on the no-store rerun (`x-ratelimit-limit: 10`, remaining 0). That is api.data.gov's
+    per-IP `DEMO_KEY` quota on shared Cloudflare egress IPs, not a block. With the real `FEC_API_KEY` the limit
+    is per key (1,000/h). Never use `DEMO_KEY` from Workers, even in smoke tests.
+  - **Deviations:** (1) govinfo `hr6, 9, 11, 13, 16, 19` are absent from the listing and return an nginx HTML 404
+    from both egresses. They were never introduced, which is a spike bug and not a block. The rerun used the first 19
+    listed numbers (1–5, 7, 8, 10, 12, 14, 15, 17, 18, 20–25), so bill URLs must always come from the listing.
+    (2) The first runs went through Cloudflare's subrequest cache: the govinfo listing took 336 ms on its second
+    fetch, and the FEC HEAD and GET shared one `x-amz-request-id`. Hence the `no-store` rerun. Production fetches of
+    sources that change need `cache: 'no-store'` too. (3) Every response carries `server: cloudflare`, even senate.gov's, which sends `Server: Apache` to a
+    residential IP. So a Worker can't use `Server` to detect the origin CDN.
