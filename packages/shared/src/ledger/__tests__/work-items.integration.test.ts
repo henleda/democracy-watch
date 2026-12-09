@@ -115,7 +115,7 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
       await query(`UPDATE ops.work_items SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, [item.id]);
       // ...and the reaper takes the row back. A zero backoff makes it claimable again at once, so the loop tests
       // attempt enforcement rather than waiting on the retry clock.
-      await reapExpiredLeases(db, { baseBackoffMs: 0 });
+      await reapExpiredLeases(db, { baseBackoffMs: 0, kinds: [kind] });
     }
 
     const row = await queryOne<WorkItem>('SELECT * FROM ops.work_items WHERE kind = $1', [kind]);
@@ -250,7 +250,7 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
 
     // A stalls past its lease; the reaper hands the item back and B claims it.
     await query(`UPDATE ops.work_items SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, [itemA.id]);
-    await reapExpiredLeases(db, { baseBackoffMs: 0 });
+    await reapExpiredLeases(db, { baseBackoffMs: 0, kinds: [kind] });
     const [itemB] = await claimKinds(db, [kind], 'worker-B', { leaseSeconds: 300 });
     expect(itemB?.id).toBe(itemA.id);
 
@@ -273,7 +273,7 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
     const batch = await claim(db, kind, 'worker-A', { limit: 2, leaseSeconds: 300 });
     const lost = batch.find((i) => i.natural_key === 'lost')!;
     await query(`UPDATE ops.work_items SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, [lost.id]);
-    await reapExpiredLeases(db, { baseBackoffMs: 0 });
+    await reapExpiredLeases(db, { baseBackoffMs: 0, kinds: [kind] });
     await claim(db, kind, 'worker-B');
 
     // The lane's commit step: data writes and succeedMany in one transaction, rolled back on a short count.
@@ -339,6 +339,28 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
     expect(await queryOne('SELECT status FROM ops.work_items WHERE id = $1', [first.id])).toEqual({ status: 'dead' });
   });
 
+  it('a reap limited to some kinds leaves every other kind\'s expired claims alone', async () => {
+    // Concurrent suites share CI's one database (turbo runs packages in parallel): each reaps only its own kinds.
+    const mine = newKind('reap-mine');
+    const theirs = newKind('reap-theirs');
+    await enqueue(db, mine, 'item');
+    await enqueue(db, theirs, 'item');
+    await claim(db, mine, 'worker-A', { leaseSeconds: 300 });
+    await claim(db, theirs, 'worker-B', { leaseSeconds: 300 });
+    await query(`UPDATE ops.work_items SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE kind = ANY($1)`, [[mine, theirs]]);
+
+    expect(await reapExpiredLeases(db, { baseBackoffMs: 0, kinds: [mine] })).toEqual({ reclaimed: 1, deadLettered: 0 });
+    const rows = await query<{ kind: string; status: string }>(
+      'SELECT kind, status FROM ops.work_items WHERE kind = ANY($1) ORDER BY kind = $2 DESC',
+      [[mine, theirs], mine]
+    );
+    expect(rows).toEqual([{ kind: mine, status: 'pending' }, { kind: theirs, status: 'claimed' }]);
+
+    // Listed, it is reaped too. (Production passes no list and reaps every kind; a test can't, in a shared database.)
+    await reapExpiredLeases(db, { baseBackoffMs: 0, kinds: [mine, theirs] });
+    expect(await queryOne('SELECT status FROM ops.work_items WHERE kind = $1', [theirs])).toEqual({ status: 'pending' });
+  });
+
   it('#15 NOW() is the transaction timestamp: a claim and a reap in one transaction see the same instant', async () => {
     // So the lane loop must not wrap a reap and a claim (or anything else that reads the clock) in one transaction:
     // inside it, no lease ever expires and no bucket ever refills.
@@ -352,7 +374,7 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
       id = item.id;
       await new Promise((resolve) => setTimeout(resolve, 1_200)); // the 1 s lease is now past on the wall clock
 
-      await reapExpiredLeases(client, { baseBackoffMs: 0 });
+      await reapExpiredLeases(client, { baseBackoffMs: 0, kinds: [kind] });
       const seen = await client.query(
         'SELECT status, lease_expires_at < clock_timestamp() AS expired_by_wall_clock FROM ops.work_items WHERE id = $1',
         [id]
@@ -365,7 +387,7 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
     }
 
     // Outside a transaction each statement reads the clock afresh, and the same reap takes the item back.
-    await reapExpiredLeases(db, { baseBackoffMs: 0 });
+    await reapExpiredLeases(db, { baseBackoffMs: 0, kinds: [kind] });
     expect(await queryOne('SELECT status FROM ops.work_items WHERE id = $1', [id!])).toEqual({ status: 'pending' });
   });
 });

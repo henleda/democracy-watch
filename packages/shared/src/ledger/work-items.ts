@@ -598,9 +598,17 @@ export interface ReapResult {
  *      (priority DESC, run_after, created_at), sorts straight back to the head
  *      of its kind on every tick -- starving all other work of that kind.
  */
+export interface ReapOptions extends BackoffOptions {
+  /**
+   * Reap only these kinds. Default: every kind, which is what production wants. Tests sharing one database pass
+   * their own `it.<uuid>` kinds, so concurrently running suites never reap each other's leases.
+   */
+  kinds?: string[];
+}
+
 export async function reapExpiredLeases(
   db: Queryable,
-  options: BackoffOptions = {}
+  options: ReapOptions = {}
 ): Promise<ReapResult> {
   const log = options.log ?? silentLogger;
   const baseBackoffMs = options.baseBackoffMs ?? 1_000;
@@ -632,9 +640,10 @@ export async function reapExpiredLeases(
         updated_at = NOW()
     WHERE status = 'claimed'
       AND lease_expires_at < NOW()
+      AND ($3::text[] IS NULL OR kind = ANY($3::text[]))
     RETURNING id, kind, claimed_by, attempts, max_attempts, status
     `,
-    [baseBackoffMs, maxBackoffMs]
+    [baseBackoffMs, maxBackoffMs, options.kinds ?? null]
   );
 
   const dead = rows.filter((r) => r.status === 'dead');

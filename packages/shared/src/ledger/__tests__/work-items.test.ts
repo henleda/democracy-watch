@@ -220,6 +220,17 @@ describe('reapExpiredLeases', () => {
     expect(sql).toMatch(/POWER\(2, LEAST\(attempts, 10\)\)/);
   });
 
+  it('reaps every kind by default, and only the listed kinds when given', async () => {
+    mockQuery.mockResolvedValue([]);
+    await reapExpiredLeases(db);
+    await reapExpiredLeases(db, { kinds: ['it.a', 'it.b'] });
+
+    const [[sql, allParams], [, someParams]] = mockQuery.mock.calls;
+    expect(sql).toMatch(/\(\$3::text\[\] IS NULL OR kind = ANY\(\$3::text\[\]\)\)/);
+    expect(allParams[2]).toBeNull();
+    expect(someParams[2]).toEqual(['it.a', 'it.b']);
+  });
+
   it('is quiet when there is nothing to reap', async () => {
     mockQuery.mockResolvedValue([]);
     await expect(reapExpiredLeases(db)).resolves.toEqual({ reclaimed: 0, deadLettered: 0 });
