@@ -49,9 +49,24 @@ describe('assertion helpers', () => {
     expect(sessionScopeEmptyIsOk('house/120/1', new Date('2027-02-16T00:00:00Z'))).toBe(false);
     expect(sessionScopeEmptyIsOk('senate/120/2', new Date('2028-01-10T00:00:00Z'))).toBe(true);
     expect(sessionScopeEmptyIsOk('senate/120/2', new Date('2028-02-16T00:00:00Z'))).toBe(false);
-    // A scope without a congress and session is never allowed to be empty.
-    expect(sessionScopeEmptyIsOk('119/hr', new Date('2027-01-10T00:00:00Z'))).toBe(false);
+    // A scope with neither a session nor a bill type is never allowed to be empty.
     expect(sessionScopeEmptyIsOk('house/120/3', new Date('2027-01-10T00:00:00Z'))).toBe(false);
+    expect(sessionScopeEmptyIsOk('members/120', new Date('2027-01-10T00:00:00Z'))).toBe(false);
+  });
+
+  it('an empty BILLSTATUS scope ({congress}/{type}) is OK until February 15 of the congress\'s first session year', () => {
+    // A 404 on BILLSTATUS/120 is "zero so far" until 2027-02-15 (Architecture › rollover).
+    for (const type of ['hr', 's', 'hjres', 'sjres', 'hconres', 'sconres', 'hres', 'sres']) {
+      expect(sessionScopeEmptyIsOk(`120/${type}`, new Date('2027-01-10T00:00:00Z'))).toBe(true);
+      expect(sessionScopeEmptyIsOk(`120/${type}`, new Date('2027-02-14T23:59:59Z'))).toBe(true);
+      expect(sessionScopeEmptyIsOk(`120/${type}`, new Date('2027-02-15T00:00:00Z'))).toBe(false);
+    }
+    // Its second session year gives no new grace: the congress has had a year to produce bills.
+    expect(sessionScopeEmptyIsOk('120/hr', new Date('2028-01-10T00:00:00Z'))).toBe(false);
+    expect(sessionScopeEmptyIsOk('119/hr', new Date('2027-01-10T00:00:00Z'))).toBe(false);
+    // Not a bill type.
+    expect(sessionScopeEmptyIsOk('120/xx', new Date('2027-01-10T00:00:00Z'))).toBe(false);
+    expect(sessionScopeEmptyIsOk('senate/120/hr', new Date('2027-01-10T00:00:00Z'))).toBe(false);
   });
 });
 

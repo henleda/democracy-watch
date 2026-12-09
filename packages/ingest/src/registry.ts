@@ -5,6 +5,7 @@ import { configuredCongresses } from './calendar';
 import { inTransaction } from './db';
 import type { Deps, KindHandler } from './lanes';
 import { getRun, type Run } from './runs';
+import { LEGIS, legisEnqueue, registerLegislators } from './sources/legislators';
 
 /** The phase every group may end with: its enqueue step arms one assert.chunk item per manifest chunk and check. */
 export const ASSERT_PHASE = 'assert';
@@ -276,9 +277,9 @@ function phaseStepHandler(registry: Registry): KindHandler {
 }
 
 /**
- * The production registry. Tasks 11–13 add the congress kinds and enqueue steps (and their sources and checks);
- * Tasks 20–22 define the fec-2024 and fec-2026 groups, Task 24 geo. Until Tasks 11–13 land, a congress run stores
- * no manifest and so fails at its assert phase, which is the honest result. registry.test.ts runs validate() on it.
+ * The production registry. Task 11 adds the members phase (legis.file); Tasks 12–13 add the vote kinds, enqueue
+ * steps and checks; Tasks 20–22 define the fec-2024 and fec-2026 groups, Task 24 geo. registry.test.ts runs
+ * validate() on it.
  */
 export const registry = new Registry();
 
@@ -286,7 +287,13 @@ registry.defineGroup({
   name: 'congress',
   // The votes phase holds vote.house and vote.senate (Task 16 adds bill.status); until Task 16, link only resolves
   // vote types. Phase names never change, so runs in flight survive a deploy.
-  phases: [{ name: 'members' }, { name: 'votes' }, { name: 'link' }, { name: ASSERT_PHASE }],
+  phases: [
+    { name: 'members', enqueue: legisEnqueue(LEGIS) },
+    { name: 'votes' },
+    { name: 'link' },
+    { name: ASSERT_PHASE },
+  ],
   config: (now) => ({ congresses: configuredCongresses(now) }),
-  sources: [],
+  sources: [LEGIS.source],
 });
+registerLegislators(registry, LEGIS);

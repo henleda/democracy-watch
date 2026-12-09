@@ -1,0 +1,75 @@
+[
+  {
+    "type": "house",
+    "name": "House Committee on House Administration",
+    "url": "https://cha.house.gov/",
+    "minority_url": "https://republicans-cha.house.gov/",
+    "thomas_id": "HSHA",
+    "house_committee_id": "HA",
+    "subcommittees": [
+      {
+        "name": "Elections",
+        "thomas_id": "08",
+        "address": "1309 LHOB; Washington, DC 20515",
+        "phone": "(202) 225-8281"
+      },
+      {
+        "name": "Modernization and Innovation",
+        "thomas_id": "27",
+        "address": "1309 LHOB; Washington, DC 20515",
+        "phone": "(202) 225-8281"
+      }
+    ],
+    "address": "1309 LHOB; Washington, DC 20515-6157",
+    "phone": "(202) 225-8281",
+    "jurisdiction": "The Committee on House Administration has legislative jurisdiction over the federal elections and the day-to-day operations of the House. The Committee's jurisdiction over federal elections requires it to consider proposals to amend federal election law and to monitor congressional elections across the United States. The Committee also sets budget authorizations for expenses of other House committees and members of Congress. It also oversees several federal organizations such as the Library of Congress and Smithsonian Institution.",
+    "jurisdiction_source": "https://cha.house.gov/about",
+    "youtube_id": "UCTO94zQwJNB_gmud-4IyZXA"
+  },
+  {
+    "type": "joint",
+    "name": "Joint Committee on Taxation",
+    "url": "https://www.jct.gov",
+    "thomas_id": "JSTX",
+    "house_committee_id": "IT",
+    "senate_committee_id": "JSTX",
+    "wikipedia": "United States Congress Joint Committee on Taxation",
+    "address": "502 FHOB; Washington, DC 20515-6453",
+    "phone": "(202) 225-3621"
+  },
+  {
+    "type": "senate",
+    "name": "Senate Committee on Environment and Public Works",
+    "url": "http://www.epw.senate.gov/",
+    "thomas_id": "SSEV",
+    "senate_committee_id": "SSEV",
+    "subcommittees": [
+      {
+        "name": "Clean Air, Climate, and Nuclear Innovation and Safety",
+        "thomas_id": "10",
+        "wikipedia": "United States Senate Environment and Public Works Subcommittee on Clean Air and Nuclear Safety"
+      },
+      {
+        "name": "Chemical Safety, Waste Management, Environmental Justice, and Regulatory Oversight",
+        "thomas_id": "09",
+        "wikipedia": "United States Senate Environment and Public Works Subcommittee on Superfund, Toxics and Environmental Health"
+      },
+      {
+        "thomas_id": "08",
+        "name": "Transportation and Infrastructure",
+        "wikipedia": "United States Senate Environment and Public Works Subcommittee on Transportation and Infrastructure"
+      },
+      {
+        "thomas_id": "15",
+        "name": "Fisheries, Water, and Wildlife",
+        "wikipedia": "United States Senate Environment and Public Works Subcommittee on Water and Wildlife"
+      }
+    ],
+    "rss_url": "http://www.epw.senate.gov/public/index.cfm?FuseAction=RSS.Majority",
+    "minority_rss_url": "http://www.epw.senate.gov/public/index.cfm?FuseAction=RSS.Minority",
+    "wikipedia": "United States Senate Committee on Environment and Public Works",
+    "jurisdiction": "The Senate Committee on Environment and Public Works has legislative jurisdiction on matters related to environmental protection, resource utilization and conservation, and public infrastructure.",
+    "jurisdiction_source": "https://www.epw.senate.gov/public/index.cfm/committee-jurisdiction",
+    "youtube_id": "UCqMG6uXhoBo_nHcJN9XrLKw"
+  }
+]

@@ -1,0 +1,345 @@
+{
+  "SSEV": [
+    {
+      "name": "Shelley Moore Capito",
+      "party": "majority",
+      "rank": 1,
+      "title": "Chairman",
+      "bioguide": "C001047"
+    },
+    {
+      "name": "Kevin Cramer",
+      "party": "majority",
+      "rank": 2,
+      "bioguide": "C001096"
+    },
+    {
+      "name": "Cynthia M. Lummis",
+      "party": "majority",
+      "rank": 3,
+      "bioguide": "L000571"
+    },
+    {
+      "name": "John R. Curtis",
+      "party": "majority",
+      "rank": 4,
+      "bioguide": "C001114"
+    },
+    {
+      "name": "Dan Sullivan",
+      "party": "majority",
+      "rank": 5,
+      "bioguide": "S001198"
+    },
+    {
+      "name": "Pete Ricketts",
+      "party": "majority",
+      "rank": 6,
+      "bioguide": "R000618"
+    },
+    {
+      "name": "Jon Husted",
+      "party": "majority",
+      "rank": 9,
+      "bioguide": "H001104"
+    },
+    {
+      "name": "Darline Graham",
+      "party": "majority",
+      "rank": 10,
+      "bioguide": "G000608"
+    }
+  ],
+  "SSEV09": [
+    {
+      "name": "John R. Curtis",
+      "party": "majority",
+      "rank": 1,
+      "title": "Chairman",
+      "bioguide": "C001114"
+    },
+    {
+      "name": "Dan Sullivan",
+      "party": "majority",
+      "rank": 2,
+      "bioguide": "S001198"
+    },
+    {
+      "name": "Jon Husted",
+      "party": "majority",
+      "rank": 4,
+      "bioguide": "H001104"
+    },
+    {
+      "name": "Darline Graham",
+      "party": "majority",
+      "rank": 5,
+      "bioguide": "G000608"
+    },
+    {
+      "name": "Shelley Moore Capito",
+      "party": "majority",
+      "rank": 6,
+      "title": "Ex Officio",
+      "bioguide": "C001047"
+    }
+  ],
+  "SSEV10": [
+    {
+      "name": "Cynthia M. Lummis",
+      "party": "majority",
+      "rank": 1,
+      "title": "Chairman",
+      "bioguide": "L000571"
+    },
+    {
+      "name": "Kevin Cramer",
+      "party": "majority",
+      "rank": 2,
+      "bioguide": "C001096"
+    },
+    {
+      "name": "John R. Curtis",
+      "party": "majority",
+      "rank": 3,
+      "bioguide": "C001114"
+    },
+    {
+      "name": "Pete Ricketts",
+      "party": "majority",
+      "rank": 4,
+      "bioguide": "R000618"
+    },
+    {
+      "name": "Jon Husted",
+      "party": "majority",
+      "rank": 7,
+      "bioguide": "H001104"
+    },
+    {
+      "name": "Darline Graham",
+      "party": "majority",
+      "rank": 8,
+      "bioguide": "G000608"
+    },
+    {
+      "name": "Shelley Moore Capito",
+      "party": "majority",
+      "rank": 9,
+      "title": "Ex Officio",
+      "bioguide": "C001047"
+    }
+  ],
+  "SSEV15": [
+    {
+      "name": "Pete Ricketts",
+      "party": "majority",
+      "rank": 1,
+      "title": "Chairman",
+      "bioguide": "R000618"
+    },
+    {
+      "name": "Kevin Cramer",
+      "party": "majority",
+      "rank": 2,
+      "bioguide": "C001096"
+    },
+    {
+      "name": "Cynthia M. Lummis",
+      "party": "majority",
+      "rank": 3,
+      "bioguide": "L000571"
+    },
+    {
+      "name": "Dan Sullivan",
+      "party": "majority",
+      "rank": 4,
+      "bioguide": "S001198"
+    },
+    {
+      "name": "Jon Husted",
+      "party": "majority",
+      "rank": 6,
+      "bioguide": "H001104"
+    },
+    {
+      "name": "Shelley Moore Capito",
+      "party": "majority",
+      "rank": 7,
+      "title": "Ex Officio",
+      "bioguide": "C001047"
+    }
+  ],
+  "SSEV08": [
+    {
+      "name": "Kevin Cramer",
+      "party": "majority",
+      "rank": 1,
+      "title": "Chairman",
+      "bioguide": "C001096"
+    },
+    {
+      "name": "Cynthia M. Lummis",
+      "party": "majority",
+      "rank": 2,
+      "bioguide": "L000571"
+    },
+    {
+      "name": "John R. Curtis",
+      "party": "majority",
+      "rank": 3,
+      "bioguide": "C001114"
+    },
+    {
+      "name": "Dan Sullivan",
+      "party": "majority",
+      "rank": 4,
+      "bioguide": "S001198"
+    },
+    {
+      "name": "Pete Ricketts",
+      "party": "majority",
+      "rank": 5,
+      "bioguide": "R000618"
+    },
+    {
+      "name": "Darline Graham",
+      "party": "majority",
+      "rank": 8,
+      "bioguide": "G000608"
+    },
+    {
+      "name": "Shelley Moore Capito",
+      "party": "majority",
+      "rank": 9,
+      "title": "Ex Officio",
+      "bioguide": "C001047"
+    }
+  ],
+  "JSTX": [
+    {
+      "name": "Mike Crapo",
+      "party": "majority",
+      "rank": 1,
+      "title": "Chairman",
+      "bioguide": "C000880",
+      "chamber": "senate"
+    },
+    {
+      "name": "Jason Smith",
+      "party": "majority",
+      "rank": 1,
+      "title": "Vice Chairman",
+      "bioguide": "S001195",
+      "chamber": "house"
+    },
+    {
+      "name": "Chuck Grassley",
+      "party": "majority",
+      "rank": 2,
+      "bioguide": "G000386",
+      "chamber": "senate"
+    },
+    {
+      "name": "Maria Cantwell",
+      "party": "minority",
+      "rank": 2,
+      "bioguide": "C000127",
+      "chamber": "senate"
+    }
+  ],
+  "HSHA": [
+    {
+      "name": "Bryan Steil",
+      "party": "majority",
+      "rank": 1,
+      "title": "Chair",
+      "bioguide": "S001213"
+    },
+    {
+      "name": "Joseph D. Morelle",
+      "party": "minority",
+      "rank": 1,
+      "title": "Ranking Member",
+      "bioguide": "M001206"
+    },
+    {
+      "name": "Barry Loudermilk",
+      "party": "majority",
+      "rank": 2,
+      "bioguide": "L000583"
+    },
+    {
+      "name": "Terri A. Sewell",
+      "party": "minority",
+      "rank": 2,
+      "bioguide": "S001185"
+    },
+    {
+      "name": "H. Morgan Griffith",
+      "party": "majority",
+      "rank": 3,
+      "bioguide": "G000568"
+    },
+    {
+      "name": "Norma J. Torres",
+      "party": "minority",
+      "rank": 3,
+      "bioguide": "T000474"
+    },
+    {
+      "name": "Gregory F. Murphy",
+      "party": "majority",
+      "rank": 4,
+      "bioguide": "M001210"
+    },
+    {
+      "name": "Julie Johnson",
+      "party": "minority",
+      "rank": 4,
+      "bioguide": "J000310"
+    }
+  ],
+  "HSHA08": [
+    {
+      "name": "Terri A. Sewell",
+      "party": "minority",
+      "rank": 1,
+      "title": "Ranking Member",
+      "bioguide": "S001185"
+    },
+    {
+      "name": "Barry Loudermilk",
+      "party": "majority",
+      "rank": 2,
+      "bioguide": "L000583"
+    },
+    {
+      "name": "Julie Johnson",
+      "party": "minority",
+      "rank": 2,
+      "bioguide": "J000310"
+    },
+    {
+      "name": "Gregory F. Murphy",
+      "party": "majority",
+      "rank": 3,
+      "bioguide": "M001210"
+    }
+  ],
+  "HSHA27": [
+    {
+      "name": "Norma J. Torres",
+      "party": "minority",
+      "rank": 1,
+      "title": "Ranking Member",
+      "bioguide": "T000474"
+    },
+    {
+      "name": "Joseph D. Morelle",
+      "party": "minority",
+      "rank": 2,
+      "bioguide": "M001206"
+    }
+  ]
+}

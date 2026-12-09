@@ -41,13 +41,21 @@ export interface KeySetDetail {
   empty_ok: boolean;
 }
 
+/** govinfo BILLSTATUS's bill types: its scopes are `{congress}/{type}`. */
+const BILL_TYPES = ['hr', 's', 'hjres', 'sjres', 'hconres', 'sconres', 'hres', 'sres'];
+const BILL_SCOPE = new RegExp(`^(\\d+)/(?:${BILL_TYPES.join('|')})$`);
+
 /**
- * An emptyIsOk rule for scopes ending in `/{congress}/{session}` ('house/120/1', 'senate/120/2'): "zero so far" is
- * fine until Feb 15 of the session's year. Any other scope may never be empty.
+ * An emptyIsOk rule. Scopes ending in `/{congress}/{session}` ('house/120/1', 'senate/120/2'): "zero so far" is fine
+ * until Feb 15 of the session's year. BILLSTATUS scopes `{congress}/{type}` ('120/hr'): until Feb 15 of the
+ * congress's first session year (a 404 on BILLSTATUS/120 is "zero so far" until 2027-02-15). Any other scope may
+ * never be empty.
  */
 export function sessionScopeEmptyIsOk(scope: string, observedAt: Date): boolean {
-  const m = /\/(\d+)\/([12])$/.exec(scope);
-  return m ? emptyIsOk(Number(m[1]), Number(m[2]) as 1 | 2, observedAt) : false;
+  const session = /\/(\d+)\/([12])$/.exec(scope);
+  if (session) return emptyIsOk(Number(session[1]), Number(session[2]) as 1 | 2, observedAt);
+  const bills = BILL_SCOPE.exec(scope);
+  return bills ? emptyIsOk(Number(bills[1]), 1, observedAt) : false;
 }
 
 /**

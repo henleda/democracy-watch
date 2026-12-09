@@ -30,8 +30,18 @@ describe('the kind registry', () => {
     expect(laneKinds(3)).toEqual(['phase.step', 'fec.part.load', 'fec.member.sweep', 'assert.chunk', ...light]);
     expect(laneKinds(4)).toEqual(['fec.member.fetch', 'fec.member.filter', ...laneKinds(3)]);
     // Only registered kinds are handed to the loop, in that order.
-    expect(registry.handlersForLane(3).map((h) => h.kind)).toEqual(['phase.step', 'assert.chunk']);
-    expect(registry.handlersForLane(1)).toEqual([]);
+    expect(registry.handlersForLane(3).map((h) => h.kind)).toEqual(['phase.step', 'assert.chunk', 'legis.file']);
+    expect(registry.handlersForLane(1).map((h) => h.kind)).toEqual(['legis.file']);
+  });
+
+  it('production: the members phase arms legis.file (20 attempts), checks its four manifests and indexes source legis', () => {
+    expect(registry.kindsOf('congress', 'members')).toEqual(['legis.file']);
+    expect(registry.handler('legis.file')).toMatchObject({ group: 'congress', phase: 'members', bucket: 'unitedstates.github.io' });
+    expect(registry.phase('congress', 'members').enqueue).toBeTypeOf('function');
+    for (const source of ['legis.members', 'legis.committees', 'legis.subcommittees', 'legis.assignments']) {
+      expect(registry.checksFor(source).map((c) => c.name)).toEqual([source]);
+    }
+    expect(registry.group('congress').sources).toEqual(['legis']);
   });
 
   it('maps a phase to the kinds of its group, an fec-YYYY group to the fec kinds, and assert to the chunk kind', () => {
