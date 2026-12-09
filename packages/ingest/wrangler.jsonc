@@ -1,0 +1,42 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "democracy-watch-ingest",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  // pg needs node:net/tls shims; on Workers it connects through cloudflare:sockets.
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  // No public surface at all: cron and the admin Workflow are the only entry points. workers.dev would expose
+  // the account's shared Railhead subdomain.
+  "workers_dev": false,
+  "preview_urls": false,
+  // Cron invocations get 5 min CPU at intervals under 1 h; ask for all of it (Workers Paid).
+  "limits": { "cpu_ms": 300000 },
+  "triggers": {
+    "crons": [
+      "* * * * *",      // lane tick: drain up to 9 min per lane
+      "*/10 * * * *",   // finalizer: reap, advance phases, assertions, prune
+      "15 8 * * *"      // planner: after FEC's ~06:40 UTC daily refresh
+    ]
+  },
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE_INGEST",
+      // dw-ingest: dw_app, caching DISABLED (claims and existence checks must never be stale), origin limit 10.
+      // PLACEHOLDER: dw-ingest does not exist until Task 5 ([Daniel]); replaced in Task 15. Never deploy with it.
+      "id": "00000000000000000000000000000000",
+      // CI's credentials; locally, set CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_INGEST instead.
+      "localConnectionString": "postgres://dw_app:dw_app_ci_only_password@localhost:5432/democracy_watch"
+    }
+  ],
+  "r2_buckets": [{ "binding": "RAW", "bucket_name": "dw-raw" }],
+  "workflows": [{ "name": "ingest-admin", "binding": "ADMIN_WF", "class_name": "IngestAdmin" }],
+  "vars": {
+    "LANES": "4",
+    "INGEST_PAUSE": "",        // any non-empty value: the crons return at once (checked in scheduled());
+                               // IngestAdmin ops, including replan, still run
+    "INGEST_FAULT_AFTER": "",  // drills only: throw inside the Nth batch transaction of each invocation
+    "INGEST_OFFLINE": ""       // rebuild drill only (Task 25): no upstream fetches, R2 writes only under
+                               // rebuild-drill/, nothing written to index/ or manifest/
+  }
+}
