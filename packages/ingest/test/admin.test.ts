@@ -34,8 +34,9 @@ describe('IngestAdmin without a database', () => {
   });
 
   it('fails an unknown op with a clear error naming the known ones', async () => {
-    const error = await triggerFailing({ op: 'replan', group: 'congress' });
-    expect(error.message).toContain('unknown admin op "replan"');
+    // An op name no task will ever register (replan arrives in Task 10).
+    const error = await triggerFailing({ op: 'no-such-op', group: 'congress' });
+    expect(error.message).toContain('unknown admin op "no-such-op"');
     expect(error.message).toContain('known ops: analyze, assertions, dead, redrive, reparse, stats');
   });
 

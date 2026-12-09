@@ -577,6 +577,14 @@ export interface ReapResult {
   deadLettered: number;
 }
 
+export interface ReapOptions extends BackoffOptions {
+  /**
+   * Reap only these kinds. Default: every kind, which is what production wants. Tests sharing one database pass
+   * their own `it.<uuid>` kinds, so concurrently running suites never reap each other's leases.
+   */
+  kinds?: string[];
+}
+
 /**
  * Return expired claims to the pending pool, or dead-letter them if their
  * attempts are exhausted.
@@ -598,14 +606,6 @@ export interface ReapResult {
  *      (priority DESC, run_after, created_at), sorts straight back to the head
  *      of its kind on every tick -- starving all other work of that kind.
  */
-export interface ReapOptions extends BackoffOptions {
-  /**
-   * Reap only these kinds. Default: every kind, which is what production wants. Tests sharing one database pass
-   * their own `it.<uuid>` kinds, so concurrently running suites never reap each other's leases.
-   */
-  kinds?: string[];
-}
-
 export async function reapExpiredLeases(
   db: Queryable,
   options: ReapOptions = {}

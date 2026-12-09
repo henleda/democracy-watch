@@ -1,6 +1,6 @@
 import { createExecutionContext, createScheduledController, env, waitOnExecutionContext } from 'cloudflare:test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import worker, { CRON, IngestAdmin } from '../src/index';
+import worker, { CRON, IngestAdmin, parseLanes } from '../src/index';
 import wranglerConfig from '../wrangler.jsonc?raw';
 import { withEnv } from './helpers';
 
@@ -13,8 +13,32 @@ const untouchable = {
 
 async function runCron(cron: string, overrides: Partial<Env>): Promise<void> {
   const ctx = createExecutionContext();
-  await worker.scheduled(createScheduledController({ cron, scheduledTime: Date.now() }), withEnv(overrides), ctx);
-  await waitOnExecutionContext(ctx);
+  try {
+    await worker.scheduled(createScheduledController({ cron, scheduledTime: Date.now() }), withEnv(overrides), ctx);
+  } finally {
+    await waitOnExecutionContext(ctx);
+  }
+}
+
+/** A Hyperdrive binding whose connection fails with `error` (as pg's connect would). */
+const failing = (error: Error) =>
+  ({
+    get connectionString(): string {
+      throw error;
+    },
+  }) as unknown as Hyperdrive;
+
+/** Every line written to console.log/warn/error, as one string. */
+function consoleLines() {
+  const spies = [
+    vi.spyOn(console, 'log').mockImplementation(() => {}),
+    vi.spyOn(console, 'warn').mockImplementation(() => {}),
+    vi.spyOn(console, 'error').mockImplementation(() => {}),
+  ];
+  return {
+    all: () => spies.flatMap((s) => s.mock.calls.map(([line]) => String(line))),
+    errors: () => spies[2].mock.calls.map(([line]) => JSON.parse(String(line))),
+  };
 }
 
 afterEach(() => {
@@ -48,5 +72,41 @@ describe('scheduled()', () => {
   it('exports the admin Workflow class', () => {
     expect(typeof IngestAdmin).toBe('function');
     expect(env.ADMIN_WF).toBeDefined();
+  });
+
+  it('logs an infrastructure failure with its class and SQLSTATE only, and rethrows nothing of its message', async () => {
+    const out = consoleLines();
+    const secret = Object.assign(new Error('password authentication failed: postgres://dw_app:SUPERSECRET@db.internal'), {
+      code: '28P01',
+    });
+    const err = await runCron(CRON.laneTick, { HYPERDRIVE_INGEST: failing(secret) }).catch((e) => e);
+    expect(out.errors()).toEqual([{ level: 'error', event: 'ingest_cron_failed', cron: CRON.laneTick, errorClass: 'Error:28P01' }]);
+    // The invocation still fails (so the cron's outcome shows it), but with a fixed message.
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toBe('ingest cron * * * * * failed (Error:28P01)');
+    expect(String(err.stack ?? '')).not.toContain('SUPERSECRET');
+    expect(out.all().join('\n')).not.toContain('SUPERSECRET');
+    expect(out.all().join('\n')).not.toContain('db.internal');
+  });
+
+  it('labels a code-less failure (a connect timeout) without its message', async () => {
+    const out = consoleLines();
+    await runCron(CRON.laneTick, { HYPERDRIVE_INGEST: failing(new Error('timeout expired')) }).catch(() => {});
+    expect(out.errors()).toEqual([
+      { level: 'error', event: 'ingest_cron_failed', cron: CRON.laneTick, errorClass: 'Error', errorKind: 'connect_timeout' },
+    ]);
+  });
+
+  it.each(['0', '17', '4.5', 'four', '', ' 4', '-1', '1e1'])(
+    'refuses to run the lane tick with LANES=%j, logging it, without touching the database',
+    async (lanes) => {
+      const out = consoleLines();
+      await runCron(CRON.laneTick, { LANES: lanes, HYPERDRIVE_INGEST: untouchable });
+      expect(out.errors()).toEqual([{ level: 'error', event: 'ingest_bad_lanes', cron: CRON.laneTick, lanes }]);
+    }
+  );
+
+  it.each(['1', '4', '16'])('accepts LANES=%s', (lanes) => {
+    expect(parseLanes(lanes)).toBe(Number(lanes));
   });
 });

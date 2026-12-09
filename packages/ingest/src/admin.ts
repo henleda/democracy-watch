@@ -38,7 +38,10 @@ export class AdminInputError extends Error {
 
 const ops = new Map<string, AdminOp>();
 
-/** Ops whose dependencies arrive later register themselves: replan (Task 10), fec-reload (21), rebuild (25). */
+/**
+ * Ops whose dependencies arrive later register themselves: replan (Task 10), fec-reload (Task 20), rebuild
+ * (Task 25).
+ */
 export function registerAdminOp(name: string, op: AdminOp): void {
   if (ops.has(name)) throw new Error(`admin op ${name} is already registered`);
   ops.set(name, op);

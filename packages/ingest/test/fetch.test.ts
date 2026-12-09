@@ -1,12 +1,16 @@
-import { HttpError } from '@democracy-watch/shared/ledger';
+import { HttpError, RateLimitTimeoutError } from '@democracy-watch/shared/ledger';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   ATTEMPT_TIMEOUT_MS,
   checks,
   ContentCheckError,
   fetchSource,
+  FetchNetworkError,
   JSON_PARSE_MAX_BYTES,
+  MAX_BODY_BYTES,
   OfflineError,
+  RangeNotHonouredError,
+  ResponseTooLargeError,
   USER_AGENT,
   type FetchSourceRequest,
 } from '../src/fetch';
@@ -217,6 +221,126 @@ describe('fetchSource', () => {
   });
 });
 
+describe('fetchSource bounds what it buffers', () => {
+  /** A body of `chunks` 1 KiB chunks, pulled on demand, recording how many were pulled and whether it was cancelled. */
+  function countedBody(chunks: number) {
+    const seen = { pulled: 0, cancelled: false };
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (seen.pulled === chunks) return controller.close();
+        seen.pulled++;
+        controller.enqueue(new Uint8Array(1024).fill(0x41));
+      },
+      cancel() {
+        seen.cancelled = true;
+      },
+    });
+    return { stream, seen };
+  }
+  const fetchLogRows = (db: ReturnType<typeof fakeDb>) =>
+    db.params.filter((_, i) => db.sql[i].includes('INSERT INTO ops.fetch_log'));
+
+  it('defaults maxBytes to 64 MiB', () => {
+    expect(MAX_BODY_BYTES).toBe(64 * 1024 * 1024);
+  });
+
+  it('aborts a streamed body once it passes maxBytes, without reading the rest or retrying', async () => {
+    const { stream, seen } = countedBody(64);
+    const upstream = fixtureServer({ [HOUSE_URL]: () => new Response(stream, { status: 200 }) });
+    const db = fakeDb();
+    const err = await fetchSource(testDeps({ fetch: upstream.fetch }), db, request({ maxBytes: 4096 })).catch((e) => e);
+    expect(err).toBeInstanceOf(ResponseTooLargeError);
+    expect(err.message).toContain('4096');
+    expect(seen.pulled).toBeLessThanOrEqual(6);
+    expect(seen.cancelled).toBe(true);
+    expect(upstream.total()).toBe(1);
+    expect(fetchLogRows(db).map((p) => [p[4], p[6]])).toEqual([[200, null]]);
+  });
+
+  it('rejects a Content-Length above maxBytes before reading the body', async () => {
+    const { stream, seen } = countedBody(64);
+    const upstream = fixtureServer({
+      [HOUSE_URL]: () => new Response(stream, { status: 200, headers: { 'content-length': String(64 * 1024) } }),
+    });
+    const err = await fetchSource(testDeps({ fetch: upstream.fetch }), fakeDb(), request({ maxBytes: 4096 })).catch((e) => e);
+    expect(err).toBeInstanceOf(ResponseTooLargeError);
+    expect(seen.pulled).toBeLessThanOrEqual(1); // a stream may pre-pull one chunk; it is never read
+    expect(upstream.total()).toBe(1);
+  });
+
+  it('applies the 64 MiB default to a Content-Length when the caller sets no maxBytes', async () => {
+    const { stream } = countedBody(1);
+    const upstream = fixtureServer({
+      [HOUSE_URL]: () => new Response(stream, { status: 200, headers: { 'content-length': String(MAX_BODY_BYTES + 1) } }),
+    });
+    const err = await fetchSource(testDeps({ fetch: upstream.fetch }), fakeDb(), request()).catch((e) => e);
+    expect(err).toBeInstanceOf(ResponseTooLargeError);
+  });
+
+  it('still accepts a body of exactly maxBytes', async () => {
+    const { stream } = countedBody(4);
+    const url = 'https://www.fec.gov/files/bulk-downloads/2026/cn26.zip';
+    const upstream = fixtureServer({ [url]: () => new Response(stream, { status: 200 }) });
+    const zipish: FetchSourceRequest['check'] = () => 'ok';
+    const res = await fetchSource(testDeps({ fetch: upstream.fetch }), fakeDb(), request({ url, check: zipish, maxBytes: 4096 }));
+    expect(res.bytes?.byteLength).toBe(4096);
+  });
+
+  it('rejects a 200 to a Range request (the whole file) instead of buffering it, and never retries', async () => {
+    const { stream, seen } = countedBody(64);
+    const upstream = fixtureServer({ [HOUSE_URL]: () => new Response(stream, { status: 200 }) });
+    const db = fakeDb();
+    const err = await fetchSource(testDeps({ fetch: upstream.fetch }), db, request({ range: { start: 0, end: 255 } })).catch(
+      (e) => e
+    );
+    expect(err).toBeInstanceOf(RangeNotHonouredError);
+    expect(seen.pulled).toBeLessThanOrEqual(1);
+    expect(upstream.total()).toBe(1);
+    expect(fetchLogRows(db).map((p) => [p[4], p[6]])).toEqual([[200, null]]);
+  });
+});
+
+describe('fetchSource keeps token waits inside its retry budget', () => {
+  /** A bucket that is blocked for `blockedMs` on the first token request and granted on the second. */
+  const blockedOnce = (blockedMs: number) => {
+    let asks = 0;
+    return fakeDb((text) => {
+      if (/RETURNING tokens/.test(text)) return ++asks === 1 ? [] : [{ tokens: '1' }];
+      if (/AS deficit/.test(text)) return [{ deficit: '0', refill_per_sec: '1', capacity: '10', blocked_ms: String(blockedMs) }];
+      return [];
+    });
+  };
+
+  it('gives up on a token wait longer than the remaining budget, without sleeping or fetching', async () => {
+    const upstream = fixtureServer({ [HOUSE_URL]: () => xml(roll010) });
+    const sleeps: number[] = [];
+    const sleep = async (ms: number) => void sleeps.push(ms);
+    const err = await fetchSource(
+      testDeps({ fetch: upstream.fetch }),
+      blockedOnce(5_000),
+      request({ bucket: 'clerk.house.gov', retry: { sleep, maxTotalMs: 1_000 } })
+    ).catch((e) => e);
+    expect(err).toBeInstanceOf(RateLimitTimeoutError);
+    expect(sleeps).toEqual([]);
+    expect(upstream.total()).toBe(0);
+  });
+
+  it('waits for a token through the injected sleep', async () => {
+    const upstream = fixtureServer({ [HOUSE_URL]: () => xml(roll010) });
+    const sleeps: number[] = [];
+    const sleep = async (ms: number) => void sleeps.push(ms);
+    const res = await fetchSource(
+      testDeps({ fetch: upstream.fetch }),
+      blockedOnce(200),
+      request({ bucket: 'clerk.house.gov', retry: { sleep } })
+    );
+    expect(res.status).toBe('ok');
+    expect(sleeps).toHaveLength(1);
+    expect(sleeps[0]).toBeGreaterThanOrEqual(200);
+    expect(sleeps[0]).toBeLessThan(250);
+  });
+});
+
 describe('fetchSource keeps API keys out of the database and errors', () => {
   // OpenFEC (Task 20) and the Congress.gov cross-check (Task 12) take api_key in the query string.
   const KEYED = 'https://api.open.fec.gov/v1/committees/?designation=D&cycle=2026&api_key=SUPERSECRETVALUE';
@@ -245,6 +369,24 @@ describe('fetchSource keeps API keys out of the database and errors', () => {
     expect(err.message).not.toContain('SUPERSECRETVALUE');
     expect(fetchLogRows(db)).toHaveLength(4);
     expect(JSON.stringify(db.params)).not.toContain('SUPERSECRETVALUE');
+    expect(JSON.stringify(log.lines)).not.toContain('SUPERSECRETVALUE');
+  });
+
+  it('wraps an exhausted network failure in an error carrying only its class and the redacted URL', async () => {
+    let n = 0;
+    const down = (async () => {
+      n++;
+      throw new TypeError(`connect failed for ${KEYED} via 10.0.0.7`);
+    }) as typeof fetch;
+    const log = recordingLogger();
+    const err = await fetchSource(testDeps({ fetch: down, log }), fakeDb(), request({ url: KEYED, check: checks.json })).catch((e) => e);
+    expect(n).toBe(4);
+    expect(err).toBeInstanceOf(FetchNetworkError);
+    expect(err.message).toContain(REDACTED);
+    expect(err.message).toContain('TypeError');
+    expect(err.message).not.toContain('SUPERSECRETVALUE');
+    expect(err.message).not.toContain('10.0.0.7');
+    expect(err).toMatchObject({ attempts: 4, errorClass: 'TypeError' });
     expect(JSON.stringify(log.lines)).not.toContain('SUPERSECRETVALUE');
   });
 
@@ -304,6 +446,13 @@ describe('content checks', () => {
     expect(big.length).toBeGreaterThan(JSON_PARSE_MAX_BYTES);
     expect(checks.json(res(big))).toBe('ok');
     expect(checks.json(res(big.slice(0, -1)))).toBe('retry');
+  });
+
+  it('a leading UTF-8 BOM does not hide the XML declaration', () => {
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+    const body = new Uint8Array([...bom, ...bytes(roll010)]);
+    expect(checks.house(res(body))).toBe('ok');
+    expect(checks.senate(res(new Uint8Array([...bom, ...bytes(senate00001)])))).toBe('ok');
   });
 
   it('zip: starts with PK', () => {
@@ -388,12 +537,24 @@ describe.skipIf(!DB_TESTS)('fetchSource against Postgres', () => {
     const upstream = fixtureServer({
       [HOUSE_URL]: (_req, n) => (n === 1 ? new Response('', { status: 503, headers: { 'retry-after': '1' } }) : xml(roll010)),
     });
+    // The first sleep is the Retry-After backoff, stubbed; later ones are the token wait, slept for real.
+    const sleeps: number[] = [];
+    const sleep = async (ms: number) => {
+      sleeps.push(ms);
+      if (sleeps.length > 1) await new Promise((r) => setTimeout(r, ms));
+    };
     const c = await connect();
     try {
       const started = Date.now();
-      const res = await fetchSource(testDeps({ fetch: upstream.fetch }), c, request({ bucket: fast, kind, naturalKey: 'k2' }));
+      const res = await fetchSource(
+        testDeps({ fetch: upstream.fetch }),
+        c,
+        request({ bucket: fast, kind, naturalKey: 'k2', retry: { sleep } })
+      );
       expect(res.status).toBe('ok');
-      // The retry's token waited out the shared block (the sleep itself is stubbed).
+      // The retry's token waited out the shared block.
+      expect(sleeps[0]).toBe(1_000);
+      expect(sleeps.length).toBeGreaterThanOrEqual(2);
       expect(Date.now() - started).toBeGreaterThanOrEqual(900);
       const { rows } = await c.query(
         `SELECT status, bytes::int FROM ops.fetch_log WHERE kind = $1 AND natural_key = 'k2' ORDER BY id`,

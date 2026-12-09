@@ -114,6 +114,27 @@ describe.skipIf(!DB_TESTS)('the lane loop against Postgres', () => {
     expect(rows).toEqual([{ held: 0 }]);
   });
 
+  it('gives handlers only the guarded bucket: deps.env has no RAW', async () => {
+    const pool = await newPool(1);
+    const kind = newKind('no-raw');
+    await enqueue(kind, 1);
+    let seen: { envHasRaw: boolean; hasRaw: boolean; vars: string } | undefined;
+    const h = handler(kind, async (items, c, deps) => {
+      seen = { envHasRaw: 'RAW' in deps.env, hasRaw: typeof deps.raw?.put === 'function', vars: deps.env.LANES };
+      // Type level: the unguarded bucket isn't reachable through deps.env.
+      // @ts-expect-error RAW is omitted from Deps['env']
+      void deps.env.RAW;
+      await succeedAll(items, c, deps);
+    });
+    const c = await connect();
+    try {
+      await runLaneTick(c, env, tickOptions(pool, [h], { lanes: 1 }));
+    } finally {
+      await endClient(c);
+    }
+    expect(seen).toEqual({ envHasRaw: false, hasRaw: true, vars: env.LANES });
+  });
+
   it('claims nothing while paused, without a single query', async () => {
     const pool = await newPool(4);
     const kind = newKind('paused');

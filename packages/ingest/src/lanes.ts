@@ -11,9 +11,13 @@ import type { Client } from 'pg';
 import { guardRaw } from './archive';
 import { createLogger, describeError } from './log';
 
+/** Env without the unguarded RAW bucket. */
+export type HandlerEnv = Omit<Env, 'RAW'>;
+
 /** What a handler gets besides its items and the invocation's pg Client. */
 export interface Deps {
-  env: Env;
+  /** The bindings and vars without RAW: handlers reach the bucket only through the guarded `raw`. */
+  env: HandlerEnv;
   /** Every upstream request goes through this, never the global: tests serve fixtures and count requests. */
   fetch: typeof fetch;
   /** The RAW bucket, write-guarded while INGEST_OFFLINE is set. */
@@ -115,8 +119,10 @@ export async function runLaneTick(c: Client, env: Env, opts: LaneTickOptions): P
   const faultAfter = Number(env.INGEST_FAULT_AFTER) || 0;
   let faultCalls = 0;
   let currentKind = '';
+  // RAW leaves env at runtime as well as in the type: only the guarded deps.raw writes to the bucket.
+  const { RAW: _unguarded, ...handlerEnv } = env;
   const deps: Deps = {
-    env,
+    env: handlerEnv,
     fetch: opts.fetch ?? ((input, init) => globalThis.fetch(input, init)),
     raw: guardRaw(env),
     log,

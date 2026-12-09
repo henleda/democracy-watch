@@ -1,5 +1,6 @@
 import {
   backoffMs,
+  errorClass,
   HttpError,
   penalizeBucket,
   redactUrl,
@@ -18,6 +19,12 @@ export const USER_AGENT = 'democracy-watch-ingest/1.0 (+https://democracy.watch)
  * is read under the same timeout.
  */
 export const ATTEMPT_TIMEOUT_MS = 30_000;
+
+/** Default ceiling on a buffered body. Bigger sources (FEC bulk files) are fetched in ranges. */
+export const MAX_BODY_BYTES = 64 * 1024 * 1024;
+
+/** A token wait never exceeds this, nor what is left of the call's retry budget. */
+const MAX_TOKEN_WAIT_MS = 60_000;
 
 /** fetchWithRetry's statuses: 408 request timeout, 425 too early, 429, and upstream trouble. */
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
@@ -58,8 +65,13 @@ export interface FetchSourceRequest {
   conditional?: { etag?: string | null; lastModified?: string | null };
   /** Default 'follow', or the check's own `redirect` (checks.senate: 'manual', to see its 301). */
   redirect?: 'follow' | 'manual';
-  /** Inclusive byte range: `Range: bytes=start-end`. */
+  /** Inclusive byte range: `Range: bytes=start-end`. A 200 to it (the whole file) is refused: it must be a 206. */
   range?: { start: number; end: number };
+  /**
+   * Refuse a body larger than this (default MAX_BODY_BYTES): a Content-Length above it before reading, and the
+   * stream as soon as it passes it. Not retried.
+   */
+  maxBytes?: number;
   check: ContentCheck;
   /** Retry tuning; the defaults are fetchWithRetry's. */
   retry?: {
@@ -99,6 +111,38 @@ export class ContentCheckError extends Error {
   }
 }
 
+/**
+ * Every attempt failed in the network (or timed out). The raw error's message can name hosts or quote the URL with
+ * its key, and fail() copies a message into work_items.last_error, so this carries only the class and the redacted
+ * URL.
+ */
+export class FetchNetworkError extends Error {
+  constructor(
+    url: string,
+    public readonly errorClass: string,
+    public readonly attempts: number
+  ) {
+    super(`network failure fetching ${redactUrl(url)} after ${attempts} attempt(s) (${errorClass})`);
+    this.name = 'FetchNetworkError';
+  }
+}
+
+/** The body is larger than the request's maxBytes. Final: retrying would fetch the same bytes. */
+export class ResponseTooLargeError extends Error {
+  constructor(url: string, public readonly maxBytes: number) {
+    super(`response from ${redactUrl(url)} is larger than ${maxBytes} B`);
+    this.name = 'ResponseTooLargeError';
+  }
+}
+
+/** A Range request was answered 200 (the whole file) rather than 206. Final: the body is never buffered. */
+export class RangeNotHonouredError extends Error {
+  constructor(url: string, public readonly range: string) {
+    super(`${redactUrl(url)} answered 200 to Range: ${range}, not 206`);
+    this.name = 'RangeNotHonouredError';
+  }
+}
+
 /** INGEST_OFFLINE is set: the rebuild drill makes no upstream request. */
 export class OfflineError extends Error {
   constructor(url: string) {
@@ -116,7 +160,9 @@ const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
  * (otherwise Cloudflare's subrequest cache answers repeat fetches, Spike S1).
  *
  * A 304 to a conditional request is 'not-modified'. A non-2xx the check doesn't call 'missing', and isn't
- * retryable, throws HttpError. Run it outside any transaction.
+ * retryable, throws HttpError. Exhausted network failures throw FetchNetworkError; a body over `maxBytes` or a 200
+ * to a Range request throws at once (ResponseTooLargeError, RangeNotHonouredError). Token waits come out of
+ * `maxTotalMs` too. Run it outside any transaction.
  */
 export async function fetchSource(deps: Deps, c: Queryable, req: FetchSourceRequest): Promise<FetchSourceResult> {
   if (deps.env.INGEST_OFFLINE) throw new OfflineError(req.url);
@@ -131,6 +177,7 @@ export async function fetchSource(deps: Deps, c: Queryable, req: FetchSourceRequ
   const maxTotalMs = req.retry?.maxTotalMs ?? 240_000;
   const timeoutMs = Math.max(ATTEMPT_TIMEOUT_MS, req.retry?.timeoutMs ?? ATTEMPT_TIMEOUT_MS);
   const sleep = req.retry?.sleep ?? defaultSleep;
+  const maxBytes = req.maxBytes ?? MAX_BODY_BYTES;
 
   const headers = new Headers(req.headers);
   headers.set('user-agent', USER_AGENT);
@@ -142,12 +189,17 @@ export async function fetchSource(deps: Deps, c: Queryable, req: FetchSourceRequ
   const startedAt = Date.now();
   const remainingMs = () => maxTotalMs - (Date.now() - startedAt);
   let lastError: unknown;
+  let attempts = 0;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    if (req.bucket) await takeTokens(c, req.bucket, 1);
+    // The token wait counts against the same budget as the retries, so maxTotalMs is a real ceiling.
+    if (req.bucket) {
+      await takeTokens(c, req.bucket, 1, { maxWaitMs: Math.max(0, Math.min(MAX_TOKEN_WAIT_MS, remainingMs())), sleep });
+    }
 
+    attempts = attempt;
     const attemptStart = Date.now();
-    let response: Response;
+    let response: Response | undefined;
     let bytes: Uint8Array;
     try {
       response = await deps.fetch(req.url, {
@@ -157,8 +209,12 @@ export async function fetchSource(deps: Deps, c: Queryable, req: FetchSourceRequ
         cache: 'no-store',
         signal: AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, remainingMs()))),
       });
-      bytes = response.status === 304 ? new Uint8Array() : new Uint8Array(await response.arrayBuffer());
+      bytes = response.status === 304 ? new Uint8Array() : await readBody(response, req, maxBytes);
     } catch (error) {
+      if (error instanceof ResponseTooLargeError || error instanceof RangeNotHonouredError) {
+        await logAttempt(c, req, response?.status ?? null, null, Date.now() - attemptStart);
+        throw error;
+      }
       // Timeouts (TimeoutError) and network failures (TypeError) are transient.
       lastError = error;
       await logAttempt(c, req, null, null, Date.now() - attemptStart);
@@ -199,7 +255,47 @@ export async function fetchSource(deps: Deps, c: Queryable, req: FetchSourceRequ
     deps.log.warn('fetch_retryable_status', { kind: req.kind, naturalKey: req.naturalKey, status, attempt, waitMs });
     await sleep(waitMs);
   }
-  throw lastError ?? new Error(`fetchSource: no attempt made for ${redactUrl(req.url)}`);
+  if (lastError === undefined) throw new Error(`fetchSource: no attempt made for ${redactUrl(req.url)}`);
+  throw new FetchNetworkError(req.url, errorClass(lastError), attempts);
+}
+
+/**
+ * The body, refusing more than `maxBytes`: a Content-Length above it before reading, and the stream once it
+ * passes it (cancelled, so the rest is never downloaded). A 200 to a Range request is refused before reading.
+ */
+async function readBody(response: Response, req: FetchSourceRequest, maxBytes: number): Promise<Uint8Array> {
+  if (req.range && response.status === 200) {
+    await response.body?.cancel().catch(() => {});
+    throw new RangeNotHonouredError(req.url, `bytes=${req.range.start}-${req.range.end}`);
+  }
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new ResponseTooLargeError(req.url, maxBytes);
+  }
+  if (!response.body) return new Uint8Array();
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new ResponseTooLargeError(req.url, maxBytes);
+    }
+    chunks.push(value);
+  }
+  if (chunks.length === 1) return chunks[0];
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
 }
 
 async function logAttempt(
@@ -228,7 +324,8 @@ function decodeHead(bytes: Uint8Array, max = 300): string {
 
 /** The first bytes as text, for prefix checks without decoding a whole file. */
 function head(bytes: Uint8Array, max = 4096): string {
-  return new TextDecoder().decode(bytes.subarray(0, max)).replace(/^﻿/, '').trimStart();
+  // TextDecoder strips a leading UTF-8 BOM by default.
+  return new TextDecoder().decode(bytes.subarray(0, max)).trimStart();
 }
 
 /** Above this, JSON is checked for a matching outer pair instead of parsed: 128 MB isolates (a 13.5 MB file). */
