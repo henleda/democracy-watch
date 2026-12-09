@@ -325,4 +325,34 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
     expect(await defer(db, second.id, 'worker-B', 'unknown bioguide', 3600)).toBe('dead');
     expect(await queryOne('SELECT status FROM ops.work_items WHERE id = $1', [first.id])).toEqual({ status: 'dead' });
   });
+
+  it('#15 NOW() is the transaction timestamp: a claim and a reap in one transaction see the same instant', async () => {
+    // So the lane loop must not wrap a reap and a claim (or anything else that reads the clock) in one transaction:
+    // inside it, no lease ever expires and no bucket ever refills.
+    const kind = newKind('frozen-now');
+    await enqueue(db, kind, 'item');
+    const client = await (await getPool()).connect();
+    let id: string;
+    try {
+      await client.query('BEGIN');
+      const [item] = await claim(client, kind, 'lane-w', { leaseSeconds: 1 });
+      id = item.id;
+      await new Promise((resolve) => setTimeout(resolve, 1_200)); // the 1 s lease is now past on the wall clock
+
+      await reapExpiredLeases(client, { baseBackoffMs: 0 });
+      const seen = await client.query(
+        'SELECT status, lease_expires_at < clock_timestamp() AS expired_by_wall_clock FROM ops.work_items WHERE id = $1',
+        [id]
+      );
+      // Expired by the wall clock, yet the reap saw the claim's instant and left it alone.
+      expect(seen.rows[0]).toEqual({ status: 'claimed', expired_by_wall_clock: true });
+      await client.query('COMMIT');
+    } finally {
+      client.release();
+    }
+
+    // Outside a transaction each statement reads the clock afresh, and the same reap takes the item back.
+    await reapExpiredLeases(db, { baseBackoffMs: 0 });
+    expect(await queryOne('SELECT status FROM ops.work_items WHERE id = $1', [id!])).toEqual({ status: 'pending' });
+  });
 });
