@@ -73,7 +73,7 @@ const LANE_3_KINDS = ['phase.step', 'fec.part.load', 'fec.member.sweep', 'assert
 const LANE_4_KINDS = ['fec.member.fetch', 'fec.member.filter', ...LANE_3_KINDS];
 
 /** The kinds a lane serves, in priority order (Architecture › Lanes). Lanes above 4 serve the light kinds. */
-export function LANE_KINDS(lane: number): string[] {
+export function laneKinds(lane: number): string[] {
   if (lane === 3) return LANE_3_KINDS;
   if (lane === 4) return LANE_4_KINDS;
   return LIGHT_KINDS;
@@ -181,7 +181,7 @@ export class Registry {
   handlersForLane(lane: number): KindHandler[] {
     const byName = (kind: string) =>
       kind === 'phase.step' ? this.stepKind : kind === 'assert.chunk' ? this.assertKind : kind;
-    return LANE_KINDS(lane)
+    return laneKinds(lane)
       .map(byName)
       .filter((kind) => this.handlers.has(kind))
       .map((kind) => this.handlers.get(kind)!);

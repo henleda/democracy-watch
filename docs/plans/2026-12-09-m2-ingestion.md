@@ -2097,3 +2097,57 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     the dashboard. **`dw-raw`** created 2026-12-09 21:40 UTC (Standard class, location WNAM). Lifecycle: rule
     `expire-stage` (prefix `stage/`, expire after 30 days) plus R2's default 7-day multipart abort. The r2.dev
     URL is disabled and no custom domain is connected.
+- **2026-12-09 (21:42–22:05 UTC): Task 10 done locally, not pushed.** Commits fe93004 (calendar, registry, runs,
+  planner, finalizer, assert, `replan`, and the finalizer and planner crons wired) and the follow-up with this entry
+  (`LANE_KINDS` renamed `laneKinds`). Nothing deployed, no cloud resource touched. Verified on `dw-pg-test` in a
+  scratch database (`dw_t10_runs`, set up as CI does: `dw_admin` owner, extensions, migrations 001–017, seed,
+  app-role with the CI `dw_app` password), dropped afterwards with the `dw_admin`/`dw_app` roles (absent before);
+  `democracy_watch` was not used and its ACL stayed `{=Tc/dw,dw=CTc/dw}`:
+  - **Tests:** ingest 113 (was 83): calendar 6, registry 5, runs 12 and assert 6 new, admin +1 (`replan`).
+    Offline (no `_INGEST` variable, no `CI`) 75 run and 38 skip. The four new files failed first (missing modules)
+    and the admin tests failed on the op list and the unknown-group message; then green.
+  - **Each test fails against the defect it guards:** 40 scripted mutations, each restored after its run, all
+    caught: the calendar's Jan 3 (`< 3` → `<= 3`), Feb 15 (→ 16, and `<` → `<=`), `sessionsToPlan` (`<=` → `<`),
+    `configuredCongresses` off by one and `houseYear`; `startRun` without its conflict clause; the planner enqueuing
+    for a running run, validating group names after starting a run, or enqueuing every phase; no
+    `enqueued_phase` mark, or the finalizer ignoring it; claimed items not counted as open; dead items ignored; the
+    step item not enqueued or the step not run; no conditional GET on the index; manifest keys unsorted or not
+    de-duplicated; the rebuild index not written, written while offline, or listing a never-fetched key; abandon at
+    6 or 8 days; prune at 29 or 31 days; the chunk reader dropping a split line, the last unterminated key, or the
+    cancel; a 5,001-key chunk; missing keys not merged across chunks; a chunk counted twice; an empty manifest
+    always or never OK, or judged at "now" instead of the manifest's `created_at`; a manifest without a check
+    skipped; failed assertions ignored; lane order; `kindGroup` ignored; `replan` unregistered.
+  - **Behaviour checked, not assumed:** the real Senate menu `vote_menu_119_2.xml` (captured 2026-12-09 with the
+    project UA: 187,210 B, 299 votes, ETag and Last-Modified) gave a 299-key manifest on the 200 and again on the
+    304 (two requests, the second with `If-None-Match`), read back from R2. 12,345 expected keys with 3 missing
+    (index 1,234, index 5,000 = the first key of chunk 1, and the last key) ran as 3 chunk items and recorded
+    expected 12345, actual 12342 and exactly those 3; re-running chunk 1 by hand changed nothing; the run failed
+    with `keys house/901/1: expected 12345, actual 12342`. 5,001 present keys passed in 2 chunks and the run finished.
+    An empty `house/120/1` manifest observed 2027-01-10 passed, observed 2027-02-16 failed, and with no
+    `emptyIsOk` rule failed. After every run no test row is left (items, runs, manifests, assertions, source files,
+    raw objects, fetch log, private lanes) and no `prod` lane is held. Whole repo with `CI=true`: exit 0, 17/17
+    turbo tasks; `wrangler types --check` up to date.
+  - **Deviations:** (1) `startRun` absorbs the conflict with `ON CONFLICT (source_group) WHERE status = 'running'
+    DO NOTHING` and then selects the running run, instead of catching 23505: same result, and it works inside a
+    transaction. (2) A run records `config.enqueued_phase` once a phase's enqueue step completes; the finalizer
+    re-runs the enqueue of an unmarked phase before judging it, so a planner or finalizer that dies (or an index
+    fetch that fails) between starting a phase and arming its items never lets the empty phase pass as "every item
+    succeeded". An enqueue step throws `RunFailure` to fail the run; any other error is logged and retried on the
+    next finalizer tick (the planner throws `PlannerError` for those groups after planning the rest). (3) A key-set
+    assertion row is created with its chunk items (`passed` false) and each chunk folds its result in under
+    `FOR UPDATE`, so `ops.count_assertions` keeps one row per (check, scope) as its primary key demands; `detail` is
+    `{missing (≤ 50, sorted), missing_count, chunks, total_chunks, empty_ok}`. The row reads as failed while
+    chunks are outstanding. (4) `emptyIsOk` is judged at the manifest's `created_at` (when the source said "zero"),
+    through a check's `emptyIsOk(scope, at)`; `sessionScopeEmptyIsOk` applies the calendar to scopes ending
+    `/{congress}/{session}`. (5) A manifest whose source has no registered check fails the run at the assert phase.
+    (6) `phase.step` and `assert.chunk` are built into every `Registry` (tests name them `it.<uuid>`) with group and
+    phase `'*'`; a phase's items are its kinds' items armed by the run plus the `{run_id}/{phase}` step item. The
+    lane loop keeps Task 9's `handlersForLane` parameter; production passes `registry.handlersForLane`. (7) The
+    production registry defines only `congress` (phases `members → votes → link → assert`, config
+    `{congresses}`, no sources yet): Tasks 11–13 add its kinds, enqueue steps, checks and rebuild-index sources;
+    Tasks 20 and 24 define the FEC and geo groups. Until then a congress run would pass its phases empty, which is
+    why nothing is deployed before Task 15. (8) The rebuild index lists `ops.source_files` rows with a stored body
+    (`current_sha256` not null), sorted by natural key. (9) Items that a failed or abandoned run left pending or dead
+    keep that run's `run_id` when the next run's enqueue finds their version unchanged, so the new run doesn't wait
+    on them; its assertions catch anything they leave missing. (10) `replan`'s happy path isn't run in the tests
+    (it would start a real `congress` run in the shared database); the planner it calls is.

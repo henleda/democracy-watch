@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { KindHandler } from '../src/lanes';
-import { LANE_KINDS, Registry, registry, UnknownGroupError } from '../src/registry';
+import { laneKinds, Registry, registry, UnknownGroupError } from '../src/registry';
 
 const handler = (kind: string, group: string, phase: string): KindHandler => ({
   kind, group, phase, bucket: null, batch: 1, leaseSeconds: 60, process: async () => {},
@@ -25,10 +25,10 @@ describe('the kind registry', () => {
 
   it('lanes take kinds in the architecture order: 1 and 2 light, 3 adds phase.step and assert.chunk, 4 adds FEC fetch', () => {
     const light = ['legis.file', 'vote.house', 'vote.senate', 'bill.status', 'geo.zcta', 'fec.file', 'fec.lpac.page'];
-    expect(LANE_KINDS(1)).toEqual(light);
-    expect(LANE_KINDS(2)).toEqual(light);
-    expect(LANE_KINDS(3)).toEqual(['phase.step', 'fec.part.load', 'fec.member.sweep', 'assert.chunk', ...light]);
-    expect(LANE_KINDS(4)).toEqual(['fec.member.fetch', 'fec.member.filter', ...LANE_KINDS(3)]);
+    expect(laneKinds(1)).toEqual(light);
+    expect(laneKinds(2)).toEqual(light);
+    expect(laneKinds(3)).toEqual(['phase.step', 'fec.part.load', 'fec.member.sweep', 'assert.chunk', ...light]);
+    expect(laneKinds(4)).toEqual(['fec.member.fetch', 'fec.member.filter', ...laneKinds(3)]);
     // Only registered kinds are handed to the loop, in that order.
     expect(registry.handlersForLane(3).map((h) => h.kind)).toEqual(['phase.step', 'assert.chunk']);
     expect(registry.handlersForLane(1)).toEqual([]);
