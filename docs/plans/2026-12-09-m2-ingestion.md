@@ -2136,8 +2136,8 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     next finalizer tick (the planner throws `PlannerError` for those groups after planning the rest). (3) A key-set
     assertion row is created with its chunk items (`passed` false) and each chunk folds its result in under
     `FOR UPDATE`, so `ops.count_assertions` keeps one row per (check, scope) as its primary key demands; `detail` is
-    `{missing (≤ 50, sorted), missing_count, chunks, total_chunks, empty_ok}`. The row reads as failed while
-    chunks are outstanding. (4) `emptyIsOk` is judged at the manifest's `created_at` (when the source said "zero"),
+    `{missing (≤ 50, sorted), missing_count, chunks, total_chunks, empty_ok}`. The row reads `passed` false while
+    chunks are outstanding; `stats` lists such rows apart (`assertionsInProgress`), not as failures (review pass). (4) `emptyIsOk` is judged at the manifest's `created_at` (when the source said "zero"),
     through a check's `emptyIsOk(scope, at)`; `sessionScopeEmptyIsOk` applies the calendar to scopes ending
     `/{congress}/{session}`. (5) A manifest whose source has no registered check fails the run at the assert phase.
     (6) `phase.step` and `assert.chunk` are built into every `Registry` (tests name them `it.<uuid>`) with group and
@@ -2145,9 +2145,43 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     lane loop keeps Task 9's `handlersForLane` parameter; production passes `registry.handlersForLane`. (7) The
     production registry defines only `congress` (phases `members → votes → link → assert`, config
     `{congresses}`, no sources yet): Tasks 11–13 add its kinds, enqueue steps, checks and rebuild-index sources;
-    Tasks 20 and 24 define the FEC and geo groups. Until then a congress run would pass its phases empty, which is
-    why nothing is deployed before Task 15. (8) The rebuild index lists `ops.source_files` rows with a stored body
-    (`current_sha256` not null), sorted by natural key. (9) Items that a failed or abandoned run left pending or dead
-    keep that run's `run_id` when the next run's enqueue finds their version unchanged, so the new run doesn't wait
-    on them; its assertions catch anything they leave missing. (10) `replan`'s happy path isn't run in the tests
+    Tasks 20 and 24 define the FEC and geo groups. Until then a congress run stores no manifest and so fails at
+    its assert phase (review pass; before it, the run would have passed its phases empty). Nothing is deployed
+    before Task 15. (8) The rebuild index lists `ops.source_files` rows with a stored body
+    (`current_sha256` not null), sorted by natural key. (9) Superseded by the review pass: a new run's first-phase enqueue
+    adopts the pending, claimed and dead items of its group's failed and abandoned runs, so it waits on them or
+    fails naming the dead ones. (10) `replan`'s happy path isn't run in the tests
     (it would start a real `congress` run in the shared database); the planner it calls is.
+  - **Review fix pass (2026-12-09, 22:10–22:15 UTC), commit e4e308b**, on the same kind of scratch database
+    (`dw_t10_fix`, set up as CI does, dropped afterwards with the `dw_admin`/`dw_app` roles):
+    (a) a run that reaches its assert phase with no manifest now fails with `no manifests recorded for run …;
+    nothing to assert`, unless its group sets `noManifests` (no production group does);
+    (b) `Registry.validate()` throws for a kind whose `{group, phase}` doesn't resolve: no group runs that group, or
+    a group sharing the kindGroup lacks the phase. A test runs it on the production registry;
+    (c) `stats` keeps key-set rows still waiting for chunks out of `failedAssertions` (they appear in
+    `assertionsInProgress` with `chunks_done`/`total_chunks`), and `assertions` returns `complete`;
+    (d) the finalizer doesn't re-run an unrecorded enqueue younger than 15 minutes, the wall limit, measured from
+    `started_at` or from `config.phase_started_at`, which `advancePhase` now records. A slow but live planner or
+    finalizer enqueue is no longer duplicated upstream; one that died is retried on the first tick after 15 minutes
+    (after a retryable planner failure at 08:15, that is 08:40). The advance and its own enqueue in one pass still
+    have no grace;
+    (e) `fail()` logs `ingest_run_failed` only when `failRun` ended the run, and a run ended elsewhere meanwhile is
+    reported as the new outcome `gone`, not `waiting`/`failed`; `finishRun` returning false also reports `gone`;
+    (f) adoption, as in deviation 9: only the group's own registered kinds, never `phase.step` or
+    `assert.chunk` items, and scoped by the old runs' `source_group`;
+    (g) `lanes.test.ts` (Task 9): the fault test's flakiness came from `enqueueMany` giving every row one `NOW()`,
+    so the claim's `ORDER BY priority, run_after, created_at` tied and the batch members depended on the plan. It
+    didn't reproduce here in 20 runs, nor in 8 with index and bitmap scans off for `dw_app`. Inserting the same 5
+    items in reverse key order made it fail deterministically. The test helper now sets distinct `created_at` in
+    key order, which passes with both insertion orders. The production claim SQL is unchanged.
+    **Tests:** ingest 119 (was 113): runs +3, assert +1, registry +2, and the enqueue-retry, stats and assertions
+    tests extended. Offline: 77 run, 42 skip. All 9 new or changed tests failed first against e4e308b's parent.
+    17 scripted mutations, each restored after its run, were all caught: grace dropped, applied after an advance,
+    13 or 17 minutes; `phase_started_at` not recorded; `fail()` logging for a run already ended; `gone` reported
+    as `waiting`; adoption dropped, skipping dead items or abandoned runs, or taking step/assert items; the
+    no-manifest failure or its opt-out removed; `validate()` checking only the first kindGroup group, or missing an
+    orphan group; in-progress rows listed as failed; completeness always true. Whole repo with `CI=true` (install
+    `--frozen-lockfile`, build, `pnpm -r exec tsc --noEmit`, `pnpm test` with the superuser `DATABASE_URL` as CI
+    does, `--force`): exit 0, 17/17 tasks, 0 cached; shared 170 tests. `wrangler types --check` reports the types up to date. No test
+    rows were left and no `prod` lane was held. Not done: a test for `finishRun` returning false (it needs a
+    concurrent finalizer).
