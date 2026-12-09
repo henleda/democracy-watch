@@ -1017,3 +1017,39 @@ returns the uncached probe.
   port-1 test did. Tests: 9 (5 without a database). Local runs: 9/9 against `dw-pg-test` with either variable,
   5 passed and 4 skipped offline, and a hard failure under `CI=1` with no database. `wrangler deploy --dry-run`:
   201 KiB, 41.5 KiB gzip. `turbo.json` passes the Hyperdrive variable through to tests (strict env mode).
+- **2026-12-09 (UTC) — Task 18 done.** `edge-health` deployed to
+  `https://democracy-watch-edge-health.railhead-labs-site.workers.dev` (first deploy 03:13Z; the first `wrangler
+  deploy` uploaded, then failed with "Worker does not exist [10007]" on the follow-up call, and a re-run succeeded).
+  Added `?cached=1` (the same lookup without `now()`, under its own limiter key) and `connect_ms`/`query_ms`/`cached`
+  fields. A test stubs pg and proves that plain `/health/db` always sends the `now()` probe; it fails if the two
+  queries are swapped. **Method:** `packages/edge-health/scripts/measure.mjs`. Per series, 50 sequential requests,
+  each a fresh `curl` (new TCP and TLS). Live first, then a 15 s gap, then cached. Every one of 200 samples was 200
+  with `ok: true` and `pgvector` 0.8.1 (the RDS value). **Client:** the operator's laptop (city not recorded).
+  Anycast sent every request to the **PHX** colo, which is not near this client: the client-to-PHX TLS handshake
+  had p50 63–66 ms and a minimum of 55 ms. RDS is in us-east-1. Smart Placement is off.
+
+  | Series | Cold (run 1, n=1) | Warm p50 / p95 (n=49, run 1) | Warm p50 / p95 (run 2) |
+  |---|---|---|---|
+  | Live `server ms` (connect + query) | 156 (24 + 132) | 80 / 104 (10 + 68) | 78 / 89 (11 + 67) |
+  | Live client TTFB after TLS | 251 | 156 / 190 | 142 / 180 |
+  | Cached `server ms` (connect + query) | 72 (11 + 61), a cache miss | 14 / 26 (10 + 4) | 16 / 27 |
+  | Cached client TTFB after TLS | 149 | 77 / 145 | 78 / 111 |
+
+  **Reading it (input to M3):**
+  - **One uncached query costs about 10 ms to connect to Hyperdrive, plus one round trip from the Worker's
+    colo to us-east-1:** about 58–68 ms from PHX. It is not database work: the same lookup served from the
+    cache takes 2–7 ms. It scales with the number of queries a page runs one after another, and with the colo's
+    distance from us-east-1. Colos near IAD would see far less, and colos in Europe or Asia far more. So "80 ms
+    per render" is **not** a general number.
+  - **The cached numbers are best-case cache hits:** one identical query hammered within a single 60 s
+    `max_age`, at one colo. Real hit rates for parameterized, sparse M3 traffic weren't measured, and a miss costs
+    as much as an uncached query (61 and 86 ms were observed at PHX). Page-level caching (ISR), not Hyperdrive's
+    60 s cache, is what keeps RDS off the hot path.
+  - **Cold numbers are one sample each and come from run 1 only.** The live cold cost of 156 ms is mostly one
+    extra round trip to the origin on the first query. `server ms` doesn't include isolate start-up, and the
+    client sees about 20 ms more. Run 1's cached "cold" is a cache miss on a Worker that was already warm. Run 2's
+    first samples were warm (its cached first sample hit run 1's still-fresh cache entry), so run 2 only repeats
+    the warm figures.
+  - **Not measured:** Smart Placement (Worker next to RDS: cheap queries, longer client leg), a second client
+    region, and real cache hit rates.
+

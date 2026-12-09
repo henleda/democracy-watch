@@ -1,11 +1,21 @@
 import { createExecutionContext, env, SELF, waitOnExecutionContext } from 'cloudflare:test';
+import { Client } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import worker, { PROBE_SQL } from '../src/index';
+import worker, { CACHED_PROBE_SQL, PROBE_SQL } from '../src/index';
 
 // The database tests reach a real Postgres with pgvector (the CI service container, after migrations). Offline they
 // skip: vitest.config.ts sets DB_TESTS only when a connection string is configured.
 const DB_TESTS = Boolean((env as Env & { DB_TESTS?: string }).DB_TESTS);
 const ORIGIN = 'https://edge-health.example';
+
+interface Probe {
+  ok: boolean;
+  pgvector: string | null;
+  ms: number;
+  connect_ms: number;
+  query_ms: number;
+  cached: boolean;
+}
 
 // The binding's connection string, with one part changed, to aim the Worker at a database that fails.
 function variant(change: (url: URL) => void): string {
@@ -35,11 +45,22 @@ describe.skipIf(!DB_TESTS)('GET /health/db against Postgres', () => {
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toBe('application/json; charset=utf-8');
     expect(res.headers.get('cache-control')).toBe('no-store');
-    const body = await res.json<{ ok: boolean; pgvector: string | null; ms: number }>();
+    const body = await res.json<Probe>();
     expect(body.ok).toBe(true);
     expect(body.pgvector).toMatch(/^\d+\.\d+/);
+    expect(body.cached).toBe(false);
     expect(body.ms).toBeGreaterThanOrEqual(0);
-    expect(Object.keys(body).sort()).toEqual(['ms', 'ok', 'pgvector']);
+    expect(body.connect_ms + body.query_ms).toBe(body.ms);
+    expect(Object.keys(body).sort()).toEqual(['cached', 'connect_ms', 'ms', 'ok', 'pgvector', 'query_ms']);
+  });
+
+  it('answers ?cached=1 with the same shape, marked cached', async () => {
+    const res = await SELF.fetch(`${ORIGIN}/health/db?cached=1`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const body = await res.json<Probe>();
+    expect(body).toMatchObject({ ok: true, cached: true });
+    expect(body.pgvector).toMatch(/^\d+\.\d+/);
   });
 
   it('logs nothing on success, including while the connection closes', async () => {
@@ -81,6 +102,38 @@ describe.skipIf(!DB_TESTS)('GET /health/db against Postgres', () => {
 describe('GET /health/db without a database', () => {
   it('keeps now() in the probe so Hyperdrive never answers it from cache', () => {
     expect(PROBE_SQL).toMatch(/\bnow\(\)/);
+  });
+
+  it('keeps the cached variant free of volatile functions, so Hyperdrive can cache it', () => {
+    expect(CACHED_PROBE_SQL).not.toMatch(/now\(|random\(|clock_|current_/i);
+    expect(CACHED_PROBE_SQL).toBe(PROBE_SQL.replace(', now() AS ts', ''));
+  });
+
+  it('sends the now() probe on plain /health/db and the cacheable query only on ?cached=1', async () => {
+    // The dead-man's switch depends on this: if the plain path ever sent the cacheable query, Hyperdrive could
+    // answer it from cache with RDS down. No database here; the client is stubbed and records what it is sent.
+    const seen: string[] = [];
+    vi.spyOn(Client.prototype, 'connect').mockImplementation(async () => {});
+    vi.spyOn(Client.prototype, 'end').mockImplementation(async () => {});
+    vi.spyOn(Client.prototype, 'query').mockImplementation((async (sql: string) => {
+      seen.push(sql);
+      return { rows: [{ extversion: '0.8.1' }] };
+    }) as never);
+    for (const path of ['/health/db', '/health/db?cached=0', '/health/db?cached=true', '/health/db?cached=1']) {
+      const res = await callWith({}, path);
+      expect(res.status, path).toBe(200);
+    }
+    expect(seen).toEqual([PROBE_SQL, PROBE_SQL, PROBE_SQL, CACHED_PROBE_SQL]);
+  });
+
+  it('limits the live probe and the cached variant under separate keys', async () => {
+    const keys: string[] = [];
+    const limiter = { limit: async ({ key }: { key: string }) => (keys.push(key), { success: false }) };
+    for (const path of ['/health/db', '/health/db?cached=1', '/health/db?cached=0']) {
+      const res = await callWith({ DB_PROBE_LIMITER: limiter }, path);
+      expect(res.status, path).toBe(429);
+    }
+    expect(keys).toEqual(['health-db', 'health-db-cached', 'health-db']);
   });
 
   it('answers 503 when nothing is listening', async () => {

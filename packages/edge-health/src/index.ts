@@ -5,6 +5,11 @@ import { Client } from 'pg';
 // the database down. Keep it.
 export const PROBE_SQL = "SELECT extversion, now() AS ts FROM pg_extension WHERE extname = 'vector'";
 
+// The same lookup without `now()`, which Hyperdrive may answer from its cache. Only `?cached=1` uses it, to measure
+// a cache hit against the real round trip (Task 18). It says nothing about whether the database is up, so the
+// dead-man's switch must never call it.
+export const CACHED_PROBE_SQL = "SELECT extversion FROM pg_extension WHERE extname = 'vector'";
+
 // A dead database must turn this probe red quickly, not hang until the Worker is killed.
 const TIMEOUT_MS = 5_000;
 
@@ -38,7 +43,7 @@ function describe(error: unknown): { name: string; code?: string; kind?: string 
   return { name: typeof error };
 }
 
-async function probe(env: Env, ctx: ExecutionContext): Promise<Response> {
+async function probe(env: Env, ctx: ExecutionContext, cached: boolean): Promise<Response> {
   const started = Date.now();
   const client = new Client({
     connectionString: env.HYPERDRIVE.connectionString,
@@ -55,14 +60,18 @@ async function probe(env: Env, ctx: ExecutionContext): Promise<Response> {
 
   try {
     await client.connect();
-    const { rows } = await client.query<{ extversion: string }>(PROBE_SQL);
-    const ms = Date.now() - started;
+    // connect_ms is the Worker to Hyperdrive leg (Hyperdrive runs in the same location); query_ms is the query,
+    // which for the live probe is a round trip to RDS in us-east-1.
+    const connected = Date.now();
+    const { rows } = await client.query<{ extversion: string }>(cached ? CACHED_PROBE_SQL : PROBE_SQL);
+    const done = Date.now();
+    const timing = { ms: done - started, connect_ms: connected - started, query_ms: done - connected, cached };
     const pgvector = rows[0]?.extversion ?? null;
     if (pgvector === null) {
-      console.error(JSON.stringify({ event: 'health_db_no_pgvector', ms }));
-      return json({ ok: false, pgvector: null, ms }, 503);
+      console.error(JSON.stringify({ event: 'health_db_no_pgvector', ...timing }));
+      return json({ ok: false, pgvector: null, ...timing }, 503);
     }
-    return json({ ok: true, pgvector, ms }, 200);
+    return json({ ok: true, pgvector, ...timing }, 200);
   } catch (error) {
     console.error(JSON.stringify({ event: 'health_db_failed', ms: Date.now() - started, ...describe(error) }));
     return json({ ok: false }, 503);
@@ -75,7 +84,7 @@ async function probe(env: Env, ctx: ExecutionContext): Promise<Response> {
 
 export default {
   async fetch(request, env, ctx): Promise<Response> {
-    const { pathname } = new URL(request.url);
+    const { pathname, searchParams } = new URL(request.url);
     if (pathname !== '/health/db') {
       return json({ error: 'not found' }, 404);
     }
@@ -83,12 +92,14 @@ export default {
       return json({ error: 'method not allowed' }, 405, { allow: 'GET' });
     }
 
-    // One shared key: the cap is on database work per Cloudflare location, not per caller.
-    const { success } = await env.DB_PROBE_LIMITER.limit({ key: 'health-db' });
+    // One shared key per variant: the cap is on database work per Cloudflare location, not per caller. The cached
+    // variant has its own key, so measuring it can never starve the live probe.
+    const cached = searchParams.get('cached') === '1';
+    const { success } = await env.DB_PROBE_LIMITER.limit({ key: cached ? 'health-db-cached' : 'health-db' });
     if (!success) {
       return json({ ok: false, error: 'rate limited' }, 429, { 'retry-after': '10' });
     }
 
-    return probe(env, ctx);
+    return probe(env, ctx, cached);
   },
 } satisfies ExportedHandler<Env>;
