@@ -6,7 +6,7 @@ import {
 } from '@democracy-watch/shared/ledger';
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import type { Client } from 'pg';
-import { ASSERTION_COMPLETE_SQL } from './assert';
+import { ASSERTION_CHUNKS_DONE_SQL, ASSERTION_COMPLETE_SQL } from './assert';
 import { inTransaction, withClient } from './db';
 import { cronDeps } from './lanes';
 import { createLogger } from './log';
@@ -109,7 +109,7 @@ registerAdminOp('stats', async (c, payload) => {
   );
   const { rows: assertionsInProgress } = await c.query(
     `SELECT r.source_group, a.run_id, a.check_name, a.scope,
-            jsonb_array_length(a.detail->'chunks') AS chunks_done, (a.detail->>'total_chunks')::int AS total_chunks
+            ${ASSERTION_CHUNKS_DONE_SQL} AS chunks_done, (a.detail->>'total_chunks')::int AS total_chunks
        FROM ops.count_assertions a JOIN ${latestRuns} USING (run_id)
       WHERE NOT ${ASSERTION_COMPLETE_SQL}
       ORDER BY r.source_group, a.check_name, a.scope

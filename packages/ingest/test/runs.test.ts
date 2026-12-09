@@ -9,7 +9,7 @@ import { runFinalizer } from '../src/finalizer';
 import { runLaneTick, type Deps, type KindHandler } from '../src/lanes';
 import { enqueuePhase, fetchIndex, runPlanner, storedBody } from '../src/planner';
 import { Registry, UnknownGroupError, type GroupDef } from '../src/registry';
-import { abandonStaleRuns, failRun, getRun, manifestKey, putManifest, RunFailure, startRun, type Run } from '../src/runs';
+import { abandonStaleRuns, advancePhase, failRun, getRun, manifestKey, putManifest, RunFailure, startRun, type Run } from '../src/runs';
 import voteMenu from './fixtures/www.senate.gov/legislative/LIS/roll_call_lists/vote_menu_119_2.xml?raw';
 import { connect, DB_TESTS, endClient, fixtureServer, itName, recordingLogger, testDeps, withEnv } from './helpers';
 
@@ -66,6 +66,42 @@ describe.skipIf(!DB_TESTS)('runs, phases, the planner and the finalizer against 
   const finalize = (registry: Registry, d: Deps = deps()) =>
     runFinalizer(admin, d, registry, { reapKinds: kinds });
   const runOf = async (runId: string) => (await getRun(admin, runId))!;
+  /** Forward every other property of `target`, its methods bound to it. */
+  const forward = <T extends object>(target: T, prop: string | symbol) => {
+    const value = Reflect.get(target, prop, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  };
+  /**
+   * `admin`, except that `meanwhile` runs (on admin) once, just before the first statement matching `pattern`: a
+   * concurrent writer at an exact point.
+   */
+  const beforeFirst = (pattern: RegExp, meanwhile: () => Promise<unknown>): Client => {
+    let fired = false;
+    return new Proxy(admin, {
+      get(target, prop) {
+        if (prop !== 'query') return forward(target, prop);
+        return async (...args: unknown[]) => {
+          if (!fired && typeof args[0] === 'string' && pattern.test(args[0])) {
+            fired = true;
+            await meanwhile();
+          }
+          return (target.query as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+    });
+  };
+  /** `bucket`, except that `then` runs right after `key` is put. */
+  const afterPut = (bucket: R2Bucket, key: string, then: () => Promise<unknown>): R2Bucket =>
+    new Proxy(bucket, {
+      get(target, prop) {
+        if (prop !== 'put') return forward(target, prop);
+        return async (k: string, ...rest: unknown[]) => {
+          const result = await (target.put as (...a: unknown[]) => unknown).apply(target, [k, ...rest]);
+          if (k === key) await then();
+          return result;
+        };
+      },
+    });
 
   beforeAll(async () => {
     admin = await connect();
@@ -285,6 +321,116 @@ describe.skipIf(!DB_TESTS)('runs, phases, the planner and the finalizer against 
       expect(await runOf(runId)).toMatchObject({ status: 'failed', error: 'ended elsewhere' });
       expect(log.lines.filter((l) => l.event === 'ingest_run_failed')).toEqual([]);
     }
+  });
+
+  it('an advance that finds the run moved reports waiting if another finalizer advanced it, gone if it was ended', async () => {
+    const scenario = async (meanwhile: (runId: string) => Promise<unknown>) => {
+      const group = newGroup();
+      const registry = newRegistry();
+      registry.defineGroup({ name: group, phases: [{ name: 'members' }, { name: 'votes' }] });
+      const [{ runId }] = await runPlanner(admin, deps(), registry, { groups: [group] });
+      const c = beforeFirst(/^UPDATE ops\.ingest_runs SET phase = /, () => meanwhile(runId));
+      const { runs } = await runFinalizer(c, deps(), registry, { reapKinds: kinds });
+      return { runs, runId, group };
+    };
+    const advanced = await scenario((runId) => advancePhase(admin, runId, 'members', 'votes'));
+    expect(advanced.runs).toEqual([{ runId: advanced.runId, group: advanced.group, phase: 'votes', outcome: 'waiting' }]);
+    expect(await runOf(advanced.runId)).toMatchObject({ status: 'running', phase: 'votes' });
+
+    const ended = await scenario((runId) => failRun(admin, runId, 'ended elsewhere'));
+    expect(ended.runs).toEqual([{ runId: ended.runId, group: ended.group, phase: 'members', outcome: 'gone' }]);
+    expect(await runOf(ended.runId)).toMatchObject({ status: 'failed', phase: 'members', error: 'ended elsewhere' });
+  });
+
+  it('index/{source}/latest never names a run that did not succeed', async () => {
+    const source = newSource();
+    const group = newGroup();
+    const registry = newRegistry();
+    registry.defineGroup({ name: group, sources: [source], phases: [{ name: 'files' }] });
+    const latest = async () => (await env.RAW.get(`index/${source}/latest`))?.text();
+    const [{ runId: first }] = await runPlanner(admin, deps(), registry, { groups: [group] });
+    expect((await finalize(registry)).runs).toEqual([{ runId: first, group, phase: 'done', outcome: 'finished' }]);
+    expect(await latest()).toBe(`index/${source}/${first}.jsonl`);
+
+    // The second run is abandoned after its own index file is written and before it is marked finished.
+    const [{ runId: second }] = await runPlanner(admin, deps(), registry, { groups: [group] });
+    const raw = afterPut(env.RAW, `index/${source}/${second}.jsonl`, () =>
+      admin.query(`UPDATE ops.ingest_runs SET status = 'abandoned', finished_at = NOW() WHERE run_id = $1`, [second])
+    );
+    const log = recordingLogger();
+    expect((await finalize(registry, deps({ raw, log }))).runs).toEqual([{ runId: second, group, phase: 'files', outcome: 'gone' }]);
+    expect(await runOf(second)).toMatchObject({ status: 'abandoned', phase: 'files' });
+    expect(await env.RAW.head(`index/${source}/${second}.jsonl`)).not.toBeNull(); // the per-run file may exist
+    expect(await latest()).toBe(`index/${source}/${first}.jsonl`);
+    expect(log.lines.filter((l) => l.event === 'ingest_run_finished')).toEqual([]);
+  });
+
+  it('logs the claimed items an enqueue could not re-arm; the next run re-arms them', async () => {
+    const group = newGroup();
+    const registry = newRegistry();
+    const kindA = newKind('a');
+    const kindB = newKind('b');
+    registry.defineGroup({
+      name: group,
+      phases: [{
+        name: 'files',
+        enqueue: async (_c, _run, ctx) => {
+          await ctx.upsertWork(kindA, ['c1', 'c2', 'n1'].map((k) => ({ naturalKey: k, version: 'v2' })), { maxAttempts: 1 });
+          await ctx.upsertWork(kindB, [{ naturalKey: 'd1', version: 'v2' }], { maxAttempts: 1 });
+        },
+      }],
+    });
+    registry.registerKind(handler(kindA, group, 'files'));
+    registry.registerKind(handler(kindB, group, 'files'));
+    // c1, c2 and d1 are being processed at v1 (armed by an unrelated run) when the new version is enqueued.
+    const { run: other } = await startRun(admin, newGroup(), 'files', {});
+    await upsertWork(admin, kindA, ['c1', 'c2'].map((k) => ({ naturalKey: k, version: 'v1' })), { runId: other.run_id, maxAttempts: 1 });
+    await upsertWork(admin, kindB, [{ naturalKey: 'd1', version: 'v1' }], { runId: other.run_id, maxAttempts: 1 });
+    await setStatus(kindA, 'claimed', ['c1', 'c2']);
+    await setStatus(kindB, 'claimed');
+
+    const log = recordingLogger();
+    const [{ runId }] = await runPlanner(admin, deps({ log }), registry, { groups: [group] });
+    expect(log.lines.filter((l) => l.event === 'ingest_enqueue_skipped_claimed')).toEqual([
+      { level: 'warn', event: 'ingest_enqueue_skipped_claimed', fields: { runId, group, phase: 'files', count: 3, kinds: [kindA, kindB].sort() } },
+    ]);
+    const versions = async (kind: string) =>
+      (await admin.query('SELECT natural_key, version, status FROM ops.work_items WHERE kind = $1 ORDER BY natural_key', [kind])).rows;
+    expect(await versions(kindA)).toEqual([
+      { natural_key: 'c1', version: 'v1', status: 'claimed' },
+      { natural_key: 'c2', version: 'v1', status: 'claimed' },
+      { natural_key: 'n1', version: 'v2', status: 'pending' },
+    ]);
+
+    // They finish on v1; the next enqueue finds the version still differs and re-arms them, logging nothing.
+    await setStatus(kindA, 'succeeded');
+    await setStatus(kindB, 'succeeded');
+    const quiet = recordingLogger();
+    await enqueuePhase(admin, (await runOf(runId)), { deps: deps({ log: quiet }), registry });
+    expect(quiet.lines.filter((l) => l.event === 'ingest_enqueue_skipped_claimed')).toEqual([]);
+    expect((await versions(kindA)).map((r) => [r.natural_key, r.version, r.status])).toEqual([
+      ['c1', 'v2', 'pending'], ['c2', 'v2', 'pending'], ['n1', 'v2', 'succeeded'],
+    ]);
+
+    // Logged even when the enqueue step then fails the run.
+    const failing = newGroup();
+    registry.defineGroup({
+      name: failing,
+      phases: [{
+        name: 'files',
+        enqueue: async (_c, _run, ctx) => {
+          await ctx.upsertWork(kindB, [{ naturalKey: 'd1', version: 'v3' }], { maxAttempts: 1 });
+          throw new RunFailure('index unreadable');
+        },
+      }],
+    });
+    await setStatus(kindB, 'claimed');
+    const failLog = recordingLogger();
+    const [failed] = await runPlanner(admin, deps({ log: failLog }), registry, { groups: [failing] });
+    expect(failed.failed).toBe('index unreadable');
+    expect(failLog.lines.filter((l) => l.event === 'ingest_enqueue_skipped_claimed')).toEqual([
+      { level: 'warn', event: 'ingest_enqueue_skipped_claimed', fields: { runId: failed.runId, group: failing, phase: 'files', count: 1, kinds: [kindB] } },
+    ]);
   });
 
   it('a new run adopts the unfinished items of the group\'s failed and abandoned runs, but not their step or assert items', async () => {

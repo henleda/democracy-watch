@@ -110,18 +110,25 @@ async function finalizeRun(
 
     const next = registry.nextPhase(run.source_group, run.phase);
     if (next === DONE_PHASE) {
-      if (deps.env.INGEST_OFFLINE) {
-        deps.log.info('ingest_rebuild_index_skipped', { runId: run.run_id, reason: 'offline' });
-      } else {
-        // Written before the run is marked finished: if finishing fails, the next tick writes it again.
-        for (const source of group.sources ?? []) await writeRebuildIndex(c, deps, source, run.run_id);
+      const offline = Boolean(deps.env.INGEST_OFFLINE);
+      if (offline) deps.log.info('ingest_rebuild_index_skipped', { runId: run.run_id, reason: 'offline' });
+      // Each source's index file is written before the run is marked finished (if finishing fails, the next tick
+      // writes it again), but `latest` only after: it must never name a run that didn't succeed.
+      const written: [string, string][] = [];
+      if (!offline) {
+        for (const source of group.sources ?? []) written.push([source, await writeRebuildIndex(c, deps, source, run.run_id)]);
       }
       if (!(await finishRun(c, run.run_id))) return { phase: run.phase, outcome: 'gone' };
       deps.log.info('ingest_run_finished', { runId: run.run_id, group: run.source_group });
+      // If this throws, the run stays succeeded and `latest` keeps naming the previous good run until the next one.
+      for (const [source, key] of written) await pointLatest(deps, source, key);
       return { phase: DONE_PHASE, outcome: 'finished' };
     }
     if (!(await advancePhase(c, run.run_id, run.phase, next))) {
-      return { phase: run.phase, outcome: 'waiting' }; // another finalizer moved it
+      // Another finalizer advanced it (still running: it arms the new phase), or it was failed or abandoned meanwhile.
+      const now = await getRun(c, run.run_id);
+      if (now?.status !== 'running') return { phase: now?.phase ?? run.phase, outcome: 'gone' };
+      return { phase: now.phase, outcome: 'waiting' };
     }
     deps.log.info('ingest_run_advanced', { runId: run.run_id, group: run.source_group, from: run.phase, to: next });
     run = (await getRun(c, run.run_id))!;
@@ -170,8 +177,9 @@ async function failedAssertions(c: Client, runId: string): Promise<string[]> {
 
 /**
  * The rebuild index of a source: its full current key set from ops.source_files (every natural key with a stored
- * body, not only this run's), one JSON line each, at index/{source}/{run_id}.jsonl; then index/{source}/latest
- * names that file. With these and raw/sha256/…, R2 alone can rebuild the database.
+ * body, not only this run's), one JSON line each, at index/{source}/{run_id}.jsonl; returns that key. Once the run
+ * has finished, pointLatest makes index/{source}/latest name it. With these and raw/sha256/…, R2 alone can rebuild
+ * the database.
  */
 export async function writeRebuildIndex(c: Client, deps: Deps, source: string, runId: string): Promise<string> {
   const { rows } = await c.query<{ natural_key: string; sha256: string; parser_version: number }>(
@@ -184,7 +192,11 @@ export async function writeRebuildIndex(c: Client, deps: Deps, source: string, r
   await deps.raw.put(key, new TextEncoder().encode(rows.length ? `${body}\n` : ''), {
     httpMetadata: { contentType: 'application/x-ndjson' },
   });
-  await deps.raw.put(`index/${source}/latest`, new TextEncoder().encode(key), { httpMetadata: { contentType: 'text/plain' } });
   deps.log.info('ingest_rebuild_index_written', { source, runId, keys: rows.length });
   return key;
+}
+
+/** index/{source}/latest names `key`, a succeeded run's rebuild index file. */
+export async function pointLatest(deps: Deps, source: string, key: string): Promise<void> {
+  await deps.raw.put(`index/${source}/latest`, new TextEncoder().encode(key), { httpMetadata: { contentType: 'text/plain' } });
 }

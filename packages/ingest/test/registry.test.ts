@@ -55,28 +55,44 @@ describe('the kind registry', () => {
   it('validate() rejects a kind whose group or phase does not resolve', () => {
     const r = new Registry({ stepKind: 'it.step', assertKind: 'it.assert' });
     r.defineGroup({ name: 'it.congress', phases: [{ name: 'members' }, { name: 'votes' }, { name: 'assert' }] });
-    r.defineGroup({ name: 'fec-2924', kindGroup: 'it.fec', phases: [{ name: 'small' }] });
-    r.defineGroup({ name: 'fec-2926', kindGroup: 'it.fec', phases: [{ name: 'small' }] });
+    r.defineGroup({ name: 'fec-2924', kindGroup: 'it.fec', phases: [{ name: 'small' }, { name: 'assert' }] });
+    r.defineGroup({ name: 'fec-2926', kindGroup: 'it.fec', phases: [{ name: 'small' }, { name: 'assert' }] });
     r.registerKind(handler('it.vote.house', 'it.congress', 'votes'));
     r.registerKind(handler('it.fec.file', 'it.fec', 'small'));
     expect(() => r.validate()).not.toThrow(); // the built-in '*' kinds and a kindGroup resolve
 
     const typo = new Registry({ stepKind: 'it.step', assertKind: 'it.assert' });
-    typo.defineGroup({ name: 'it.congress', phases: [{ name: 'members' }, { name: 'votes' }] });
+    typo.defineGroup({ name: 'it.congress', phases: [{ name: 'members' }, { name: 'votes' }, { name: 'assert' }] });
     typo.registerKind(handler('it.vote.house', 'it.congress', 'vote'));
-    expect(() => typo.validate()).toThrow('kind it.vote.house: group it.congress has no phase vote (phases: members, votes)');
+    expect(() => typo.validate()).toThrow('kind it.vote.house: group it.congress has no phase vote (phases: members, votes, assert)');
 
     const orphan = new Registry({ stepKind: 'it.step', assertKind: 'it.assert' });
-    orphan.defineGroup({ name: 'fec-2924', kindGroup: 'it.fec', phases: [{ name: 'small' }] });
+    orphan.defineGroup({ name: 'fec-2924', kindGroup: 'it.fec', phases: [{ name: 'small' }, { name: 'assert' }] });
     orphan.registerKind(handler('it.fec.file', 'fec-2924', 'small')); // the group's name, not its kindGroup
     expect(() => orphan.validate()).toThrow('kind it.fec.file: no group runs kinds of group fec-2924');
 
     // Every group sharing a kindGroup must declare the phase.
     const uneven = new Registry({ stepKind: 'it.step', assertKind: 'it.assert' });
-    uneven.defineGroup({ name: 'fec-2924', kindGroup: 'it.fec', phases: [{ name: 'small' }, { name: 'loads' }] });
-    uneven.defineGroup({ name: 'fec-2926', kindGroup: 'it.fec', phases: [{ name: 'small' }] });
+    uneven.defineGroup({ name: 'fec-2924', kindGroup: 'it.fec', phases: [{ name: 'small' }, { name: 'loads' }, { name: 'assert' }] });
+    uneven.defineGroup({ name: 'fec-2926', kindGroup: 'it.fec', phases: [{ name: 'small' }, { name: 'assert' }] });
     uneven.registerKind(handler('it.fec.part.load', 'it.fec', 'loads'));
-    expect(() => uneven.validate()).toThrow('kind it.fec.part.load: group fec-2926 has no phase loads (phases: small)');
+    expect(() => uneven.validate()).toThrow('kind it.fec.part.load: group fec-2926 has no phase loads (phases: small, assert)');
+  });
+
+  it('validate() requires every group to end with the assert phase, noManifests or not', () => {
+    const cases: [string, Parameters<Registry['defineGroup']>[0]][] = [
+      ['files', { name: 'it.geo', phases: [{ name: 'files' }] }],
+      ['assert, files', { name: 'it.geo', phases: [{ name: 'assert' }, { name: 'files' }] }],
+      ['files', { name: 'it.geo', noManifests: true, phases: [{ name: 'files' }] }],
+    ];
+    for (const [phases, group] of cases) {
+      const r = new Registry({ stepKind: 'it.step', assertKind: 'it.assert' });
+      r.defineGroup(group);
+      expect(() => r.validate()).toThrow(`group it.geo must end with the 'assert' phase (phases: ${phases})`);
+    }
+    const ok = new Registry({ stepKind: 'it.step', assertKind: 'it.assert' });
+    ok.defineGroup({ name: 'it.geo', noManifests: true, phases: [{ name: 'files' }, { name: 'assert' }] });
+    expect(() => ok.validate()).not.toThrow();
   });
 
   it('an unknown group names the known groups', () => {

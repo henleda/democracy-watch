@@ -6,7 +6,7 @@ import { inTransaction } from '../db';
 import { fetchSource, type FetchSourceRequest } from '../fetch';
 import type { Deps } from '../lanes';
 import { describeError } from '../log';
-import { ASSERT_PHASE, type PhaseContext, type Registry } from '../registry';
+import { ASSERT_PHASE, type EnqueueContext, type PhaseContext, type Registry } from '../registry';
 import { adoptUnfinishedItems, failRun, markEnqueued, RunFailure, startRun, type Run } from '../runs';
 
 /**
@@ -14,7 +14,8 @@ import { adoptUnfinishedItems, failRun, markEnqueued, RunFailure, startRun, type
  * abandoned runs; then the phase's enqueue step, its phase.step item (keyed `{run_id}/{phase}`) and, for the assert
  * phase, the assertion chunks; then record the phase as enqueued, so the finalizer never judges a phase complete
  * before its items exist. Idempotent: a repeat in the same run arms nothing new. Run it outside any transaction
- * (an enqueue step may fetch an index).
+ * (an enqueue step may fetch an index). Claimed rows the enqueue step's ctx.upsertWork could not re-arm are logged
+ * once, as `ingest_enqueue_skipped_claimed`, even if the step then throws.
  */
 export async function enqueuePhase(c: Client, run: Run, ctx: PhaseContext): Promise<void> {
   const { registry, deps } = ctx;
@@ -24,7 +25,28 @@ export async function enqueuePhase(c: Client, run: Run, ctx: PhaseContext): Prom
     const adopted = await adoptUnfinishedItems(c, run, registry.groupKinds(group.name));
     if (adopted > 0) deps.log.info('ingest_run_adopted_items', { runId: run.run_id, group: group.name, items: adopted });
   }
-  await phase.enqueue?.(c, run, ctx);
+  if (phase.enqueue) {
+    const skipped = new Map<string, number>();
+    const enqueueCtx: EnqueueContext = {
+      ...ctx,
+      upsertWork: async (kind, items, { maxAttempts }) => {
+        const result = await upsertWork(c, kind, items, { runId: run.run_id, maxAttempts });
+        const n = result.skippedClaimed.length;
+        if (n > 0) skipped.set(kind, (skipped.get(kind) ?? 0) + n);
+        return result;
+      },
+    };
+    try {
+      await phase.enqueue(c, run, enqueueCtx);
+    } finally {
+      if (skipped.size > 0) {
+        deps.log.warn('ingest_enqueue_skipped_claimed', {
+          runId: run.run_id, group: run.source_group, phase: phase.name,
+          count: [...skipped.values()].reduce((a, b) => a + b, 0), kinds: [...skipped.keys()].sort(),
+        });
+      }
+    }
+  }
   if (phase.step) {
     await upsertWork(
       c,

@@ -1,4 +1,4 @@
-import { succeedMany, type WorkItem } from '@democracy-watch/shared/ledger';
+import { succeedMany, type UpsertWorkItem, type UpsertWorkResult, type WorkItem } from '@democracy-watch/shared/ledger';
 import type { Client } from 'pg';
 import { assertChunkHandler } from './assert';
 import { configuredCongresses } from './calendar';
@@ -17,15 +17,29 @@ export interface PhaseContext {
   registry: Registry;
 }
 
+/** What an enqueue step gets: the PhaseContext plus upsertWork bound to the run. */
+export interface EnqueueContext extends PhaseContext {
+  /**
+   * The ledger's upsertWork with runId = this run. Use it rather than upsertWork itself: the claimed rows it could
+   * not re-arm (skippedClaimed) are logged once per enqueue as `ingest_enqueue_skipped_claimed`.
+   */
+  upsertWork: (kind: string, items: UpsertWorkItem[], options: { maxAttempts: number }) => Promise<UpsertWorkResult>;
+}
+
 export interface PhaseDef {
   name: string;
   /**
    * Arms the phase's items. The planner runs it for a new run's first phase; the finalizer runs it once on each
    * advance, and again if it threw (or the finalizer died) before it was recorded, so it must be idempotent:
-   * upsertWork with keys or versions that include the run. Runs outside any transaction (it may fetch an index);
+   * ctx.upsertWork with keys or versions that include the run. Runs outside any transaction (it may fetch an index);
    * throw RunFailure to fail the run, anything else to retry on the next finalizer tick.
+   *
+   * A row that is claimed right now is never re-armed, even when its version changed (upsertWork's skippedClaimed).
+   * The framework logs `ingest_enqueue_skipped_claimed` (run, group, phase, count, kinds). Such an item finishes on
+   * its old version, under whatever run it already belongs to; the new version is picked up by the next planner
+   * run, whose upsertWork re-arms it then because the version still differs.
    */
-  enqueue?: (c: Client, run: Run, ctx: PhaseContext) => Promise<void>;
+  enqueue?: (c: Client, run: Run, ctx: EnqueueContext) => Promise<void>;
   /**
    * A phase whose work is one set-based statement rather than items: it runs as a single phase.step item keyed
    * `{run_id}/{phase}` (lane 3), inside that item's transaction, so no network I/O here.
@@ -133,13 +147,20 @@ export class Registry {
   }
 
   /**
-   * Throws for a kind whose {group, phase} doesn't resolve: no defined group runs kinds of its group (its name, or
-   * the kindGroup of fec-YYYY), or one of those groups has no such phase. Such a kind would never be counted in a
-   * phase, so the finalizer would advance past its pending items. The built-in '*' kinds are exempt. A test calls
-   * it on the production registry, so every task's registrations are checked in CI.
+   * Throws for a group whose last phase isn't 'assert' (every run ends by checking its manifests; a noManifests
+   * group still ends there, with nothing to check), and for a kind whose {group, phase} doesn't resolve: no defined
+   * group runs kinds of its group (its name, or the kindGroup of fec-YYYY), or one of those groups has no such
+   * phase. Such a kind would never be counted in a phase, so the finalizer would advance past its pending items.
+   * The built-in '*' kinds are exempt. A test calls it on the production registry, so every task's registrations
+   * are checked in CI. (Test registries that aren't validated may define groups without an assert phase.)
    */
   validate(): void {
     const groups = [...this.groups.values()];
+    for (const g of groups) {
+      if (g.phases.at(-1)!.name !== ASSERT_PHASE) {
+        throw new Error(`group ${g.name} must end with the '${ASSERT_PHASE}' phase (phases: ${g.phases.map((p) => p.name).join(', ')})`);
+      }
+    }
     for (const h of this.handlers.values()) {
       if (h.group === '*') continue;
       const running = groups.filter((g) => (g.kindGroup ?? g.name) === h.group);

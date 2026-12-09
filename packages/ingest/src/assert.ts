@@ -11,12 +11,16 @@ export const ASSERT_CHUNK_SIZE = 5_000;
 /** Missing keys listed per assertion. */
 export const MAX_MISSING_LISTED = 50;
 
+/** SQL: chunks recorded so far in the ops.count_assertions row aliased `a` (0 when it has no chunks array). */
+export const ASSERTION_CHUNKS_DONE_SQL = "COALESCE(jsonb_array_length(a.detail->'chunks'), 0)";
+
 /**
  * SQL: is the ops.count_assertions row aliased `a` complete? A key-set row is complete once every chunk has
- * reported (until then it reads passed = false); a row without chunk bookkeeping always is.
+ * reported (until then it reads passed = false); a row without chunk bookkeeping always is. Never NULL: a row with
+ * total_chunks but no chunks array is in progress, not invisible to both `complete` and `NOT complete`.
  */
 export const ASSERTION_COMPLETE_SQL =
-  "(a.detail->>'total_chunks' IS NULL OR jsonb_array_length(a.detail->'chunks') = (a.detail->>'total_chunks')::int)";
+  `(a.detail->>'total_chunks' IS NULL OR ${ASSERTION_CHUNKS_DONE_SQL} = (a.detail->>'total_chunks')::int)`;
 
 /** Payload of an assert.chunk item. */
 export interface AssertChunkPayload {
