@@ -671,6 +671,22 @@ async function isUnchanged(c: Client, source: string, file: string, sha256: stri
   return !!row && row.current_sha256 === sha256 && row.parser_version === PARSER_VERSION;
 }
 
+/**
+ * The membership file's bytes are applied to one congress, so its skip key includes that congress: the same bytes
+ * re-armed for a newer congress (a new ETag after a Pages rebuild, on or after January 3) must still be written
+ * there, or the run's assignments manifest (`{congress}/…`) can never pass. A congress counts as written once it
+ * holds any assignment. Runs only move to newer congresses, so these bytes were the last applied to it. A file
+ * listing no assignments is never skipped; writing it again changes nothing.
+ */
+async function congressWritten(c: Client, congress: unknown): Promise<boolean> {
+  if (typeof congress !== 'number' || !Number.isInteger(congress)) return false; // dead-lettered below
+  const { rows: [row] } = await c.query<{ written: boolean }>(
+    'SELECT EXISTS (SELECT 1 FROM members.committee_memberships WHERE congress = $1) AS written',
+    [congress]
+  );
+  return row.written;
+}
+
 const listed = (xs: string[]) => xs.slice(0, 10).join(', ') + (xs.length > 10 ? ` (and ${xs.length - 10} more)` : '');
 
 async function processFile(cfg: LegisConfig, item: WorkItem, c: Client, deps: Deps): Promise<void> {
@@ -689,8 +705,13 @@ async function processFile(cfg: LegisConfig, item: WorkItem, c: Client, deps: De
     }
   }
 
-  // Skip rule 2: these bytes are already applied with this parser, unless the item was forced (reparse, rebuild).
-  if (!payload.force && (await isUnchanged(c, cfg.source, file, sha256))) {
+  // Skip rule 2: these bytes are already applied with this parser (the membership file: to this congress), unless
+  // the item was forced (reparse, rebuild).
+  if (
+    !payload.force &&
+    (await isUnchanged(c, cfg.source, file, sha256)) &&
+    (file !== LEGIS_FILES.membership || (await congressWritten(c, payload.congress)))
+  ) {
     await inTransaction(c, async () => {
       if ((await succeedMany(c, [item.id], deps.workerId, { skipped: 'unchanged' })) !== 1) {
         throw new Error(`lost the lease on ${item.kind} ${file}`);

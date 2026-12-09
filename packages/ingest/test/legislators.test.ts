@@ -210,7 +210,7 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
   const deps = (overrides: Partial<Deps> = {}) => testDeps({ raw: guardRaw(env), ...overrides });
 
   /** A private group (members, assert) running the legislators source under it.<uuid> names. */
-  async function setup() {
+  async function setup(congresses: () => number[] = () => [CONGRESS - 1, CONGRESS]) {
     const cfg: LegisConfig = {
       kind: itName('legis'), source: itName('legis'), bucket: null, group: itName('congress'), phase: 'members',
     };
@@ -221,7 +221,7 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     registry.defineGroup({
       name: cfg.group,
       phases: [{ name: 'members', enqueue: legisEnqueue(cfg) }, { name: 'assert' }],
-      config: () => ({ congresses: [CONGRESS - 1, CONGRESS] }),
+      config: () => ({ congresses: congresses() }),
       sources: [cfg.source],
     });
     registerLegislators(registry, cfg);
@@ -298,7 +298,7 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
   const assignmentCount = () => count('SELECT count(*)::int AS n FROM members.committee_memberships WHERE congress = $1', [CONGRESS]);
 
   async function wipe() {
-    await admin.query('DELETE FROM members.committee_memberships WHERE congress = $1', [CONGRESS]);
+    await admin.query('DELETE FROM members.committee_memberships WHERE congress = ANY($1)', [[CONGRESS, CONGRESS + 1]]);
     await admin.query(`DELETE FROM members.members WHERE bioguide_id LIKE 'Z9%'`); // terms and assignments cascade
     await admin.query(`DELETE FROM members.committees WHERE code LIKE 'Z9%'`);
   }
@@ -635,5 +635,31 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
       [dropped]
     )).toBe(1);
     expect(await memberCount()).toBe(23);
+  });
+
+  it('a new congress with the same membership bytes under a new ETag (a Pages rebuild at the rollover) still writes that congress', async () => {
+    // The run's congresses move from [900, 901] to [901, 902], as configuredCongresses does on January 3.
+    let congresses = [CONGRESS - 1, CONGRESS];
+    const s = await setup(() => congresses);
+    const served = servedV1();
+    await track(served);
+    expect((await fullRun(s, upstream(served).fetch)).status).toBe('succeeded');
+    expect(await assignmentCount()).toBe(51);
+
+    congresses = [CONGRESS, CONGRESS + 1];
+    served[LEGIS_FILES.membership] = { body: served[LEGIS_FILES.membership].body, etag: 'W/"v2-membership"' };
+    const second = await fullRun(s, upstream(served).fetch);
+    expect(second).toMatchObject({ status: 'succeeded', phase: 'done' }); // the assignments assertion is on 902
+    expect(await item(s, LEGIS_FILES.membership)).toMatchObject({
+      status: 'succeeded', run_id: second.run_id, payload: { congress: CONGRESS + 1 }, result: { congress: CONGRESS + 1, assignments: 51 },
+    });
+    expect(await count('SELECT count(*)::int AS n FROM members.committee_memberships WHERE congress = $1', [CONGRESS + 1])).toBe(51);
+    expect(await assignmentCount()).toBe(51); // the earlier congress keeps its rows
+
+    // A third run on the same congress with the same bytes under yet another ETag: skip rule 2 applies again.
+    served[LEGIS_FILES.membership] = { body: served[LEGIS_FILES.membership].body, etag: 'W/"v3-membership"' };
+    const third = await fullRun(s, upstream(served).fetch);
+    expect(third).toMatchObject({ status: 'succeeded', phase: 'done' });
+    expect(await item(s, LEGIS_FILES.membership)).toMatchObject({ run_id: third.run_id, result: { skipped: 'unchanged' } });
   });
 });

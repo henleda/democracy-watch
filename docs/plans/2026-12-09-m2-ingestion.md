@@ -2313,8 +2313,11 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
   - **Deviations and interpretations:** (1) The enqueue fetches the bodies (they are the index, and the manifest
     needs them); items read them from R2, so the kind's bucket is spent by the enqueue. (2) "556 for the 119th"
     is not the kept count: keeping every term ending on or after 2023-01-03 keeps 714 people today, because
-    117th-Congress terms end on 2023-01-03 itself. Implemented as written (`>=`); `>` would drop the 117th's
-    departures and keep everyone who served in the 118th. Daniel may prefer that. (3) An unknown bioguide or code
+    117th-Congress terms end on 2023-01-03 itself. Implemented as written (`>=`). No operator on 2023-01-03 gives
+    556: counted on the real files of 2026-12-09 (539 current), `>=` 2023-01-03 keeps 714 (175 historical),
+    `>` 2023-01-03 keeps 640 (101; everyone who served in the 118th), and only "a term ending after 2025-01-03"
+    (119th service) keeps 556 (17), the plan's figure. The rule and the number disagree; Daniel chooses among the
+    three (corrected in the review fix pass below; an earlier version of this entry offered `>` as the fix). (3) An unknown bioguide or code
     defers 6 h (Architecture's default), not 60 s: the dependencies have succeeded by then, so only a later
     `legislators-current.json` can fix it. (4) Committees are upserted and never deleted (a delete would cascade
     the history of earlier congresses' assignments); assignments are replaced per congress by upsert plus prune
@@ -2324,3 +2327,32 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     (`RunFailure`); the same body in an item dead-letters it (`failPermanent`). (7) Bio fields (birthday, gender)
     and `committee_type` are not written: the task doesn't list them. (8) Not tested here: that the handler calls
     `faultPoint` (Task 14's resume tests), and a forced `reparse` of `legis.file` (the generic path is Task 9's).
+  - **Review fix pass (2026-12-09, about 23:50–00:10 UTC), commit in the log after 20773cb**, on a scratch database
+    (`dw_t11_fix`, set up as CI does, dropped afterwards with the `dw_admin`/`dw_app` roles, absent before;
+    `democracy_watch` not used):
+    - **Fixed (important): skip rule 2 ignored the membership file's congress.** On or after 2027-01-03 a Pages
+      rebuild gives identical bytes a new ETag; the enqueue re-arms the item with `congress` 120 and builds a
+      `120/…` manifest, but the item skipped as `unchanged` and wrote nothing, so every congress run would fail its
+      assignments assertion until the bytes changed. Now the membership file skips only when its bytes are
+      unchanged **and** the armed congress already holds assignments (`congressWritten`); runs only move to newer
+      congresses, so those rows came from these bytes. A file listing no assignments is never skipped (rewriting
+      it changes nothing). New real-Postgres test: run 1 on congresses [900, 901], then [901, 902] with the same
+      membership bytes under a new ETag. Red before the fix (run 2 `failed` in phase `assert`, the item
+      `{skipped: 'unchanged'}`); green after (run 2 succeeded, 51 assignments for 902, 901 keeps its 51), and a third
+      run on 902 under yet another ETag skips again. Mutation "never skip the membership file" is caught by that
+      third run. `legislators` 15 tests (was 14), all passing against the scratch DB.
+    - **Whole repo** with `CI=true` (install `--frozen-lockfile`, build, `pnpm -r exec tsc --noEmit`,
+      `turbo run test --force`): exit 0, 17/17 tasks, 0 cached; ingest 145 (was 144), shared 170. `wrangler types
+      --strict-vars=false --check` up to date. No test rows left (Z9 members, Z9 committees, congress 900+
+      assignments, `it.%` items, runs, source files, lanes: all 0) before the scratch DB was dropped.
+    - **Corrected (minor):** deviation (2) above now gives the three rules with their counts.
+    - **Noted (minor), no change:** the historical fixture keeps 3 people but only 2 end strictly after
+      2023-01-03 (S000320 ends on it), deliberately, to test the inclusive boundary with D000482 (2022-12-31) as
+      the dropped case. If Daniel picks another keep rule, the fixture must again cross the new boundary on both
+      sides (for "after 2025-01-03", G000551 ending 2025-03-13 and M001190 ending 2026-03-23 are kept, but no
+      fixture person ends on or just before 2025-01-03, so one would have to be added).
+    - **Open for Daniel (not changed):** on 2027-01-03 `committee-membership-current.json` still lists the 119th's
+      rosters until upstream republishes them, and any new body re-armed then is written as the 120th (the payload
+      congress is the newest pinned one, as before this fix). This fix makes that write happen on an ETag-only
+      change too, so the 120th can briefly hold 119th rosters. Upstream's file carries no congress; holding
+      assignments back until a date, or labelling by term dates, would be a design change.
