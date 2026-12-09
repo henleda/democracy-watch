@@ -1907,3 +1907,46 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     is now `{=Tc/dw,dw=CTc/dw}`, the explicit form of the default it had) and the `dw_admin`/`dw_app` roles
     (absent before) dropped at the end. `packages/api` still reads the columns 017 drops,
     as the commit message says.
+- **2026-12-09 (20:20–20:40 UTC): Task 4 done locally, not pushed.** Commits 107094c (the move), 1d0c630
+  (`upsertWork`), c2ec9cd (`claimKinds`), e17f4a9 (`succeedMany`, #4), a391f66 (`failPermanent`, `defer`), 50972c8
+  (lane leases), 16ab1f7 (`takeTokens`), f2bb988 (#15), 09ef216 (review fixes), and this entry. Verified on
+  `dw-pg-test` in a scratch database (`dw_t4_ledger`, set up like CI: `dw_admin` owner, migrations 001–017,
+  seed, app-role), dropped afterwards; `democracy_watch` there was not used:
+  - **The move.** `git mv` keeps the history of the three modules and their tests. No package outside `shared`
+    imported them (grep), and nothing imports a deep `@democracy-watch/shared/…` path. Every SQL statement of the
+    moved functions is byte-identical to 5ae7140 (checked by script: 13 + 4 statements). `tsc` accepts
+    `nodeDb(): Promise<Queryable>` returning the `pg.Pool`, so the Pool satisfies the interface. The boundary test
+    scans import, export-from, `import()` and `require()` lines; its own sample proves it rejects `../`, bare
+    packages, `fs` and `node:` specifiers. esbuild resolves `@democracy-watch/shared/ledger` through `exports`
+    from `packages/database` with `--platform=neutral`: 22.8 KB, 30 exports, no import or `require` left.
+  - **Red first, and each test fails against the defect it guards** (a scripted mutation, restored after each
+    run): `upsertWork` without the claimed guard, the version guard or the payload COALESCE, with dead rows
+    excluded, or with the skipped-claimed query broken; `claimKinds` without `array_position`, the attempts guard
+    or the `run_after` guard; `succeedMany` without the `claimed_by` fence (both #4 tests) or the status fence;
+    `failPermanent` honouring attempts or unfenced; `defer` never dead-lettering, unfenced, or taking the delay as
+    ms; lanes without the lock, without SKIP LOCKED, without `lane <= $3`, the outer `pool` filter or the expiry
+    clause, or with release unfenced; `takeTokens` without the capacity guard, with it off by one, or not
+    totalling the wait; #15 with the reap reading `clock_timestamp()`; `fetchWithRetry` without the limiter
+    guard, `take` or `penalize`, or with `fetch` captured at module load.
+  - **Server behaviour checked, not assumed:** `ON CONFLICT DO UPDATE … WHERE` locks a conflicting row even when
+    the `WHERE` filters it out (a second session's `UPDATE` of that claimed row hit `lock_timeout` while the
+    upsert's transaction was open), so `skippedClaimed`, queried after the upsert in the same transaction, is
+    exact. Six concurrent `acquireLane` calls for 3 of 4 lanes got exactly lanes 1–3.
+  - **Whole repo** with `CI=true`, superuser `DATABASE_URL` on the scratch DB and the `_INGEST` URL as `dw_app`:
+    `pnpm build && pnpm -r exec tsc --noEmit && pnpm test` exits 0 before every commit, 16/16 turbo tasks; shared
+    goes from 91 to 138 tests (14 of them real-Postgres: work items 9, lanes 3, buckets 2), database 8, the
+    rest unchanged. Offline (no `DATABASE_URL`, no `CI`) shared runs 124 and skips 14, warning per suite.
+    After the runs no `it.*` work item, bucket or lane pool remains, and no `prod` lane is held.
+  - **Deviations:** (1) Logging goes through an optional trailing `{log}` (default `silentLogger`), with snake_case
+    events; the moved code logs an error's class, not its message, per the ground rules (`last_error` still
+    stores the message). (2) `fetchWithRetry` throws a `TypeError` when given a `bucketKey` without a `limiter`,
+    rather than silently not rate limiting. (3) `consumeToken` is now `takeTokens` without the total; the capacity
+    guard is the existing one in the wait estimate, which the first dry `tryConsume` always reaches for such a
+    request. (4) `WorkItem` gains `version` and `run_id`. (5) Deliberately failing (mutation) runs exposed that a
+    client released mid-transaction can carry `afterAll`'s cleanup into a transaction that is never committed;
+    the transaction tests now `ROLLBACK` in `finally` (09ef216). (6) `penalize` still fires on 429 only, as
+    before; the architecture's "429 or 503" is left to Task 9's `fetch.ts`. (7) A `claimKinds` batch can span
+    kinds when the first kind has fewer eligible rows than `limit`; Task 9's loop must group by kind or claim per
+    kind. (8) `app-role.sql` names `democracy_watch` in its CONNECT grant, but ran as `dw_admin`, which doesn't own
+    that database locally, so nothing was granted: its ACL was `{=Tc/dw,dw=CTc/dw}` before and after. The REVOKE
+    was issued anyway (a no-op), and the `dw_admin`/`dw_app` roles (absent before) were dropped at the end.
