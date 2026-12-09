@@ -509,7 +509,7 @@ describe('releaseLane', () => {
     await expect(releaseLane(db, 'prod', 3, 'lane-w')).resolves.toBe(true);
 
     const [sql, params] = mockQuery.mock.calls[0];
-    expect(sql).toMatch(/SET holder = NULL, lease_expires_at = NULL/);
+    expect(sql).toMatch(/SET holder = NULL, lease_expires_at = NULL, updated_at = NOW\(\)/);
     expect(sql).toMatch(/WHERE pool = \$3 AND lane = \$1 AND holder = \$2/);
     expect(params).toEqual([3, 'lane-w', 'prod']);
   });

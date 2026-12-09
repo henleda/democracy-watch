@@ -79,7 +79,14 @@ describe.skipIf(!DATABASE_URL)('ops.drain_lanes on real Postgres', () => {
 
     // A stale invocation can't free a lane someone else now holds.
     expect(await releaseLane(db, pool, 3, 'not-c')).toBe(false);
+    await query(`UPDATE ops.drain_lanes SET updated_at = NOW() - INTERVAL '1 hour' WHERE pool = $1 AND lane = 3`, [pool]);
     expect(await releaseLane(db, pool, 3, 'c')).toBe(true);
+    // The release stamps the row, so updated_at says when the lane was last given back.
+    const released = await queryOne<{ age_seconds: number }>(
+      `SELECT EXTRACT(EPOCH FROM (NOW() - updated_at))::float AS age_seconds FROM ops.drain_lanes WHERE pool = $1 AND lane = 3`,
+      [pool]
+    );
+    expect(released!.age_seconds).toBeLessThan(60);
     expect(await releaseLane(db, pool, 3, 'c')).toBe(false);
 
     // b's invocation died without releasing: its lease runs out and lane 2 (lower than free lane 3) is reused.

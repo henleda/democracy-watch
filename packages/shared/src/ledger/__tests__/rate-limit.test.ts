@@ -254,3 +254,31 @@ describe('takeTokens', () => {
     );
   });
 });
+
+describe('token counts', () => {
+  beforeEach(() => {
+    mockQuery.mockReset().mockResolvedValue([{ tokens: '0' }]);
+    mockQueryOne.mockReset();
+  });
+
+  // A negative count would ADD tokens: LEAST(capacity, ...) - (-5) lifts the balance above capacity.
+  const bad = [-5, -1, 0, 1.5, Number.NaN, Number.POSITIVE_INFINITY];
+
+  it.each(bad)('takeTokens refuses n = %s before touching the bucket', async (n) => {
+    await expect(takeTokens(db, 'congress.gov', n, { sleep: vi.fn() })).rejects.toThrow(
+      /positive integer/
+    );
+    expect(mockQuery).not.toHaveBeenCalled();
+    expect(mockQueryOne).not.toHaveBeenCalled();
+  });
+
+  it.each(bad)('tryConsume refuses tokens = %s before touching the bucket', async (n) => {
+    await expect(tryConsume(db, 'congress.gov', n)).rejects.toThrow(RangeError);
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it.each(bad)('consumeToken refuses options.tokens = %s', async (n) => {
+    await expect(consumeToken(db, 'congress.gov', { tokens: n, sleep: vi.fn() })).rejects.toThrow(RangeError);
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+});

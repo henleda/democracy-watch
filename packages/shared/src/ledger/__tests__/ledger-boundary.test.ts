@@ -1,14 +1,26 @@
 /**
  * src/ledger must load in workerd: no module outside src/ledger (the rest of this package pulls in pg.Pool, pino,
- * the AWS SDK and fs) and no Node built-in. This scans every import and export-from line of its source files.
+ * the AWS SDK and fs) and no Node built-in. This scans every import and export-from line of its source files, in
+ * every subfolder too (except __tests__, which runs under Node).
  */
-import { readdirSync, readFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { builtinModules } from 'module';
-import { join } from 'path';
+import { tmpdir } from 'os';
+import { join, posix } from 'path';
 import { describe, expect, it } from 'vitest';
 
 const LEDGER_DIR = join(__dirname, '..');
-const sourceFiles = readdirSync(LEDGER_DIR).filter((f) => f.endsWith('.ts'));
+
+/** Every .ts file under `root`, as a posix path relative to it, descending into every folder but __tests__. */
+function listSources(root: string, rel = ''): string[] {
+  return readdirSync(join(root, rel), { withFileTypes: true }).flatMap((entry) => {
+    const path = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) return entry.name === '__tests__' ? [] : listSources(root, path);
+    return entry.isFile() && entry.name.endsWith('.ts') ? [path] : [];
+  });
+}
+
+const sourceFiles = listSources(LEDGER_DIR);
 
 /** Every module specifier in the file: static import/export-from, side-effect import, import(), require(). */
 function specifiers(source: string): string[] {
@@ -23,11 +35,13 @@ function specifiers(source: string): string[] {
   return patterns.flatMap((re) => [...source.matchAll(re)].map((m) => m[1]));
 }
 
-function violation(spec: string): string | null {
+/** Why `spec`, imported by a file in `fromDir` (relative to src/ledger), breaks the boundary; null if it doesn't. */
+function violation(spec: string, fromDir = '.'): string | null {
   const bare = spec.replace(/^node:/, '');
   if (spec.startsWith('node:') || builtinModules.includes(bare)) return 'Node built-in';
-  if (!spec.startsWith('./')) return 'outside src/ledger';
-  if (spec.includes('/../') || spec.endsWith('/..')) return 'outside src/ledger';
+  if (!spec.startsWith('./') && !spec.startsWith('../')) return 'outside src/ledger';
+  const resolved = posix.normalize(posix.join(fromDir, spec));
+  if (resolved === '..' || resolved.startsWith('../')) return 'outside src/ledger';
   return null;
 }
 
@@ -36,6 +50,19 @@ describe('src/ledger boundary', () => {
     expect(sourceFiles.sort()).toEqual(
       ['fetch-with-retry.ts', 'index.ts', 'rate-limit.ts', 'types.ts', 'work-items.ts'].sort()
     );
+  });
+
+  it('the file walk descends into subfolders and skips __tests__', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ledger-walk-'));
+    try {
+      for (const file of ['a.ts', 'notes.md', 'sub/b.ts', 'sub/deeper/c.ts', '__tests__/t.test.ts', 'sub/__tests__/u.ts']) {
+        mkdirSync(join(root, file, '..'), { recursive: true });
+        writeFileSync(join(root, file), '');
+      }
+      expect(listSources(root).sort()).toEqual(['a.ts', 'sub/b.ts', 'sub/deeper/c.ts']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('the scanner catches what it must reject', () => {
@@ -62,10 +89,18 @@ describe('src/ledger boundary', () => {
     ]);
   });
 
+  it('resolves a subfolder file\'s relative imports against its own folder', () => {
+    expect(violation('../types', 'sub')).toBeNull();
+    expect(violation('./sibling', 'sub/deeper')).toBeNull();
+    expect(violation('../../utils/database', 'sub')).toBe('outside src/ledger');
+    expect(violation('../..', 'sub')).toBe('outside src/ledger');
+    expect(violation('crypto', 'sub')).toBe('Node built-in');
+  });
+
   it.each(sourceFiles)('%s imports only from src/ledger, and no Node built-in', (file) => {
     const source = readFileSync(join(LEDGER_DIR, file), 'utf-8');
     const bad = specifiers(source)
-      .map((spec) => ({ spec, why: violation(spec) }))
+      .map((spec) => ({ spec, why: violation(spec, posix.dirname(file)) }))
       .filter((v) => v.why !== null);
     expect(bad).toEqual([]);
   });

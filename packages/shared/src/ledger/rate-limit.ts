@@ -34,10 +34,20 @@ export interface ConsumeOptions extends TakeOptions {
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
+ * Refuse a count that isn't a positive integer. The debit is `LEAST(capacity, refilled) - n`, so a negative n
+ * would ADD tokens (lifting the balance above capacity) and 0, a fraction, NaN or Infinity is a caller's bug.
+ */
+function assertTokenCount(n: number): void {
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new RangeError(`Token count must be a positive integer, got ${n}`);
+  }
+}
+
+/**
  * Take `n` tokens from the bucket, sleeping inside the invocation until they are there. Returns the total time
  * slept in ms (0 when they were there at once).
  *
- * Throws at once if `n` exceeds the bucket's capacity: tokens are clamped at capacity, so the request could never
+ * Throws a RangeError at once if `n` is not a positive integer, and if `n` exceeds the bucket's capacity: tokens are clamped at capacity, so the request could never
  * be granted, and the caller must split it. Throws RateLimitTimeoutError if the tokens cannot be had within
  * `maxWaitMs`, so a caller never blocks forever holding a work-item lease.
  */
@@ -47,6 +57,7 @@ export async function takeTokens(
   n: number,
   options: TakeOptions = {}
 ): Promise<number> {
+  assertTokenCount(n);
   const maxWaitMs = options.maxWaitMs ?? 60_000;
   const sleep = options.sleep ?? defaultSleep;
 
@@ -85,7 +96,8 @@ export async function consumeToken(
 }
 
 /**
- * Attempt to take tokens without waiting. Returns false if the bucket is dry.
+ * Attempt to take tokens without waiting. Returns false if the bucket is dry. Throws a RangeError if `tokens` is
+ * not a positive integer.
  *
  * The refill and the debit happen in ONE statement so concurrent workers
  * cannot both observe the same balance and both spend it. Postgres row-locks
@@ -97,6 +109,7 @@ export async function tryConsume(
   bucketKey: BucketKey,
   tokens = 1
 ): Promise<boolean> {
+  assertTokenCount(tokens);
   const sql = `
     UPDATE ops.rate_limit_buckets
     SET

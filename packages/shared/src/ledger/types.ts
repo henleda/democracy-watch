@@ -37,9 +37,17 @@ export async function rowsOf<T>(db: Queryable, text: string, params?: unknown[])
 }
 
 /**
- * The class of a thrown value, for logs. Never its message: a message can carry connection details or a URL with
- * a key in it.
+ * The class of a thrown value, for logs, with its SQLSTATE when it has one: `DatabaseError:23505`. Never its
+ * message: a message can carry connection details or a URL with a key in it.
+ *
+ * node-postgres sets a DatabaseError's `name` to the protocol's 'error', so a generic name ('error' or 'Error')
+ * gives way to the constructor's. A `code` is included only when it is a 5-character string, the shape of a
+ * SQLSTATE.
  */
 export function errorClass(error: unknown): string {
-  return error instanceof Error ? error.name : typeof error;
+  if (!(error instanceof Error)) return typeof error;
+  const ctor = error.constructor?.name;
+  const cls = (!error.name || error.name.toLowerCase() === 'error') && ctor ? ctor : error.name;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' && code.length === 5 ? `${cls}:${code}` : cls;
 }

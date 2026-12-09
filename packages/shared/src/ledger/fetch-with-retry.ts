@@ -80,14 +80,19 @@ const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
 
 export class HttpError extends Error {
+  /** The request URL with secret query parameters redacted (see redactUrl): the error object is safe to log. */
+  public readonly url: string;
+
   constructor(
     public readonly status: number,
-    public readonly url: string,
+    url: string,
     public readonly body: string,
     public readonly attempts: number
   ) {
-    super(`HTTP ${status} for ${redactUrl(url)} after ${attempts} attempt(s): ${body.slice(0, 300)}`);
+    const redacted = redactUrl(url);
+    super(`HTTP ${status} for ${redacted} after ${attempts} attempt(s): ${body.slice(0, 300)}`);
     this.name = 'HttpError';
+    this.url = redacted;
   }
   /** True when the failure is worth retrying at a higher level (a later tick). */
   get transient(): boolean {
@@ -255,16 +260,37 @@ export function backoffMs(attempt: number, baseMs: number, maxMs: number): numbe
   return Math.floor(Math.random() * ceiling);
 }
 
-/** Never log an API key. Query strings on these APIs carry them. */
+/** Query parameters whose values are secrets, matched case-insensitively. */
+const SECRET_PARAMS = new Set(['api_key', 'apikey', 'key', 'token']);
+
+/**
+ * Never log an API key: query strings on these APIs carry them. Replaces the value of every secret parameter,
+ * whatever its case or however often it appears, with REDACTED and leaves the rest of the URL byte-for-byte
+ * (works on the raw string, so a relative or unparsable URL is redacted too).
+ */
 function redactUrl(url: string): string {
+  const queryAt = url.indexOf('?');
+  if (queryAt < 0) return url;
+  const hashAt = url.indexOf('#', queryAt);
+  const end = hashAt < 0 ? url.length : hashAt;
+  const query = url
+    .slice(queryAt + 1, end)
+    .split('&')
+    .map((pair) => {
+      const eq = pair.indexOf('=');
+      const rawName = eq < 0 ? pair : pair.slice(0, eq);
+      return SECRET_PARAMS.has(decodeName(rawName).toLowerCase()) ? `${rawName}=REDACTED` : pair;
+    })
+    .join('&');
+  return url.slice(0, queryAt + 1) + query + url.slice(end);
+}
+
+/** A query parameter name as URLSearchParams would read it; the raw text if it is malformed. */
+function decodeName(raw: string): string {
   try {
-    const u = new URL(url);
-    for (const key of ['api_key', 'apikey', 'key', 'token']) {
-      if (u.searchParams.has(key)) u.searchParams.set(key, 'REDACTED');
-    }
-    return u.toString();
+    return decodeURIComponent(raw.replace(/\+/g, ' '));
   } catch {
-    return url;
+    return raw;
   }
 }
 

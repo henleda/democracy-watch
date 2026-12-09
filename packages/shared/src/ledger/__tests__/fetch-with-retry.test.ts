@@ -145,6 +145,60 @@ describe('fetchWithRetry', () => {
     expect(err.message).toContain('REDACTED');
   });
 
+  it('keeps no key in the HttpError url field either, so logging the error object leaks nothing', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(res(403, 'forbidden'));
+
+    const err = await fetchWithRetry(
+      'https://api.congress.gov/v3/bill?API_KEY=SECRET1&format=json&ApiKey=SECRET2&Key=SECRET3',
+      { fetchImpl, sleep: noSleep }
+    ).catch((e) => e);
+
+    expect(err).toBeInstanceOf(HttpError);
+    expect(err.url).not.toMatch(/SECRET/);
+    expect(err.url).toBe(
+      'https://api.congress.gov/v3/bill?API_KEY=REDACTED&format=json&ApiKey=REDACTED&Key=REDACTED'
+    );
+    expect(JSON.stringify(err)).not.toMatch(/SECRET/);
+    expect(err.message).not.toMatch(/SECRET/);
+    // The request itself still went out with the real key.
+    expect(fetchImpl.mock.calls[0][0]).toContain('API_KEY=SECRET1');
+  });
+
+  it('redacts a key whatever its case in every log event', async () => {
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(res(503, 'down'))
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValueOnce(res(200, '{}'));
+
+    await fetchWithRetry('https://api.open.fec.gov/v1/x?Api_Key=SECRETVALUE&page=2', {
+      fetchImpl,
+      sleep: noSleep,
+      log,
+    });
+
+    const logged = JSON.stringify([log.info.mock.calls, log.warn.mock.calls, log.error.mock.calls]);
+    expect(log.warn).toHaveBeenCalledTimes(2);
+    expect(log.info).toHaveBeenCalledTimes(1);
+    expect(logged).not.toContain('SECRETVALUE');
+    expect(logged).toContain('Api_Key=REDACTED&page=2');
+  });
+
+  it('redacts an HttpError built directly, and a URL it cannot parse', () => {
+    expect(new HttpError(500, 'https://x.gov/a?apikey=S1&apikey=S2&q=1', '', 1).url).toBe(
+      'https://x.gov/a?apikey=REDACTED&apikey=REDACTED&q=1'
+    );
+    const unparsable = new HttpError(500, '/relative/path?KEY=S3&q=1', '', 1);
+    expect(unparsable.url).toBe('/relative/path?KEY=REDACTED&q=1');
+    expect(unparsable.message).not.toContain('S3');
+  });
+
+  it('leaves a URL without a key alone', () => {
+    const url = 'https://clerk.house.gov/evs/2025/roll001.xml?a=b%20c&monkey=1';
+    expect(new HttpError(404, url, '', 1).url).toBe(url);
+  });
+
   it('penalises the SHARED bucket on a 429, not just its own sleep', async () => {
     const fetchImpl = vi
       .fn()

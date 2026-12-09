@@ -85,6 +85,16 @@ export async function enqueue(
   return rows.length > 0;
 }
 
+export interface EnqueueManyItem {
+  naturalKey: string;
+  /** Default {}. */
+  payload?: Record<string, unknown>;
+  /** Default: the options' priority, else 0. */
+  priority?: number;
+}
+
+export interface EnqueueManyOptions extends EnqueueOptions, LogOptions {}
+
 /**
  * Bulk enqueue. Returns the number of NEW rows created -- re-running a backfill
  * enqueue over 32,000 bills is safe and reports 0.
@@ -92,8 +102,8 @@ export async function enqueue(
 export async function enqueueMany(
   db: Queryable,
   kind: string,
-  items: Array<{ naturalKey: string; payload?: Record<string, unknown>; priority?: number }>,
-  options: EnqueueOptions & LogOptions = {}
+  items: EnqueueManyItem[],
+  options: EnqueueManyOptions = {}
 ): Promise<number> {
   if (items.length === 0) return 0;
   const log = options.log ?? silentLogger;
@@ -139,6 +149,13 @@ export interface UpsertWorkResult {
   skippedClaimed: string[];
 }
 
+export interface UpsertWorkOptions {
+  /** The ingest run arming the items, stored as run_id on every created or re-armed row. */
+  runId: string;
+  /** max_attempts for created rows (an existing row keeps its own). */
+  maxAttempts: number;
+}
+
 /**
  * The planner's enqueue: insert new work, and re-arm existing work whose upstream version changed.
  *
@@ -156,7 +173,7 @@ export async function upsertWork(
   db: Queryable,
   kind: string,
   items: UpsertWorkItem[],
-  options: { runId: string; maxAttempts: number }
+  options: UpsertWorkOptions
 ): Promise<UpsertWorkResult> {
   if (items.length === 0) return { created: 0, rearmed: 0, skippedClaimed: [] };
 
@@ -383,6 +400,14 @@ export async function succeedMany(
   return rowCount ?? 0;
 }
 
+/** The jittered retry backoff fail() and reapExpiredLeases() apply: min(max, base * 2^attempts) * random(). */
+export interface BackoffOptions extends LogOptions {
+  /** Default 1s. */
+  baseBackoffMs?: number;
+  /** Default 15 minutes. */
+  maxBackoffMs?: number;
+}
+
 /**
  * Report failure. Reschedules with exponential backoff, or dead-letters once
  * attempts reach max_attempts.
@@ -396,7 +421,7 @@ export async function fail(
   id: string,
   workerId: string,
   error: unknown,
-  options: { baseBackoffMs?: number; maxBackoffMs?: number } & LogOptions = {}
+  options: BackoffOptions = {}
 ): Promise<'pending' | 'dead' | 'lost'> {
   const log = options.log ?? silentLogger;
   const baseBackoffMs = options.baseBackoffMs ?? 1_000;
@@ -575,7 +600,7 @@ export interface ReapResult {
  */
 export async function reapExpiredLeases(
   db: Queryable,
-  options: { baseBackoffMs?: number; maxBackoffMs?: number } & LogOptions = {}
+  options: BackoffOptions = {}
 ): Promise<ReapResult> {
   const log = options.log ?? silentLogger;
   const baseBackoffMs = options.baseBackoffMs ?? 1_000;
@@ -753,6 +778,13 @@ export async function redriveDeadItems(
   return rows.length;
 }
 
+export interface AcquireLaneOptions {
+  /** Lanes 1..lanes of the pool may be taken; any higher lane is left alone. */
+  lanes: number;
+  /** How long the lease is held before another invocation may take the lane. */
+  leaseSeconds: number;
+}
+
 /**
  * Lease a drain lane: a row of ops.drain_lanes in `pool` (production 'prod'; tests use private 'it.<uuid>' pools).
  * Takes the lowest lane at or under `lanes` whose lease is free or expired, SKIP LOCKED so concurrent cron
@@ -763,7 +795,7 @@ export async function acquireLane(
   db: Queryable,
   pool: string,
   holder: string,
-  options: { lanes: number; leaseSeconds: number }
+  options: AcquireLaneOptions
 ): Promise<number | null> {
   const [row] = await rowsOf<{ lane: number }>(
     db,
@@ -784,7 +816,7 @@ export async function acquireLane(
 export async function releaseLane(db: Queryable, pool: string, lane: number, holder: string): Promise<boolean> {
   const { rowCount } = await db.query(
     `
-    UPDATE ops.drain_lanes SET holder = NULL, lease_expires_at = NULL
+    UPDATE ops.drain_lanes SET holder = NULL, lease_expires_at = NULL, updated_at = NOW()
     WHERE pool = $3 AND lane = $1 AND holder = $2
     `,
     [lane, holder, pool]
