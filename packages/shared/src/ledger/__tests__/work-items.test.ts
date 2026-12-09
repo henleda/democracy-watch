@@ -4,6 +4,7 @@ import {
   enqueue,
   enqueueMany,
   claim,
+  claimKinds,
   succeed,
   fail,
   reapExpiredLeases,
@@ -360,5 +361,36 @@ describe('upsertWork', () => {
     expect(sql).toMatch(/status = 'claimed'/);
     expect(sql).toMatch(/version IS DISTINCT FROM t\.v/);
     expect(params).toEqual(['k', ['a', 'b'], ['v', 'v2']]);
+  });
+});
+
+describe('claimKinds', () => {
+  it('claims across a priority-ordered kind list: earlier kinds first, then priority, run_after, created_at', async () => {
+    mockQuery.mockResolvedValue([]);
+    await claimKinds(db, ['legis.file', 'vote.house'], 'lane-1-w', { limit: 10, leaseSeconds: 720 });
+
+    const [sql, params] = mockQuery.mock.calls[0];
+    expect(sql).toMatch(/kind = ANY\(\$1::text\[\]\)/);
+    expect(sql).toMatch(/ORDER BY array_position\(\$1::text\[\], kind\), priority DESC, run_after, created_at/);
+    expect(params).toEqual([['legis.file', 'vote.house'], 'lane-1-w', 720, 10]);
+  });
+
+  it("keeps claim's guarantees: SKIP LOCKED, the attempts guard, the claim-time increment, run_after", async () => {
+    mockQuery.mockResolvedValue([]);
+    await claimKinds(db, ['k'], 'w');
+
+    const [sql, params] = mockQuery.mock.calls[0];
+    expect(sql).toMatch(/FOR UPDATE SKIP LOCKED/);
+    expect(sql).toMatch(/AND attempts < max_attempts/);
+    expect(sql).toMatch(/attempts = attempts \+ 1/);
+    expect(sql).toMatch(/run_after <= NOW\(\)/);
+    expect(sql).toMatch(/lease_expires_at = NOW\(\) \+ \(\$3 \* INTERVAL '1 second'\)/);
+    // claim()'s defaults: a 300 s lease, one item.
+    expect(params).toEqual([['k'], 'w', 300, 1]);
+  });
+
+  it('claims nothing for an empty kind list without touching the database', async () => {
+    await expect(claimKinds(db, [], 'w')).resolves.toEqual([]);
+    expect(mockQuery).not.toHaveBeenCalled();
   });
 });

@@ -260,6 +260,51 @@ export async function claim<P = Record<string, unknown>>(
 }
 
 /**
+ * claim() over a priority-ordered list of kinds: a lane drains its first kind before touching the next, then
+ * orders by priority, run_after and created_at as claim() does. Same guarantees: SKIP LOCKED, the
+ * `attempts < max_attempts` guard and the claim-time `attempts + 1`.
+ *
+ * A batch can span kinds when an earlier kind has fewer eligible rows than `limit`. Rows come back in no
+ * particular order.
+ */
+export async function claimKinds<P = Record<string, unknown>>(
+  db: Queryable,
+  kinds: string[],
+  workerId: string,
+  options: ClaimOptions = {}
+): Promise<WorkItem<P>[]> {
+  if (kinds.length === 0) return [];
+  const leaseSeconds = options.leaseSeconds ?? 300;
+  const limit = options.limit ?? 1;
+
+  return rowsOf<WorkItem<P>>(
+    db,
+    `
+    UPDATE ops.work_items
+    SET status = 'claimed',
+        claimed_at = NOW(),
+        lease_expires_at = NOW() + ($3 * INTERVAL '1 second'),
+        claimed_by = $2,
+        attempts = attempts + 1,
+        updated_at = NOW()
+    WHERE id IN (
+      SELECT id
+      FROM ops.work_items
+      WHERE kind = ANY($1::text[])
+        AND status = 'pending'
+        AND attempts < max_attempts
+        AND run_after <= NOW()
+      ORDER BY array_position($1::text[], kind), priority DESC, run_after, created_at
+      FOR UPDATE SKIP LOCKED
+      LIMIT $4
+    )
+    RETURNING *
+    `,
+    [kinds, workerId, leaseSeconds, limit]
+  );
+}
+
+/**
  * Mark an item done. `result` is stored for auditing and debugging.
  *
  * Guarded on `claimed_by`: the lease model explicitly allows a worker to lose

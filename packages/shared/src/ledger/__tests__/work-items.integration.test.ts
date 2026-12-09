@@ -11,6 +11,7 @@ import { closePool, nodeDb, query, queryOne } from '../../utils/database';
 import type { Queryable } from '../types';
 import {
   claim,
+  claimKinds,
   enqueue,
   enqueueMany,
   getQueueStats,
@@ -194,5 +195,34 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
       max_attempts: 3,
       run_id: run2,
     });
+  });
+
+  it('claimKinds drains kinds in list order, then by priority, and skips ineligible rows and other kinds', async () => {
+    const first = newKind('kinds-first');
+    const second = newKind('kinds-second');
+    const other = newKind('kinds-other');
+    // The second kind's items outrank the first's on priority; list order must still win.
+    await enqueueMany(db, first, [{ naturalKey: 'f-lo', priority: 0 }, { naturalKey: 'f-hi', priority: 1 }]);
+    await enqueueMany(db, second, [
+      { naturalKey: 's-top', priority: 9 },
+      { naturalKey: 's-mid', priority: 5 },
+      { naturalKey: 's-low', priority: 1 },
+    ]);
+    await enqueueMany(db, other, [{ naturalKey: 'o', priority: 99 }]);
+    // Ineligible rows of the first kind: exhausted attempts, and not yet due.
+    await enqueue(db, first, 'f-exhausted', {}, { maxAttempts: 2, priority: 50 });
+    await query(`UPDATE ops.work_items SET attempts = 2 WHERE kind = $1 AND natural_key = 'f-exhausted'`, [first]);
+    await enqueue(db, first, 'f-later', {}, { priority: 50, runAfter: new Date(Date.now() + 3_600_000) });
+
+    // A limit of 3 crosses the boundary between the two kinds: both of the first, then the second's best.
+    const batch = await claimKinds(db, [first, second], 'lane-w', { limit: 3, leaseSeconds: 60 });
+    expect(batch.map((i) => i.natural_key).sort()).toEqual(['f-hi', 'f-lo', 's-top']);
+    for (const item of batch) {
+      expect(item).toMatchObject({ status: 'claimed', claimed_by: 'lane-w', attempts: 1 });
+    }
+
+    const next = await claimKinds(db, [first, second], 'lane-w', { limit: 10, leaseSeconds: 60 });
+    expect(next.map((i) => i.natural_key).sort()).toEqual(['s-low', 's-mid']);
+    expect(await claimKinds(db, [first, second], 'lane-w', { limit: 10 })).toEqual([]);
   });
 });
