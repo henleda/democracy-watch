@@ -748,3 +748,42 @@ export async function redriveDeadItems(
   (options.log ?? silentLogger).info('work_items_redriven', { kind, count: rows.length });
   return rows.length;
 }
+
+/**
+ * Lease a drain lane: a row of ops.drain_lanes in `pool` (production 'prod'; tests use private 'it.<uuid>' pools).
+ * Takes the lowest lane at or under `lanes` whose lease is free or expired, SKIP LOCKED so concurrent cron
+ * invocations never wait on each other. Returns the lane number, or null when every lane is busy, which costs an
+ * idle system one query a minute.
+ */
+export async function acquireLane(
+  db: Queryable,
+  pool: string,
+  holder: string,
+  options: { lanes: number; leaseSeconds: number }
+): Promise<number | null> {
+  const [row] = await rowsOf<{ lane: number }>(
+    db,
+    `
+    UPDATE ops.drain_lanes SET holder = $1, lease_expires_at = NOW() + make_interval(secs => $2), updated_at = NOW()
+    WHERE pool = $4
+      AND lane = (SELECT lane FROM ops.drain_lanes
+                  WHERE pool = $4 AND lane <= $3 AND (lease_expires_at IS NULL OR lease_expires_at < NOW())
+                  ORDER BY lane FOR UPDATE SKIP LOCKED LIMIT 1)
+    RETURNING lane
+    `,
+    [holder, options.leaseSeconds, options.lanes, pool]
+  );
+  return row ? row.lane : null;
+}
+
+/** Give a lane back. Fenced on the holder: false if the lease expired and another invocation took the lane. */
+export async function releaseLane(db: Queryable, pool: string, lane: number, holder: string): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `
+    UPDATE ops.drain_lanes SET holder = NULL, lease_expires_at = NULL
+    WHERE pool = $3 AND lane = $1 AND holder = $2
+    `,
+    [lane, holder, pool]
+  );
+  return (rowCount ?? 0) > 0;
+}

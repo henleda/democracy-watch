@@ -15,6 +15,8 @@ import {
   redriveDeadItems,
   getQueueStats,
   upsertWork,
+  acquireLane,
+  releaseLane,
 } from '../work-items';
 
 const mockQuery = vi.fn();
@@ -479,5 +481,41 @@ describe('defer', () => {
   it('reports "lost" when the lease is gone', async () => {
     mockQuery.mockResolvedValue([]);
     await expect(defer(db, 'id-1', 'stale', 'r', 60)).resolves.toBe('lost');
+  });
+});
+
+describe('acquireLane', () => {
+  it('takes the lowest free lane at or under the lane count in its pool, skipping locked rows', async () => {
+    mockQuery.mockResolvedValue([{ lane: 2 }]);
+    await expect(acquireLane(db, 'prod', 'lane-w', { lanes: 4, leaseSeconds: 840 })).resolves.toBe(2);
+
+    const [sql, params] = mockQuery.mock.calls[0];
+    expect(sql).toMatch(/UPDATE ops\.drain_lanes SET holder = \$1, lease_expires_at = NOW\(\) \+ make_interval\(secs => \$2\)/);
+    expect(sql).toMatch(/WHERE pool = \$4\s+AND lane = \(SELECT lane FROM ops\.drain_lanes/);
+    expect(sql).toMatch(/WHERE pool = \$4 AND lane <= \$3 AND \(lease_expires_at IS NULL OR lease_expires_at < NOW\(\)\)/);
+    expect(sql).toMatch(/ORDER BY lane FOR UPDATE SKIP LOCKED LIMIT 1/);
+    expect(params).toEqual(['lane-w', 840, 4, 'prod']);
+  });
+
+  it('returns null when every lane is busy', async () => {
+    mockQuery.mockResolvedValue([]);
+    await expect(acquireLane(db, 'prod', 'w', { lanes: 4, leaseSeconds: 840 })).resolves.toBeNull();
+  });
+});
+
+describe('releaseLane', () => {
+  it('frees the lane only for its holder', async () => {
+    mockQuery.mockResolvedValue([{}]);
+    await expect(releaseLane(db, 'prod', 3, 'lane-w')).resolves.toBe(true);
+
+    const [sql, params] = mockQuery.mock.calls[0];
+    expect(sql).toMatch(/SET holder = NULL, lease_expires_at = NULL/);
+    expect(sql).toMatch(/WHERE pool = \$3 AND lane = \$1 AND holder = \$2/);
+    expect(params).toEqual([3, 'lane-w', 'prod']);
+  });
+
+  it('reports false when the lane is no longer this holder\'s', async () => {
+    mockQuery.mockResolvedValue([]);
+    await expect(releaseLane(db, 'prod', 3, 'stale')).resolves.toBe(false);
   });
 });
