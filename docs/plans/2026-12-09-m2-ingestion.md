@@ -1842,7 +1842,7 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
   `preview_urls` false) ran under `npx wrangler dev --remote` on Workers Free, colo PHX, and was deleted
   afterwards, uncommitted. `wrangler deployments list --name dw-spike-egress` answers 10007 "does not exist", so
   nothing was deployed. Commits: 99e6e74 (this entry), 68377f2 (corrections), f4114b1 (pointers from Tasks 9
-  and 16 to the findings below), and the review follow-up that names those hashes and the `hr` listing in Task 9.
+  and 16 to the findings below), and d23f14f (the review follow-up that names those hashes and the `hr` listing in Task 9).
   UA `democracy-watch-ingest/1.0 (+https://democracy.watch)`;
   requests ran sequentially at the planned bucket rates, reading 120 bytes of each body. The final run used
   `cache: 'no-store'`, so every number below came from the origin:
@@ -1877,7 +1877,7 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     fetch, and the FEC HEAD and GET shared one `x-amz-request-id`. Hence the `no-store` rerun. Production fetches of
     sources that change need `cache: 'no-store'` too. (3) Every response carries `server: cloudflare`, even senate.gov's, which sends `Server: Apache` to a
     residential IP. So a Worker can't use `Server` to detect the origin CDN.
-- **2026-12-09 (20:00–20:15 UTC): Task 3 done locally; CI is pending the controller's push.** Commit ddd596a
+- **2026-12-09 (20:00–20:15 UTC): Task 3 done; CI passed after the controller's push (below).** Commit ddd596a
   (migrations 015–017 byte-for-byte as the SQL above, the dw_app migration test with its gate, `vitest ^2.1.8` and
   a `test` script in `packages/database`, `ci.yml`, `turbo.json`), plus this entry. Verified on `dw-pg-test`
   (pgvector pg17) in scratch databases set up as CI step 1, dropped afterwards; `democracy_watch` there was not used:
@@ -1898,6 +1898,8 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     `pnpm build && pnpm -r exec tsc --noEmit && pnpm test` exits 0, 16/16 turbo tasks: database 8, shared 91
     (the ledger integration tests included), api 33 + 4 todo, ai 24, ingestion 25, infrastructure 18, web 74,
     holding 9, edge-health 13. The suite leaves no rows (it runs in one transaction that it rolls back).
+  - **CI.** Run 48395907770 on 5ae7140 passed: the new `dw_admin`, migrate, idempotency, seed and app-role steps
+    were all green, and the database package ran `migrations-015-017.integration.test.ts`, 8 tests as `dw_app`.
   - **Deviations:** (1) The gate copy keys on `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_INGEST`, the
     URL this suite connects through, not `DATABASE_URL`. (2) CI step 1 runs `psql` through `docker exec` on the
     service container (`job.services.postgres.id`), so it doesn't depend on the runner image having a client.
@@ -1950,3 +1952,17 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     kind. (8) `app-role.sql` names `democracy_watch` in its CONNECT grant, but ran as `dw_admin`, which doesn't own
     that database locally, so nothing was granted: its ACL was `{=Tc/dw,dw=CTc/dw}` before and after. The REVOKE
     was issued anyway (a no-op), and the `dw_admin`/`dw_app` roles (absent before) were dropped at the end.
+  - **Review fix pass** (2026-12-09, 2ba726e, and this note; not pushed). The review approved with minor findings,
+    each fixed red first (the new test seen failing, then passing): (1) `takeTokens`, `tryConsume` and
+    `consumeToken` throw a `RangeError` for a count that isn't a positive integer, before any query (a negative
+    count used to add tokens above capacity); 18 cases. (2) `HttpError.url` now holds the redacted URL, and
+    redaction matches `api_key`, `apikey`, `key` and `token` case-insensitively, every occurrence, on the raw
+    string, so relative URLs are covered; the log events share it. (3) `errorClass` gives
+    `DatabaseError:23505` for a node-postgres error (whose `name` is `'error'`), never the message, tested with
+    `pg`'s own `DatabaseError`. (4) The boundary test walks `src/ledger` recursively, skipping `__tests__`, and
+    resolves a subfolder's `../` imports against its own folder. A planted `zz-planted/bad.ts` importing `fs`
+    and `../../utils/database` passed the old scan and fails the new one. (5) `releaseLane` sets `updated_at`
+    (red in the unit test and against real Postgres). (6) The inline option bags are exported interfaces:
+    `EnqueueManyItem`, `EnqueueManyOptions`, `UpsertWorkOptions`, `BackoffOptions`, `AcquireLaneOptions`. Whole
+    repo on a scratch DB set up like CI: exit 0, 16/16 turbo tasks, shared 167 (offline 153 + 14 skipped),
+    database 8, the rest unchanged.
