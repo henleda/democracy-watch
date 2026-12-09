@@ -2077,3 +2077,22 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     `CI=true` on a scratch DB set up like CI (`dw_t9_fix2`, dropped afterwards with the `dw_admin`/`dw_app` roles):
     exit 0, 17/17 turbo tasks; ingest 83 (offline 62 + 21 skipped), shared 170, the rest unchanged;
     `wrangler types --check` up to date; no test rows left, no `prod` lane held.
+- **2026-12-09 (21:25–21:40 UTC): Task 2 done; Task 5 done except the R2 bucket.** Daniel upgraded the account to
+  Workers Paid (`cf accounts subscriptions get`: "Workers Paid, Paid, 5 USD monthly"). Admin window 1, with
+  Daniel's go-ahead:
+  - Opened the operator /32 (`cdk diff` showed one "Operator" ingress rule on 5432), then migrated as `dw_admin`
+    over verify-full: `Running 015_ops_ingest`, `016_members`, `017_voting`; a second run had 0 "Running" lines.
+    Seeded (`industry_taxonomy`, `policy_areas`, `states`): RDS's first seed.
+  - As `dw_app` over verify-full, in a transaction rolled back at the end: `current_user` = dw_app; states 56,
+    prod lanes 4, vote types 12, buckets 9; 0 tables in ops/members/voting missing SELECT/INSERT/UPDATE/DELETE;
+    0 with TRUNCATE; CREATE false on public, ops, members, voting; USAGE on `ops.fetch_log_id_seq`; the
+    `idx_ingest_runs_one_running` index present; `CREATE TABLE ops.should_fail` → permission denied for schema ops.
+  - Closed the /32 (redeploy without `-c adminCidr`): the security group holds exactly the 15 Cloudflare CIDRs,
+    no IPv6, no operator rule.
+  - Hyperdrive **`dw-ingest` = `623c916bc05c4f71925e54bfaf665d29`**: dw_app, verify-full with CA
+    `dc352f6a-fd34-4147-80fe-b7726d076d3b` (the RSA2048 G1 root from M1), origin connection limit 10, caching
+    disabled (checked with `wrangler hyperdrive get`). Origin limits total 30 with `dw-postgres` (20) against
+    max_connections 79. `packages/ingest/wrangler.jsonc` keeps its placeholder until Task 15, as planned.
+  - **R2 is not enabled on the account:** `wrangler r2 bucket create dw-raw` failed with code 10042 ("Please
+    enable R2 through the Cloudflare Dashboard"). `dw-raw` and its `stage/` 30-day rule wait for Daniel to enable
+    R2 in the dashboard. Nothing else in Task 5 depends on it.
