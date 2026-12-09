@@ -1070,3 +1070,9 @@ returns the uncached probe.
   PHX only). The Worker had already served the verification curls, so run 3's first samples may not have been
   cold. Still, its first live sample was the slowest of its series: 116 ms (15 + 101), TTFB 202. Its first cached
   sample was a cache miss: 84 ms, 76 of it the query.
+- **2026-12-09 16:45 UTC — Cost allocation tag active (Daniel's OK).** `aws ce update-cost-allocation-tags-status
+  --cost-allocation-tags-status TagKey=project,Status=Active` returned no errors, and `list-cost-allocation-tags`
+  now shows `project` as `Active`. The `democracy-watch-monthly` budget ($100) filters on
+  `user:project$democracy-watch`. It still shows $0.00 actual: Billing applies a newly active tag to cost data
+  within about 24 h, and only from activation onward. So the first day or so of RDS spend (since 12-08) won't
+  count against the budget unless a tag backfill is requested.
