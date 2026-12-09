@@ -48,6 +48,37 @@ describe('the kind registry', () => {
     expect(() => r.defineGroup({ name: 'bad', phases: [] })).toThrow(/at least one phase/);
   });
 
+  it('production: every kind names a defined group (or kindGroup) and one of its phases', () => {
+    expect(() => registry.validate()).not.toThrow();
+  });
+
+  it('validate() rejects a kind whose group or phase does not resolve', () => {
+    const r = new Registry({ stepKind: 'it.step', assertKind: 'it.assert' });
+    r.defineGroup({ name: 'it.congress', phases: [{ name: 'members' }, { name: 'votes' }, { name: 'assert' }] });
+    r.defineGroup({ name: 'fec-2924', kindGroup: 'it.fec', phases: [{ name: 'small' }] });
+    r.defineGroup({ name: 'fec-2926', kindGroup: 'it.fec', phases: [{ name: 'small' }] });
+    r.registerKind(handler('it.vote.house', 'it.congress', 'votes'));
+    r.registerKind(handler('it.fec.file', 'it.fec', 'small'));
+    expect(() => r.validate()).not.toThrow(); // the built-in '*' kinds and a kindGroup resolve
+
+    const typo = new Registry({ stepKind: 'it.step', assertKind: 'it.assert' });
+    typo.defineGroup({ name: 'it.congress', phases: [{ name: 'members' }, { name: 'votes' }] });
+    typo.registerKind(handler('it.vote.house', 'it.congress', 'vote'));
+    expect(() => typo.validate()).toThrow('kind it.vote.house: group it.congress has no phase vote (phases: members, votes)');
+
+    const orphan = new Registry({ stepKind: 'it.step', assertKind: 'it.assert' });
+    orphan.defineGroup({ name: 'fec-2924', kindGroup: 'it.fec', phases: [{ name: 'small' }] });
+    orphan.registerKind(handler('it.fec.file', 'fec-2924', 'small')); // the group's name, not its kindGroup
+    expect(() => orphan.validate()).toThrow('kind it.fec.file: no group runs kinds of group fec-2924');
+
+    // Every group sharing a kindGroup must declare the phase.
+    const uneven = new Registry({ stepKind: 'it.step', assertKind: 'it.assert' });
+    uneven.defineGroup({ name: 'fec-2924', kindGroup: 'it.fec', phases: [{ name: 'small' }, { name: 'loads' }] });
+    uneven.defineGroup({ name: 'fec-2926', kindGroup: 'it.fec', phases: [{ name: 'small' }] });
+    uneven.registerKind(handler('it.fec.part.load', 'it.fec', 'loads'));
+    expect(() => uneven.validate()).toThrow('kind it.fec.part.load: group fec-2926 has no phase loads (phases: small)');
+  });
+
   it('an unknown group names the known groups', () => {
     expect(() => registry.group('fec-2026')).toThrow(UnknownGroupError);
     expect(() => registry.group('fec-2026')).toThrow('unknown group "fec-2026"; known groups: congress');

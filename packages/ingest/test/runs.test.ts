@@ -9,9 +9,9 @@ import { runFinalizer } from '../src/finalizer';
 import { runLaneTick, type Deps, type KindHandler } from '../src/lanes';
 import { enqueuePhase, fetchIndex, runPlanner, storedBody } from '../src/planner';
 import { Registry, UnknownGroupError, type GroupDef } from '../src/registry';
-import { abandonStaleRuns, getRun, manifestKey, putManifest, startRun, type Run } from '../src/runs';
+import { abandonStaleRuns, failRun, getRun, manifestKey, putManifest, RunFailure, startRun, type Run } from '../src/runs';
 import voteMenu from './fixtures/www.senate.gov/legislative/LIS/roll_call_lists/vote_menu_119_2.xml?raw';
-import { connect, DB_TESTS, endClient, fixtureServer, itName, testDeps, withEnv } from './helpers';
+import { connect, DB_TESTS, endClient, fixtureServer, itName, recordingLogger, testDeps, withEnv } from './helpers';
 
 describe.skipIf(!DB_TESTS)('runs, phases, the planner and the finalizer against Postgres', () => {
   const kinds: string[] = [];
@@ -202,10 +202,126 @@ describe.skipIf(!DB_TESTS)('runs, phases, the planner and the finalizer against 
     const { rows: [{ run_id: runId }] } = await admin.query('SELECT run_id FROM ops.ingest_runs WHERE source_group = $1', [group]);
     expect((await runOf(runId)).config).toEqual({}); // not marked enqueued
 
-    // Without the retry the empty phase would pass as "every item succeeded" and the run would finish.
+    // An enqueue that started under 15 minutes ago (the wall limit) may still be running: not duplicated.
+    expect((await finalize(registry)).runs).toEqual([{ runId, group, phase: 'members', outcome: 'waiting' }]);
+    await admin.query(`UPDATE ops.ingest_runs SET started_at = NOW() - INTERVAL '14 minutes' WHERE run_id = $1`, [runId]);
+    expect((await finalize(registry)).runs).toEqual([{ runId, group, phase: 'members', outcome: 'waiting' }]);
+    expect(calls).toBe(1);
+    expect(await items(kind)).toEqual([]);
+
+    // Past that it can only have died. Without the retry the empty phase would pass as "every item succeeded".
+    await admin.query(`UPDATE ops.ingest_runs SET started_at = NOW() - INTERVAL '16 minutes' WHERE run_id = $1`, [runId]);
     expect((await finalize(registry)).runs).toEqual([{ runId, group, phase: 'members', outcome: 'waiting' }]);
     expect(await items(kind)).toEqual([{ natural_key: 'm1', status: 'pending', run_id: runId }]);
     expect(calls).toBe(2);
+  });
+
+  it('an advance records when the phase started; its failed enqueue is retried only after 15 minutes', async () => {
+    const group = newGroup();
+    const registry = newRegistry();
+    const kind = newKind('votes');
+    let calls = 0;
+    registry.defineGroup({
+      name: group,
+      phases: [
+        { name: 'members' },
+        {
+          name: 'votes',
+          enqueue: async (c, run) => {
+            if (++calls === 1) throw new Error('upstream down');
+            await arm(kind, ['v1'])(c, run);
+          },
+        },
+      ],
+    });
+    registry.registerKind(handler(kind, group, 'votes'));
+    const [{ runId }] = await runPlanner(admin, deps(), registry, { groups: [group] });
+    // The advance and its enqueue happen in the same pass, with no grace.
+    expect((await finalize(registry)).runs).toEqual([{ runId, group, phase: 'members', outcome: 'error' }]);
+    const run = await runOf(runId);
+    expect(run.phase).toBe('votes');
+    expect(Date.now() - new Date(run.config.phase_started_at as string).getTime()).toBeLessThan(60_000);
+    expect(calls).toBe(1);
+
+    // Another tick (or an overlapping finalizer) inside the window leaves it alone.
+    expect((await finalize(registry)).runs).toEqual([{ runId, group, phase: 'votes', outcome: 'waiting' }]);
+    expect(calls).toBe(1);
+    await admin.query(
+      `UPDATE ops.ingest_runs SET config = jsonb_set(config, '{phase_started_at}', to_jsonb(NOW() - INTERVAL '16 minutes'))
+        WHERE run_id = $1`,
+      [runId]
+    );
+    expect((await finalize(registry)).runs).toEqual([{ runId, group, phase: 'votes', outcome: 'waiting' }]);
+    expect(calls).toBe(2);
+    expect(await items(kind)).toEqual([{ natural_key: 'v1', status: 'pending', run_id: runId }]);
+  });
+
+  it('a run ended by someone else meanwhile is reported as gone, and its failure is not logged twice', async () => {
+    const plan = async (andThen: 'throw' | 'return') => {
+      const group = newGroup();
+      const registry = newRegistry();
+      registry.defineGroup({
+        name: group,
+        phases: [
+          { name: 'members' },
+          {
+            name: 'votes',
+            // Stands in for another finalizer (or the abandon) ending the run while this one enqueues.
+            enqueue: async (c, run) => {
+              await failRun(c, run.run_id, 'ended elsewhere');
+              if (andThen === 'throw') throw new RunFailure('would fail it again');
+            },
+          },
+        ],
+      });
+      const [{ runId }] = await runPlanner(admin, deps(), registry, { groups: [group] });
+      const log = recordingLogger();
+      const result = await finalize(registry, deps({ log }));
+      return { result, runId, group, log };
+    };
+    for (const andThen of ['throw', 'return'] as const) {
+      const { result, runId, group, log } = await plan(andThen);
+      expect(result.runs).toEqual([{ runId, group, phase: 'votes', outcome: 'gone' }]);
+      expect(await runOf(runId)).toMatchObject({ status: 'failed', error: 'ended elsewhere' });
+      expect(log.lines.filter((l) => l.event === 'ingest_run_failed')).toEqual([]);
+    }
+  });
+
+  it('a new run adopts the unfinished items of the group\'s failed and abandoned runs, but not their step or assert items', async () => {
+    const group = newGroup();
+    const registry = newRegistry();
+    const kind = newKind('files');
+    // A fixed version: the next run's enqueue finds them unchanged and doesn't re-arm them.
+    const armFixed = async (c: Client, run: Run) => {
+      await upsertWork(c, kind, ['f1', 'f2', 'f3'].map((k) => ({ naturalKey: k, version: 'v1' })), { runId: run.run_id, maxAttempts: 1 });
+    };
+    registry.defineGroup({ name: group, phases: [{ name: 'files', enqueue: armFixed }, { name: 'link', step: async () => {} }] });
+    registry.registerKind(handler(kind, group, 'files'));
+
+    // Run 1 is abandoned with f1 succeeded and f2, f3 pending; it also left a step item behind.
+    const [{ runId: first }] = await runPlanner(admin, deps(), registry, { groups: [group] });
+    await setStatus(kind, 'succeeded', ['f1']);
+    await upsertWork(admin, registry.stepKind, [{ naturalKey: `${first}/link`, version: first }], { runId: first, maxAttempts: 1 });
+    await admin.query(`UPDATE ops.ingest_runs SET started_at = NOW() - INTERVAL '8 days' WHERE run_id = $1`, [first]);
+    expect((await finalize(registry)).abandoned).toEqual([first]);
+
+    // Run 2 waits on f2 and f3 instead of finishing past them.
+    const [{ runId: second }] = await runPlanner(admin, deps(), registry, { groups: [group] });
+    expect(await items(kind)).toEqual([
+      { natural_key: 'f1', status: 'succeeded', run_id: first },
+      { natural_key: 'f2', status: 'pending', run_id: second },
+      { natural_key: 'f3', status: 'pending', run_id: second },
+    ]);
+    expect(await items(registry.stepKind)).toEqual([{ natural_key: `${first}/link`, status: 'pending', run_id: first }]);
+    expect((await finalize(registry)).runs).toEqual([{ runId: second, group, phase: 'files', outcome: 'waiting' }]);
+
+    // f3 goes dead: run 2 fails naming it. Run 3 adopts the poison item and names it again, until it is redriven.
+    await setStatus(kind, 'succeeded', ['f2']);
+    await setStatus(kind, 'dead', ['f3']);
+    expect((await finalize(registry)).runs).toEqual([{ runId: second, group, phase: 'files', outcome: 'failed' }]);
+    const [{ runId: third }] = await runPlanner(admin, deps(), registry, { groups: [group] });
+    expect((await finalize(registry)).runs).toEqual([{ runId: third, group, phase: 'files', outcome: 'failed' }]);
+    expect((await runOf(third)).error).toContain(`${kind} f3`);
   });
 
   it('a single-statement phase runs as one phase.step item keyed {run_id}/{phase}', async () => {

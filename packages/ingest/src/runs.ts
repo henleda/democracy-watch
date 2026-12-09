@@ -9,7 +9,8 @@ export interface Run {
   status: 'running' | 'succeeded' | 'failed' | 'abandoned';
   /**
    * Pinned at start (congresses, cycle, scope_sha …). The framework adds `enqueued_phase`: the phase whose enqueue
-   * step has completed, so a phase is never judged complete before its items exist.
+   * step has completed, so a phase is never judged complete before its items exist; and `phase_started_at`, when an
+   * advance entered the current phase (the first phase started at started_at).
    */
   config: Record<string, unknown>;
   error: string | null;
@@ -80,13 +81,42 @@ export async function runningRuns(c: Queryable, groups: string[]): Promise<Run[]
   );
 }
 
-/** Move a running run from phase `from` to `to`. False when it was no longer running in `from` (another finalizer). */
+/**
+ * Move a running run from phase `from` to `to`, recording config.phase_started_at. False when it was no longer
+ * running in `from` (another finalizer).
+ */
 export async function advancePhase(c: Queryable, runId: string, from: string, to: string): Promise<boolean> {
   const { rowCount } = await c.query(
-    `UPDATE ops.ingest_runs SET phase = $3 WHERE run_id = $1 AND status = 'running' AND phase = $2`,
+    `UPDATE ops.ingest_runs SET phase = $3, config = config || jsonb_build_object('phase_started_at', NOW())
+      WHERE run_id = $1 AND status = 'running' AND phase = $2`,
     [runId, from, to]
   );
   return (rowCount ?? 0) === 1;
+}
+
+/** When the run entered its current phase. */
+export function phaseStartedAt(run: Run): Date {
+  const at = run.config.phase_started_at;
+  return typeof at === 'string' ? new Date(at) : new Date(run.started_at);
+}
+
+/**
+ * Hand a new run the unfinished items (pending, claimed or dead) of its group's failed and abandoned runs, of the
+ * given kinds: the group's own item kinds, never the old runs' phase.step or assert.chunk items (those belong to the
+ * old run's phases and manifests). The new run then waits on them, or fails naming the dead ones, instead of
+ * passing them by because the next enqueue found their version unchanged and left the old run_id on them. Scoped
+ * by the old runs' source_group, so fec-2024 never adopts fec-2026's items. Idempotent.
+ */
+export async function adoptUnfinishedItems(c: Queryable, run: Run, kinds: string[]): Promise<number> {
+  if (kinds.length === 0) return 0;
+  const { rowCount } = await c.query(
+    `UPDATE ops.work_items SET run_id = $1, updated_at = NOW()
+      WHERE kind = ANY($3::text[]) AND status IN ('pending', 'claimed', 'dead')
+        AND run_id IN (SELECT run_id FROM ops.ingest_runs
+                        WHERE source_group = $2 AND status IN ('failed', 'abandoned'))`,
+    [run.run_id, run.source_group, kinds]
+  );
+  return rowCount ?? 0;
 }
 
 /** Record that `phase`'s enqueue step completed for the run (config.enqueued_phase). */
@@ -128,7 +158,7 @@ export interface AbandonOptions {
 
 /**
  * Runs still running after `maxAgeDays` are abandoned, freeing the group for a new run. Their work items persist:
- * the next run's enqueue steps arm what changed, and its assertions catch what is still missing.
+ * the next run adopts the unfinished ones (adoptUnfinishedItems) and its enqueue steps arm what changed.
  */
 export async function abandonStaleRuns(c: Queryable, options: AbandonOptions): Promise<string[]> {
   const days = options.maxAgeDays ?? 7;

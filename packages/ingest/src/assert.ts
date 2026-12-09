@@ -11,6 +11,13 @@ export const ASSERT_CHUNK_SIZE = 5_000;
 /** Missing keys listed per assertion. */
 export const MAX_MISSING_LISTED = 50;
 
+/**
+ * SQL: is the ops.count_assertions row aliased `a` complete? A key-set row is complete once every chunk has
+ * reported (until then it reads passed = false); a row without chunk bookkeeping always is.
+ */
+export const ASSERTION_COMPLETE_SQL =
+  "(a.detail->>'total_chunks' IS NULL OR jsonb_array_length(a.detail->'chunks') = (a.detail->>'total_chunks')::int)";
+
 /** Payload of an assert.chunk item. */
 export interface AssertChunkPayload {
   check: string;
@@ -82,13 +89,18 @@ export async function readManifestChunk(
  * The assert phase's enqueue step: for every manifest of the run and every check of its source, one assert.chunk
  * item per 5,000 keys (one for an empty manifest, which must still be judged) and the count_assertions row the
  * chunks fill in (passed = false until every chunk has reported). A manifest whose source has no check fails the
- * run: nothing is silently left unasserted.
+ * run, and so does a run with no manifest at all (unless its group declares `noManifests`): nothing is silently
+ * left unasserted.
  */
 export async function enqueueAssertChunks(c: Client, run: Run, registry: Registry): Promise<void> {
   const { rows: manifests } = await c.query<{ source: string; scope: string; expected_count: string }>(
     'SELECT source, scope, expected_count FROM ops.source_manifests WHERE run_id = $1 ORDER BY source, scope',
     [run.run_id]
   );
+  if (manifests.length === 0) {
+    if (registry.group(run.source_group).noManifests) return;
+    throw new RunFailure(`no manifests recorded for run ${run.run_id}; nothing to assert`);
+  }
   const items: UpsertWorkItem[] = [];
   const rows: { check: string; scope: string; expected: number; detail: KeySetDetail }[] = [];
   for (const m of manifests) {

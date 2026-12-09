@@ -201,6 +201,31 @@ describe.skipIf(!DB_TESTS)('key-set assertions against Postgres', () => {
     expect(await observe('2027-01-10T00:00:00Z', false)).toEqual({ passed: false, expected: '0', outcome: 'failed' });
   });
 
+  it('a run that reaches its assert phase with no manifest at all fails instead of passing with nothing asserted', async () => {
+    const plan = async (noManifests?: true) => {
+      const group = itName('group');
+      groups.push(group);
+      const registry = new Registry({ stepKind: newKind('step'), assertKind: newKind('assert') });
+      // 'list' forgets putManifest; a check is registered, so only the missing manifest can stop the run.
+      registry.defineGroup({ name: group, noManifests, phases: [{ name: 'list' }, { name: 'assert' }] });
+      registry.registerCheck({ name: 'keys', source: itName('source'), keyQuery: 'SELECT 1' });
+      const [{ runId }] = await runPlanner(admin, deps(), registry, { groups: [group] });
+      return { registry, runId, group };
+    };
+    const { registry, runId, group } = await plan();
+    expect((await runFinalizer(admin, deps(), registry, { reapKinds: kinds })).runs).toEqual([
+      { runId, group, phase: 'assert', outcome: 'failed' },
+    ]);
+    expect((await getRun(admin, runId))!.error).toBe(`no manifests recorded for run ${runId}; nothing to assert`);
+    expect(await assertion(runId)).toEqual([]);
+
+    // A group that declares it has no manifests opts out explicitly (no production group does).
+    const optOut = await plan(true);
+    expect((await runFinalizer(admin, deps(), optOut.registry, { reapKinds: kinds })).runs).toEqual([
+      { runId: optOut.runId, group: optOut.group, phase: 'done', outcome: 'finished' },
+    ]);
+  });
+
   it('a manifest whose source has no registered check fails the run at the assert phase', async () => {
     const group = itName('group');
     groups.push(group);

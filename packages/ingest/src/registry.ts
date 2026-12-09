@@ -44,6 +44,12 @@ export interface GroupDef {
   config?: (now: Date) => Record<string, unknown>;
   /** Sources (ops.source_files.source) whose rebuild index the finalizer writes when a run finishes. */
   sources?: string[];
+  /**
+   * The group stores no manifests, so its assert phase has nothing to check. Without this, a run that reaches the
+   * assert phase with no manifest fails (a forgotten putManifest must never read as a pass). No production group
+   * sets it.
+   */
+  noManifests?: true;
 }
 
 /** A key-set assertion over one manifest source (Architecture › Runs). */
@@ -124,6 +130,32 @@ export class Registry {
   registerCheck(check: AssertCheck): void {
     if (this.checks.has(check.name)) throw new Error(`check ${check.name} is already registered`);
     this.checks.set(check.name, check);
+  }
+
+  /**
+   * Throws for a kind whose {group, phase} doesn't resolve: no defined group runs kinds of its group (its name, or
+   * the kindGroup of fec-YYYY), or one of those groups has no such phase. Such a kind would never be counted in a
+   * phase, so the finalizer would advance past its pending items. The built-in '*' kinds are exempt. A test calls
+   * it on the production registry, so every task's registrations are checked in CI.
+   */
+  validate(): void {
+    const groups = [...this.groups.values()];
+    for (const h of this.handlers.values()) {
+      if (h.group === '*') continue;
+      const running = groups.filter((g) => (g.kindGroup ?? g.name) === h.group);
+      if (running.length === 0) throw new Error(`kind ${h.kind}: no group runs kinds of group ${h.group}`);
+      for (const g of running) {
+        if (!g.phases.some((p) => p.name === h.phase)) {
+          throw new Error(`kind ${h.kind}: group ${g.name} has no phase ${h.phase} (phases: ${g.phases.map((p) => p.name).join(', ')})`);
+        }
+      }
+    }
+  }
+
+  /** The registered item kinds of a group (by its kindGroup), the built-in '*' kinds excluded. */
+  groupKinds(group: string): string[] {
+    const kindGroup = this.group(group).kindGroup ?? group;
+    return [...this.handlers.values()].filter((h) => h.group === kindGroup).map((h) => h.kind);
   }
 
   groupNames(): string[] {
@@ -223,8 +255,9 @@ function phaseStepHandler(registry: Registry): KindHandler {
 }
 
 /**
- * The production registry. Tasks 11–13 add the congress kinds and enqueue steps (and their sources); Tasks 20–22
- * define the fec-2024 and fec-2026 groups, Task 24 geo.
+ * The production registry. Tasks 11–13 add the congress kinds and enqueue steps (and their sources and checks);
+ * Tasks 20–22 define the fec-2024 and fec-2026 groups, Task 24 geo. Until Tasks 11–13 land, a congress run stores
+ * no manifest and so fails at its assert phase, which is the honest result. registry.test.ts runs validate() on it.
  */
 export const registry = new Registry();
 

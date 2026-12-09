@@ -4,14 +4,20 @@ import type { Deps } from './lanes';
 import { describeError } from './log';
 import { enqueuePhase } from './planner';
 import { ASSERT_PHASE, DONE_PHASE, type Registry } from './registry';
-import { abandonStaleRuns, advancePhase, failRun, finishRun, getRun, RunFailure, runningRuns, type Run } from './runs';
+import { abandonStaleRuns, advancePhase, failRun, finishRun, getRun, phaseStartedAt, RunFailure, runningRuns, type Run } from './runs';
 
 /** Dead items or failed assertions named in a failed run's error. */
 const MAX_LISTED = 50;
 /** ops.fetch_log keeps this many days. */
 const FETCH_LOG_DAYS = 30;
+/**
+ * An unrecorded enqueue younger than this may still be running in the planner or another finalizer (the 15-minute
+ * wall limit bounds every invocation), so it isn't started a second time; an older one can only have died.
+ */
+export const ENQUEUE_GRACE_MS = 15 * 60_000;
 
-export type RunOutcome = 'waiting' | 'finished' | 'failed' | 'error';
+/** `gone`: someone else (another finalizer, the abandon, an enqueue step) ended the run meanwhile. */
+export type RunOutcome = 'waiting' | 'finished' | 'failed' | 'gone' | 'error';
 
 export interface FinalizerResult {
   abandoned: string[];
@@ -72,30 +78,33 @@ async function finalizeRun(
   // Each pass either waits, ends the run, or moves to the next phase: bounded by the phase count.
   for (let pass = 0; pass <= group.phases.length; pass++) {
     if (run.config.enqueued_phase !== run.phase) {
+      // On the first pass the enqueue was started elsewhere (the planner, or a finalizer that advanced the run);
+      // if that was recent it may still be running, and a second one would repeat its upstream index requests.
+      // After an advance in this pass, enqueue at once.
+      if (pass === 0 && deps.now().getTime() - phaseStartedAt(run).getTime() < ENQUEUE_GRACE_MS) {
+        return { phase: run.phase, outcome: 'waiting' };
+      }
       try {
         await enqueuePhase(c, run, { deps, registry });
       } catch (error) {
         if (!(error instanceof RunFailure)) throw error;
-        await fail(c, deps, run, error.message);
-        return { phase: run.phase, outcome: 'failed' };
+        return { phase: run.phase, outcome: await fail(c, deps, run, error.message) };
       }
       run = (await getRun(c, run.run_id))!;
-      if (run.status !== 'running') return { phase: run.phase, outcome: 'waiting' };
+      if (run.status !== 'running') return { phase: run.phase, outcome: 'gone' };
     }
 
     const status = await phaseStatus(c, run, registry);
     if (status.dead.length > 0) {
       const more = status.deadCount > status.dead.length ? ` (and ${status.deadCount - status.dead.length} more)` : '';
-      await fail(c, deps, run, `dead items in phase ${run.phase}: ${status.dead.join(', ')}${more}`);
-      return { phase: run.phase, outcome: 'failed' };
+      return { phase: run.phase, outcome: await fail(c, deps, run, `dead items in phase ${run.phase}: ${status.dead.join(', ')}${more}`) };
     }
     if (status.open > 0) return { phase: run.phase, outcome: 'waiting' };
 
     if (run.phase === ASSERT_PHASE) {
       const failed = await failedAssertions(c, run.run_id);
       if (failed.length > 0) {
-        await fail(c, deps, run, `assertions failed: ${failed.join('; ')}`);
-        return { phase: run.phase, outcome: 'failed' };
+        return { phase: run.phase, outcome: await fail(c, deps, run, `assertions failed: ${failed.join('; ')}`) };
       }
     }
 
@@ -107,7 +116,7 @@ async function finalizeRun(
         // Written before the run is marked finished: if finishing fails, the next tick writes it again.
         for (const source of group.sources ?? []) await writeRebuildIndex(c, deps, source, run.run_id);
       }
-      await finishRun(c, run.run_id);
+      if (!(await finishRun(c, run.run_id))) return { phase: run.phase, outcome: 'gone' };
       deps.log.info('ingest_run_finished', { runId: run.run_id, group: run.source_group });
       return { phase: DONE_PHASE, outcome: 'finished' };
     }
@@ -120,9 +129,11 @@ async function finalizeRun(
   return { phase: run.phase, outcome: 'waiting' };
 }
 
-async function fail(c: Client, deps: Deps, run: Run, reason: string): Promise<void> {
-  await failRun(c, run.run_id, reason);
+/** Fail the run and log it; 'gone' (nothing logged) when it was no longer running. */
+async function fail(c: Client, deps: Deps, run: Run, reason: string): Promise<'failed' | 'gone'> {
+  if (!(await failRun(c, run.run_id, reason))) return 'gone';
   deps.log.error('ingest_run_failed', { runId: run.run_id, group: run.source_group, phase: run.phase });
+  return 'failed';
 }
 
 /** The run's items in its current phase: its kinds' items armed by the run, plus the phase.step item. */

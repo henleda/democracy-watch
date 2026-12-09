@@ -131,6 +131,14 @@ describe.skipIf(!DB_TESTS)('IngestAdmin against Postgres', () => {
        VALUES ($1, 'keys', 'a', 10, 9, false), ($1, 'keys', 'b', 5, 5, true)`,
       [latest.run_id]
     );
+    // Key-set rows: one with every chunk in and a key missing (a failure), one still waiting for 2 of 3 chunks.
+    const keySet = (chunks: number[], missing: string[]) =>
+      JSON.stringify({ missing, missing_count: missing.length, chunks, total_chunks: 3, empty_ok: false });
+    await admin.query(
+      `INSERT INTO ops.count_assertions (run_id, check_name, scope, expected, actual, passed, detail)
+       VALUES ($1, 'keys', 'c', 12345, 12344, false, $2::jsonb), ($1, 'keys', 'd', 12345, 5000, false, $3::jsonb)`,
+      [latest.run_id, keySet([0, 1, 2], ['x']), keySet([0], [])]
+    );
 
     const output = await trigger({ op: 'stats', kind });
     expect(output.queue).toEqual([expect.objectContaining({ kind, pending: 0, dead: 1 })]);
@@ -139,8 +147,14 @@ describe.skipIf(!DB_TESTS)('IngestAdmin against Postgres', () => {
       expect.objectContaining({ run_id: latest.run_id, status: 'failed', phase: 'assert' }),
     ]);
     const failed = output.failedAssertions as Array<Record<string, unknown>>;
+    // A row still waiting for chunks is not a failure; it is listed apart.
     expect(failed.filter((a) => a.source_group === group)).toEqual([
       expect.objectContaining({ run_id: latest.run_id, check_name: 'keys', scope: 'a', expected: '10', actual: '9' }),
+      expect.objectContaining({ run_id: latest.run_id, check_name: 'keys', scope: 'c', expected: '12345', actual: '12344' }),
+    ]);
+    const inProgress = output.assertionsInProgress as Array<Record<string, unknown>>;
+    expect(inProgress.filter((a) => a.source_group === group)).toEqual([
+      { source_group: group, run_id: latest.run_id, check_name: 'keys', scope: 'd', chunks_done: 1, total_chunks: 3 },
     ]);
   });
 
@@ -185,9 +199,18 @@ describe.skipIf(!DB_TESTS)('IngestAdmin against Postgres', () => {
     const output = await trigger({ op: 'assertions', group });
     expect(output.run).toMatchObject({ run_id: finished.run_id, status: 'succeeded' });
     expect(output.assertions).toEqual([
-      expect.objectContaining({ check_name: 'count', scope: 'house/901/1', passed: false, detail: { missing: ['x'] } }),
-      expect.objectContaining({ check_name: 'keys', scope: 'house/901/1', passed: true }),
+      expect.objectContaining({ check_name: 'count', scope: 'house/901/1', passed: false, complete: true, detail: { missing: ['x'] } }),
+      expect.objectContaining({ check_name: 'keys', scope: 'house/901/1', passed: true, complete: true }),
     ]);
+    // A run that ended mid-assert (a dead chunk, abandoned) shows which rows never got every chunk.
+    await admin.query(
+      `INSERT INTO ops.count_assertions (run_id, check_name, scope, expected, actual, passed, detail)
+       VALUES ($1, 'keys', 'house/901/2', 9000, 5000, false, '{"missing":[],"missing_count":0,"chunks":[0],"total_chunks":2,"empty_ok":false}')`,
+      [finished.run_id]
+    );
+    expect((await trigger({ op: 'assertions', group })).assertions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ check_name: 'keys', scope: 'house/901/2', passed: false, complete: false }),
+    ]));
   });
 
   it('analyze as dw_app fails loudly when ANALYZE would only warn and skip (no MAINTAIN privilege)', async () => {

@@ -27,8 +27,19 @@ describe.skipIf(!DB_TESTS)('the lane loop against Postgres', () => {
     );
     return pool;
   };
-  const enqueue = async (kind: string, n: number) =>
-    enqueueMany(admin, kind, Array.from({ length: n }, (_, i) => ({ naturalKey: `k${String(i + 1).padStart(3, '0')}` })));
+  /**
+   * Items k001…kNNN. enqueueMany gives every row the same NOW(), so their priority, run_after and created_at all tie
+   * and the claim order (and so each batch's members) would be up to the plan. Distinct created_at in key order
+   * make the claim's ORDER BY decide: batches are k001-k002, k003-k004, …
+   */
+  const enqueue = async (kind: string, n: number) => {
+    await enqueueMany(admin, kind, Array.from({ length: n }, (_, i) => ({ naturalKey: `k${String(i + 1).padStart(3, '0')}` })));
+    await admin.query(
+      `UPDATE ops.work_items SET created_at = created_at + substring(natural_key FROM 2)::int * INTERVAL '1 millisecond'
+        WHERE kind = $1`,
+      [kind]
+    );
+  };
   const statuses = async (kind: string) =>
     (
       await admin.query<{ status: string; n: number }>(

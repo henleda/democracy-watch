@@ -6,6 +6,7 @@ import {
 } from '@democracy-watch/shared/ledger';
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import type { Client } from 'pg';
+import { ASSERTION_COMPLETE_SQL } from './assert';
 import { inTransaction, withClient } from './db';
 import { cronDeps } from './lanes';
 import { createLogger } from './log';
@@ -87,23 +88,34 @@ function optionalString(payload: AdminPayload, field: string): string | undefine
   return payload[field] === undefined ? undefined : stringField(payload, field);
 }
 
-/** Queue health per kind, the latest run of each group, and the failed assertions of those runs. */
+/**
+ * Queue health per kind, the latest run of each group, the failed assertions of those runs, and their assertions
+ * still waiting for chunks (which read passed = false until complete, so they are listed apart, not as failures).
+ */
 registerAdminOp('stats', async (c, payload) => {
   const queue = await getQueueStats(c, optionalString(payload, 'kind'));
   const { rows: runs } = await c.query(
     `SELECT DISTINCT ON (source_group) run_id, source_group, phase, status, error, started_at, finished_at
        FROM ops.ingest_runs ORDER BY source_group, started_at DESC`
   );
+  const latestRuns = `(SELECT DISTINCT ON (source_group) run_id, source_group FROM ops.ingest_runs
+                        ORDER BY source_group, started_at DESC) r`;
   const { rows: failedAssertions } = await c.query(
     `SELECT r.source_group, a.run_id, a.check_name, a.scope, a.expected, a.actual, a.detail
-       FROM ops.count_assertions a
-       JOIN (SELECT DISTINCT ON (source_group) run_id, source_group FROM ops.ingest_runs
-              ORDER BY source_group, started_at DESC) r USING (run_id)
-      WHERE NOT a.passed
+       FROM ops.count_assertions a JOIN ${latestRuns} USING (run_id)
+      WHERE NOT a.passed AND ${ASSERTION_COMPLETE_SQL}
       ORDER BY r.source_group, a.check_name, a.scope
       LIMIT 200`
   );
-  return { queue, runs, failedAssertions };
+  const { rows: assertionsInProgress } = await c.query(
+    `SELECT r.source_group, a.run_id, a.check_name, a.scope,
+            jsonb_array_length(a.detail->'chunks') AS chunks_done, (a.detail->>'total_chunks')::int AS total_chunks
+       FROM ops.count_assertions a JOIN ${latestRuns} USING (run_id)
+      WHERE NOT ${ASSERTION_COMPLETE_SQL}
+      ORDER BY r.source_group, a.check_name, a.scope
+      LIMIT 200`
+  );
+  return { queue, runs, failedAssertions, assertionsInProgress };
 });
 
 /** The 100 most recent dead items, optionally of one kind. */
@@ -189,7 +201,10 @@ registerAdminOp('replan', async (c, payload, { env, log }) => {
   return result;
 });
 
-/** Read-only: every count assertion of the group's latest finished run. */
+/**
+ * Read-only: every count assertion of the group's latest finished run. `complete` is false for a row that never got
+ * every chunk (the run ended mid-assert: a dead chunk, or abandoned).
+ */
 registerAdminOp('assertions', async (c, payload) => {
   const group = stringField(payload, 'group');
   const { rows: runs } = await c.query<{ run_id: string }>(
@@ -201,7 +216,8 @@ registerAdminOp('assertions', async (c, payload) => {
   const run = runs[0] ?? null;
   if (!run) return { group, run: null, assertions: [] };
   const { rows: assertions } = await c.query(
-    `SELECT check_name, scope, expected, actual, passed, detail, created_at FROM ops.count_assertions
+    `SELECT check_name, scope, expected, actual, passed, ${ASSERTION_COMPLETE_SQL} AS complete, detail, created_at
+       FROM ops.count_assertions a
       WHERE run_id = $1 ORDER BY check_name, scope`,
     [run.run_id]
   );

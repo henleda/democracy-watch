@@ -7,17 +7,23 @@ import { fetchSource, type FetchSourceRequest } from '../fetch';
 import type { Deps } from '../lanes';
 import { describeError } from '../log';
 import { ASSERT_PHASE, type PhaseContext, type Registry } from '../registry';
-import { failRun, markEnqueued, RunFailure, startRun, type Run } from '../runs';
+import { adoptUnfinishedItems, failRun, markEnqueued, RunFailure, startRun, type Run } from '../runs';
 
 /**
- * Arm the items of the run's current phase: the phase's enqueue step, its phase.step item (keyed
- * `{run_id}/{phase}`) and, for the assert phase, the assertion chunks; then record the phase as enqueued, so the
- * finalizer never judges a phase complete before its items exist. Idempotent: a repeat in the same run arms
- * nothing new. Run it outside any transaction (an enqueue step may fetch an index).
+ * Arm the items of the run's current phase: in the first phase, adopt the unfinished items of the group's failed and
+ * abandoned runs; then the phase's enqueue step, its phase.step item (keyed `{run_id}/{phase}`) and, for the assert
+ * phase, the assertion chunks; then record the phase as enqueued, so the finalizer never judges a phase complete
+ * before its items exist. Idempotent: a repeat in the same run arms nothing new. Run it outside any transaction
+ * (an enqueue step may fetch an index).
  */
 export async function enqueuePhase(c: Client, run: Run, ctx: PhaseContext): Promise<void> {
-  const { registry } = ctx;
+  const { registry, deps } = ctx;
+  const group = registry.group(run.source_group);
   const phase = registry.phase(run.source_group, run.phase);
+  if (phase.name === group.phases[0].name) {
+    const adopted = await adoptUnfinishedItems(c, run, registry.groupKinds(group.name));
+    if (adopted > 0) deps.log.info('ingest_run_adopted_items', { runId: run.run_id, group: group.name, items: adopted });
+  }
   await phase.enqueue?.(c, run, ctx);
   if (phase.step) {
     await upsertWork(
