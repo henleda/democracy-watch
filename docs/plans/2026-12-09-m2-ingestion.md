@@ -1966,3 +1966,60 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     `EnqueueManyItem`, `EnqueueManyOptions`, `UpsertWorkOptions`, `BackoffOptions`, `AcquireLaneOptions`. Whole
     repo on a scratch DB set up like CI: exit 0, 16/16 turbo tasks, shared 167 (offline 153 + 14 skipped),
     database 8, the rest unchanged.
+- **2026-12-09 (20:50–21:20 UTC): Task 9 done locally, not pushed.** Commits 5d1a9df (ledger: `reapExpiredLeases`
+  takes an optional `kinds` filter, `errorClass` exported), b5cc93e (`packages/ingest`), and this entry. Nothing
+  was deployed and no cloud resource was created or changed: the Hyperdrive id in `wrangler.jsonc` is a placeholder
+  of 32 zeros marked "replaced in Task 15"; R2 `dw-raw` and the `ingest-admin` Workflow exist only in Miniflare.
+  Verified on `dw-pg-test` in a scratch database (`dw_t9_ingest`, set up as CI does: `dw_admin` owner, extensions,
+  migrations 001–017, seed, app-role with the CI `dw_app` password), dropped afterwards with the `dw_admin`/`dw_app`
+  roles (absent before); `democracy_watch` was not used and its ACL stayed `{=Tc/dw,dw=CTc/dw}`:
+  - **Tests:** ingest 50 in workerd (32 offline, 18 against Postgres as `dw_app`): fetch 22, archive 6, lanes 8,
+    admin 10, index 4. Offline (no `_INGEST` variable, no `CI`) 32 run and 18 skip with a warning; with `CI=true` and
+    the variable unset, vitest refuses to start. turbo.json's test `env` already lists the variable and `CI`, so no
+    CI or turbo change was needed: under turbo's strict env all 50 ran. Shared goes from 167 to 169 (offline 154 + 15
+    skipped). After the runs no `it.*` item, lane pool, bucket, source file, fetch-log row or run remains,
+    `ops.raw_objects` is empty, and no `prod` lane is held.
+  - **Each test fails against the defect it guards.** The reap filter's unit and integration tests failed before
+    the filter existed. The ingest tests were written alongside the code, so they were proven by mutation instead:
+    29 scripted mutations (each restored after its run), each caught by the test named for it: the House check accepting the 65-byte body; no `cache: 'no-store'`; a per-attempt
+    timeout under 30 s; no 503 penalty; 304 not handled; Senate 301 not `missing`; no `INGEST_OFFLINE` check; one
+    token per call instead of per attempt; `fetch_log` written only for the final attempt; a 404 retried; an R2 put
+    despite a head hit; `unchanged` ignoring `parser_version`; the offline R2 guard off; `readArchived` not
+    registering `ops.raw_objects`; no fail of unresolved items (3 tests); `lanes` unbounded; the tick ignoring pause;
+    a mixed-kind claim; the fault never firing; exclusive not ending the invocation; late starts allowed; the wall
+    time ignored; the lane not released; reparse without `force`; analyze without `SET LOCAL statement_timeout`;
+    analyze ignoring ANALYZE's warning; `assertions` reading an unfinished run; `stats` listing passed assertions;
+    `scheduled()` ignoring pause.
+  - **Behaviour checked, not assumed:** six ticks connected first and then run at once against a pool of five
+    lanes with `LANES` 4 took exactly lanes 1–4, ran 4 handlers concurrently and drained 41 items (not a multiple of
+    the batch of 2); the other two returned after exactly one query. `INGEST_FAULT_AFTER=2` over 5 items in batches
+    of 2 left k003–k004 with no parent and no child rows, pending at attempt 1, and logged one
+    `ingest_fault_injected` with lane, kind and batch 2. The forced reparse made zero upstream requests and moved
+    the row's write time, while the same bytes unforced were skipped (rule 2). As `dw_app`, `ANALYZE ops.work_items`
+    only warns `permission denied to analyze "work_items", skipping it`; the op turns that into a failure. A thrown
+    `NonRetryableError` outside a step surfaces only as "terminated … NonRetryableError", so an unknown op throws a
+    plain error, whose message (naming the known ops) is the instance's error. `wrangler types --strict-vars=false
+    --check` is up to date (exporting `IngestAdmin` typed `ADMIN_WF` with its payload; caught before commit).
+  - **Fixtures** (captured 2026-12-09 with the project UA): Clerk 2025 `roll010.xml` (94,620 B, CRLF) and
+    `roll999.xml` (HTTP 200, `application/xml`, 65 B); Senate 119/2 `vote_119_2_00001.xml` (28,742 B) and
+    `vote_119_2_09999.xml` (the 301's 275-byte body; Location `…/legislative/roll-call-vote-not-available.htm`).
+  - **Deviations:** (1) `fetchSource(deps, c, req)` and `archiveBytes(deps, c, req)` take the invocation's client
+    as a second argument (`Deps` has no database handle). (2) `fetchSource` runs its own retry loop with
+    `fetchWithRetry`'s defaults (4 attempts, 500 ms base, 60 s cap, 240 s total) and its exported `backoffMs`,
+    `retryAfterMs` and `HttpError`, rather than calling it: per-attempt `fetch_log` rows, content-check retries, the
+    304/301 outcomes and the 503 penalty don't fit its ok-or-throw contract. The 30 s per-attempt timeout is a
+    floor. (3) `Deps` gains `faultPoint()`, the `INGEST_FAULT_AFTER` hook a handler calls between its parent upserts
+    and child writes; the Nth call of an invocation throws. (4) The loop claims one kind at a time in priority order
+    (an idle lane costs acquire, reap, one claim per kind, release). (5) After every batch, not only after a throw,
+    items the handler left claimed are failed (`UnresolvedItemError`). (6) `reparse` takes `{kind, source}` until
+    Task 10's registry can map a kind to its source; it matches `ops.source_files` by natural key (so handlers must
+    key source files by the item's natural key), and merges `{force, sha256}` into the payload instead of replacing
+    it. (7) `analyze` fails on ANALYZE's warning; its success path needs `MAINTAIN` (Task 18), so a unit test checks
+    the statement sequence. (8) The JSON check parses up to 8 MiB and above that checks the outer bracket pair (the
+    13.5 MB historical file in a 128 MB isolate); the Senate check also retries a 200 that isn't XML (a challenge
+    page). (9) The `types` script is `wrangler types --strict-vars=false`, so vars are `string` and tests can
+    override them; CI doesn't run `--check` (as for edge-health). (10) `describeError`'s label is `errorKind`: as
+    `kind` it overwrote the work-item kind in lane logs (found by a test). (11) The finalizer and planner crons log
+    `ingest_cron_not_implemented` and the lane tick has no handlers until Task 10; `updateSourceFile` and
+    `readArchived` were added in `archive.ts` for the data transaction and forced items. (12) Two code commits
+    instead of one per test group.
