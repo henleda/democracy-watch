@@ -1060,6 +1060,10 @@ Tests at 2027-01-02, 2027-01-03, 2027-01-04 and 2027-02-16 (`congressOn` → 119
 `{run_id}/{phase}`. The lane loop and the planner take the registry as a parameter, so tests register `it.<uuid>`
 kinds and groups.
 
+**`IngestAdmin replan {group}`:** register it here with `registerAdminOp('replan', …)` (Task 9 left it
+unregistered): it runs the planner for one group now. Task 15 starts M2a with `replan congress`. Test: an unknown
+group fails with the known groups in the error.
+
 **`runs.ts`:** `startRun(c, group, phase, config)` (catches the unique violation → returns the existing running
 run), `advancePhase`, `failRun(reason)`, `finishRun`, `abandonStaleRuns` (running > 7 days → abandoned; its
 items persist and the next run re-plans them). `putManifest(c, deps, {runId, source, scope, keys})` sorts the
@@ -1126,7 +1130,9 @@ recorded vote, one quorum call, one with 432 rows, a vote on an amendment, the 6
 probe upward from the
 highest roll already loaded: `Range: bytes=0-255` GETs looking for `<rollcall-vote`, doubling the step until a
 miss, then binary search; **confirm the end twice** (N exists, N+1 and N+2 don't). Cross-check with
-`GET https://api.congress.gov/v3/house-vote/{c}/{s}?limit=1&api_key=…` (`pagination.count`): **if the API
+`GET https://api.congress.gov/v3/house-vote/{c}/{s}?limit=1&api_key=…` (`pagination.count`; send the key as the
+`X-Api-Key` header through `fetchSource`'s `headers` where the API accepts it; a key left in the query string is
+redacted from `ops.fetch_log`, R2 metadata and errors): **if the API
 count exceeds N, fail the run** (the probe stopped early); if it is smaller, warn (the API's 118th coverage is
 unverified). Manifest: keys `house/{c}/{s}/1..N`. A session with no rolls follows `emptyIsOk(c, s, today)`.
 
@@ -1211,7 +1217,8 @@ file, labelled as such), an en-bloc entry in a menu.
   `If-Modified-Since`). Manifest = its vote numbers; on a 304 they come from the stored body. A 301 on the menu
   follows `emptyIsOk(c, s, today)`.
   `vote_date` in the menu has no year: take it from `congress_year`.
-- **Item** (kind `vote.senate`, key `senate/{c}/{s}/{n}`): fetch with `redirect: 'manual'`; a 301 for a listed
+- **Item** (kind `vote.senate`, key `senate/{c}/{s}/{n}`): fetch with `redirect: 'manual'` (`checks.senate`
+  makes it fetchSource's default and refuses an explicit `'follow'`, Task 9); a 301 for a listed
   vote is transient (`fail`); members by `lis_member_id`; party from `<party>`; positions include `Guilty` and
   `Not Guilty`; `majority_requirement` from the XML; same transaction shape and unmatched-member rule as the
   House (pre-check and defer by `lis_member_id`; ids read by natural key; unlisted members pruned).
@@ -1561,7 +1568,9 @@ real file, re-zipped with the same layout; the real IE CSV head).
   content `failPermanent` the item, listing up to 50 keys, until a per-file rule is added. `pas2` goes to
   `fec_pas2` the same way.
 - **Assertion:** rows = distinct keys in the verified stream, with zero rejected lines.
-- **Leadership PACs** (kind `fec.lpac.page`, bucket `fec.gov`): `GET https://api.open.fec.gov/v1/committees/?designation=D&cycle={yyyy}&per_page=100&page={n}&api_key=…`;
+- **Leadership PACs** (kind `fec.lpac.page`, bucket `fec.gov`): `GET https://api.open.fec.gov/v1/committees/?designation=D&cycle={yyyy}&per_page=100&page={n}`
+  with the key in the `X-Api-Key` header (`fetchSource`'s `headers`; api.data.gov, which fronts OpenFEC, documents
+  the header; confirm it in the first live call, and fall back to `api_key=…`, which fetchSource redacts);
   page 1 enqueues the rest from `pagination.pages`. Items use version = `run_id`, so every run re-fetches every
   page. Write `(cmte_id, sponsor_cand_id)` for each `sponsor_candidate_ids` entry with the run's `run_id`. The
   `scope` phase step begins by asserting that the distinct `cmte_id`s written for (cycle, run_id) equal `pagination.count` as
@@ -1596,7 +1605,9 @@ real file, re-zipped with the same layout; the real IE CSV head).
   `scope_sha` = sha256 of the sorted `cmte_id`s joined by `\n`. Insert `fec_scope_sets` and
   `fec_committee_scope` (idempotent on the primary key), and write the list to `manifest/fec/{cycle}/scope/{sha}.txt` (never expires; the rebuild filters with it).
   **Shrink guard:** if the new scope drops more than 1% of the committees in the cycle's previously pinned scope,
-  fail the run with the dropped list; `fec-reload {cycle, allowShrink: true}` overrides.
+  fail the run with the dropped list; `fec-reload {cycle, allowShrink: true}` overrides. Register that op here
+  with `registerAdminOp('fec-reload', …)` (Task 9 left it unregistered); test that the shrink guard fails a run
+  without `allowShrink` and passes with it.
   **Sanity check, recorded in Results:** for 2026 the set should be close to Q8's 6,863 committees (S5), 3,392
   of them with 2026 rows.
 
@@ -1747,7 +1758,8 @@ This is the M2 backup proof (decision 4). The index files it reads have been wri
 since Task 15 (Task 10's finalizer), so production already holds them. **[Daniel]** because the drill reads and
 writes production `dw-raw` over a read-write remote binding (writes only under `rebuild-drill/`).
 
-1. **`rebuild` op:** an `IngestAdmin` op that reads `index/{source}/latest` for the requested sources, opens the
+1. **`rebuild` op:** an `IngestAdmin` op (registered with `registerAdminOp('rebuild', …)`; Task 9 left it
+   unregistered) that reads `index/{source}/latest` for the requested sources, opens the
    run-scoped index it points to, and `upsertWork`s one item per key with payload `{force: true, sha256 |
    raw_r2_key}`. A fresh database has no `ops.source_files`, so the payload carries what the handler needs. For
    FEC members the op upserts `finance.fec_indiv_members` from the index line (`crc32`, `csize`, `usize`,
@@ -2023,3 +2035,25 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     `ingest_cron_not_implemented` and the lane tick has no handlers until Task 10; `updateSourceFile` and
     `readArchived` were added in `archive.ts` for the data transaction and forced items. (12) Two code commits
     instead of one per test group.
+    (13) `IngestAdmin` registers `stats`, `dead`, `redrive`, `reparse`, `analyze` and `assertions` only; `replan`,
+    `fec-reload` and `rebuild` are **not registered yet** (they need Task 10's planner, Task 20's scope and Task
+    25's index reader). `registerAdminOp` lets those tasks add them, and Tasks 10, 20 and 25 now say so.
+  - **Review fix pass** (2026-12-09 21:00–21:25 UTC, commit 113c5c2 and this note; not pushed). Each fix's test was seen failing first
+    (10 ingest tests and 1 shared test red, for the reason named), then green:
+    (a) **API keys never reach storage.** `redactUrl` is exported from `@democracy-watch/shared/ledger`.
+    `fetchSource` writes the redacted URL to `ops.fetch_log.url`, and `ContentCheckError` (`.url` and message) and
+    `OfflineError` quote it, so `fail()` can't copy a key into `last_error`; `archiveBytes` stores it in
+    `ops.raw_objects.url` and the R2 object's `url` metadata. Tests use `?api_key=SUPERSECRETVALUE`: the request
+    still carries it, and no fetch_log param, error, log line or raw-object param does (4 unit, 1 real-Postgres).
+    `FetchSourceRequest` gains `headers` (for OpenFEC's `X-Api-Key`, now what Task 20 uses); they never replace
+    the User-Agent and are never stored. (b) An `exclusive` handler claims exactly one item whatever its `batch`
+    (batch 3 over 3 items: one claimed, two pending). (c) `checks.senate` carries `redirect: 'manual'`, which
+    `fetchSource` uses by default and refuses to override with `'follow'` (a `TypeError` before any request or
+    query), so a Senate handler that omits the option still sees its 301 as `missing`. (d) Beyond the review:
+    with `INGEST_OFFLINE` set, `RAW.delete` outside `rebuild-drill/` throws too (one key or any key of a list), as
+    Task 25 step 2 says Task 9 proves. Not changed: the ingest tests written before this pass were proven by
+    mutation, not red first (disclosed above). Whole repo with `CI=true` on a scratch DB set up like CI
+    (`dw_t9_fix`, dropped afterwards with the `dw_admin`/`dw_app` roles; `democracy_watch`'s ACL stayed
+    `{=Tc/dw,dw=CTc/dw}`): exit 0, 17/17 turbo tasks; ingest 59 (offline 39 + 20 skipped), shared 170, the rest
+    unchanged; `wrangler types --check` up to date; no `it.*` rows, fetch-log, raw-object, source-file or run rows
+    left, no `prod` lane held.
