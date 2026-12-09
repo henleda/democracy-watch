@@ -1,0 +1,1831 @@
+# M2: Ingestion on Workers Implementation Plan
+
+> **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
+
+**Goal:** Load the full public record that M4 needs into RDS from a Cloudflare Worker, and keep it fresh nightly:
+members, bills, House and Senate roll calls, and FEC campaign finance. Every row must be traceable to an archived
+raw file and every load proven complete by row-count assertions.
+
+**Architecture:** One background Worker, `democracy-watch-ingest`, with no public route. It drains the existing
+Postgres work queue (`ops.work_items`, migration 014) in four cron-driven "lanes". It rate-limits every upstream
+host with the existing Postgres token buckets, archives every raw file to R2 before parsing, and writes with
+set-based `UNNEST` upserts through a new **uncached** Hyperdrive config. FEC itemized receipts stream from the
+bulk zip's `by_date` members, are filtered to the committees in scope, and are reconciled per member. There are
+no Cloudflare Queues, no Durable Objects and no Container on the default path.
+
+**Tech stack:** Wrangler 4, `@cloudflare/vitest-plugin` (workerd tests), TypeScript, `pg` ≥ 8.23.1 through
+Hyperdrive, R2, Cron Triggers, one small Workflow for admin commands, `fast-xml-parser` 5, RDS PostgreSQL 17,
+GitHub Actions with the `pgvector/pgvector:pg17` service container.
+
+**Source documents:** the research behind this plan, gathered 2026-12-09, is summarized in **Ground truth** below.
+Read the M0/M1 plan (`docs/plans/2026-11-04-cloudflare-aws-m0-m1.md`) first: its Results log describes the
+infrastructure this plan builds on, and `packages/edge-health` is the template for a Worker on Hyperdrive.
+
+---
+
+## Decided 2026-12-09 (Daniel)
+
+1. **Upgrade to Workers Paid ($5/month).** The account is on Workers Free today (its only subscription is a Pro
+   zone plan). Free allows 10 ms CPU per invocation, 50 subrequests and 100k Hyperdrive queries a day, so no bulk
+   load can run on it. Task 2.
+2. **The Postgres work queue, not Cloudflare Queues + Durable Objects.** This departs from the gap analysis §10
+   wording. `ops.work_items` is already tested on real Postgres (properties #1, #2, #10) and is the ledger,
+   the dead-letter store and the resume point in one place. Two queue systems would mean two retry policies
+   that drift apart. Cost: about 70 ms of Hyperdrive round trip per claim or token, and ingestion stops while
+   RDS is down (nothing could be written then anyway).
+3. **FEC itemized receipts stay in M2.** M2 is done when funding data is loaded too.
+4. **Backups: the R2 archive plus a rebuild drill now; nightly `pg_dump` → R2 moves to M4.** This changes the
+   M0/M1 plan's "nightly `pg_dump` → R2 in M2" line. In M2 every row can be rebuilt from raw files archived on
+   Cloudflare, a different provider from the database. RDS keeps its 7-day point-in-time recovery. Nothing in
+   the database is user- or editor-generated yet. M4 picks the `pg_dump` runner (a Container if its egress
+   IP falls inside the 15 Cloudflare CIDRs the RDS security group admits, else an in-VPC Fargate task).
+
+**Defaults, adopted unless Daniel objects:**
+
+- **Congresses:** the 118th and 119th, and the 120th joins automatically on 2027-01-03. Going back further is a
+  configuration change later (BILLSTATUS goes back to the 108th).
+- **Members:** everyone with a term ending on or after 2023-01-03, from `congress-legislators` (current +
+  historical). It is also the ID crosswalk (bioguide, LIS, FEC, ICPSR). Members-elect of the 120th appear when
+  that dataset commits them; votes that reference someone not yet loaded are deferred, never dropped.
+- **FEC:** cycles 2024 and 2026. Files `cn`, `cm`, `ccl`, `weball`, `webl`, `webk`, `pas2`, the independent
+  expenditures CSV, and itemized individual receipts (`indiv`) filtered to **scope S5**: principal and
+  authorized committees of every House and Senate candidate, plus members' leadership PACs. About 22M rows,
+  7.5–8 GB budgeted on the 20 GB volume (Q8, below).
+- **ZIP → district:** the Census ZCTA-to-119th-district relationship file, loaded into one table.
+- **Out of M2:** lobbying (LDA), Congress.gov same-day deltas (BILLSTATUS runs about 2 days behind; fine for
+  M2), bill text, embeddings, LLM industry classification (needs Q4), metrics (M4), `oth` and `oppexp`.
+
+**New cloud resources (approved with the plan, created in Task 5):** Hyperdrive config `dw-ingest` (caching
+disabled, origin limit 10, role `dw_app`; free) and R2 bucket `dw-raw` (about $0–0.50/month). A separate
+`dw_ingest` role is deferred to M4, when the site's role should shrink to read-mostly.
+
+---
+
+## Ground truth (verified 2026-12-09)
+
+### Q8 is settled
+
+Counted with DuckDB over `indiv26.zip` (2,700,620,991 B, Last-Modified 2026-12-06; 39,446,135 rows) and
+`indiv24.zip` (58,210,157 rows). Method and scripts: kept outside the repo; the numbers are what matter.
+
+| Set | Committees in set (with rows) | 2026 rows (to Q3) | Postgres size, measured (13 columns, 2 indexes) |
+|---|---|---|---|
+| S1: principal committees of current members | 550 (550) | 6,475,880 | 1.30 GB |
+| S3: + authorized + members' leadership PACs | 1,057 (996) | 6,831,897 | 1.38 GB |
+| **S5: + every House/Senate candidate's P+A committees** | 6,863 (3,392) | **9,788,644** | **1.98 GB** |
+
+- 2024's S4-equivalent is 9,567,578 rows. Final 2026 S5 is projected at about 12.5M once the post-election
+  reports land (the 2026 file currently stops at Q3).
+- Measured at about 201 B per row for 13 columns and 2 indexes. The production table (Task 18) has 23 columns and
+  3 indexes: expect about 260 B per row fresh and budget 330–360 B, so **about 7.5–8 GB for 22M rows**, plus
+  transient bloat after a weekly rewrite. It fits the 20 GB volume; alarm on `FreeStorageSpace` < 6 GB.
+- **Earmarked gifts through ActBlue and WinRed appear under the candidate committee's own `CMTE_ID`** (type 15E,
+  `OTHER_ID` = the conduit). Filtering on `CMTE_ID` in scope and never loading the conduits' own committee IDs
+  (ActBlue `C00401224`, WinRed `C00694323`) avoids double counting.
+- `MEMO_CD = 'X'` rows (241k in the whole file, mostly redesignation pairs) are stored but excluded from sums.
+- `SUB_ID` is unique within a file version. Superseded originals are already removed from the bulk file.
+- The leadership-PAC sponsor link needs the OpenFEC API: bulk `cm` has a `CAND_ID` on only 37 of 949 leadership
+  PACs. OpenFEC gives a sponsor for 899.
+
+### Sources
+
+| Source | Index (what exists) | Payload | Gotchas |
+|---|---|---|---|
+| congress-legislators | 4 JSON files at `https://unitedstates.github.io/congress-legislators/` | same | Historical file is 13.5 MB; `icpsr` missing for 220 current members; one senator has no `fec` id |
+| govinfo BILLSTATUS | `https://www.govinfo.gov/bulkdata/json/BILLSTATUS/{c}/{type}` (per-file `name`, `size`, `formattedLastModifiedTime`) | `https://www.govinfo.gov/bulkdata/BILLSTATUS/{c}/{type}/BILLSTATUS-{c}{type}{n}.xml` | 20,371 files for the 119th, 19,315 for the 118th; ~930 change a week; `If-Modified-Since` works; one file can be 2.6 MB |
+| House Clerk | **none** (`index.asp` and the directory are 404). Probe roll numbers; cross-check Congress.gov `/house-vote/{c}/{s}` counts | `https://clerk.house.gov/evs/{year}/roll{NNN}.xml` | **A missing roll is HTTP 200 with a 65-byte body** `<xml>Error sanitizing file …</xml>`; HEAD is 405; Range GET works; no validators |
+| Senate LIS | `https://www.senate.gov/legislative/LIS/roll_call_lists/vote_menu_{c}_{s}.xml` | `…/roll_call_votes/vote{c}{s}/vote_{c}_{s}_{NNNNN}.xml` | **A missing vote is a 301 to an HTML page**; Akamai Bot Manager in front; a vote can have 99 members |
+| FEC bulk | `https://www.fec.gov/files/bulk-downloads/{yyyy}/{file}` (302 → gov-cloud S3; Range supported) | same | `indiv` zips hold `itcont.txt` **and** a `by_date/` copy of the same rows (use only `by_date/` members, by byte range); `itcont.txt` is zip64; summary-file header CSVs don't exist |
+| OpenFEC | `https://api.open.fec.gov/v1/committees/?designation=D&cycle=Y` | same | 1,000 requests/hour per key |
+| Census | ZCTA5 ↔ CD119 relationship file (exact URL verified in Task 24) | same | — |
+
+Current counts, for sanity only (assertions always compare to the source captured in the same run):
+119th members 556 (539 current + 17 departed), House rolls 362 (2025) + 341 (2026), Senate votes 659 + 298,
+`cn26` 8,989, `cm26` 21,170, `ccl26` 8,462, `pas226` 255,985.
+
+### Platform limits that shape the design (Workers Paid)
+
+- CPU: 5 min per cron invocation (intervals under 1 h) with `limits.cpu_ms = 300000`; wall time 15 min.
+- **6 simultaneous open connections per invocation** (a pg Client and each in-flight `fetch` count).
+- Subrequests: 10,000 per invocation by default.
+- **Memory: 128 MB per isolate** (Free and Paid). Never hold a whole large file as parsed rows.
+- Hyperdrive: unlimited queries on Paid; **transaction-mode pooling** (no session state, no session advisory
+  locks, `SET` only inside a transaction); 60 s maximum query; caching on by default (`dw-postgres` has it on).
+- R2 `put` needs a known length (`FixedLengthStream` or a buffer). Single PUT up to ~5 GiB.
+- RDS: db.t4g.micro (1 GB RAM, T4g Unlimited), `max_connections` 79; `dw_app` statement timeout 30 s,
+  idle-in-transaction 60 s, no DDL, no TRUNCATE.
+
+### What the old code teaches
+
+- **Silent data loss happened three times in vote ingestion** (two fixed in `a105c08`; a third, the partial last
+  page, is still in `packages/ingestion/src/congress/votes.ts:222-233`). Every cursor must advance by items
+  consumed, every natural key must include session, and every fixture must cross the page or batch boundary.
+- The House "missing roll" body and the Senate redirect were both parsed as data or as "end of session".
+- The Congress.gov member endpoint has no FEC ids, so the old FEC pipeline would have loaded nothing.
+- `packages/ai` and `packages/api` use a finance schema that migration 005 never defines. They stay broken in
+  M2 and are rewritten in M4 against the new tables.
+- The legacy `packages/ingestion` is a Lambda-shaped reference. Its XML parsers and field mappings are worth
+  porting; its orchestration, clients and per-row writes are not. It is deleted in Task 26.
+
+---
+
+## Architecture
+
+### Components
+
+| Piece | Binding / config | Why |
+|---|---|---|
+| Worker `democracy-watch-ingest` (`packages/ingest`) | no routes, `workers_dev: false`, `preview_urls: false`, `nodejs_compat`, `limits.cpu_ms: 300000` | The only deployable. No public URL (Railhead's workers.dev subdomain must never be public) |
+| Cron `* * * * *` | `scheduled()` | **Lane tick.** Takes a free lane lease or exits after one query; drains for up to 9 min |
+| Cron `*/10 * * * *` | `scheduled()` | **Finalizer.** Reaps expired leases, advances run phases, enqueues assertion chunks, closes runs, prunes logs |
+| Cron `15 8 * * *` | `scheduled()` | **Planner.** Reads every source index and enqueues changed work. 08:15 UTC is after FEC's ~06:40 daily refresh |
+| Workflow `IngestAdmin` | `ADMIN_WF` | The admin CLI channel (`wrangler workflows trigger`): `stats`, `dead`, `redrive`, `replan`, `reparse`, `fec-reload`. No admin HTTP route |
+| Hyperdrive **`dw-ingest`** | `HYPERDRIVE_INGEST`, caching disabled, origin limit 10, role `dw_app` | Claims, existence checks and assertions must never be stale. Connections: `dw-postgres` 20 + `dw-ingest` 10 + admin ≈ 33 of 79 |
+| R2 **`dw-raw`** | `RAW`; lifecycle deletes `stage/` after 30 days | Raw archive, manifests, FEC staged parts |
+| Secrets | `CONGRESS_API_KEY` (House count cross-check only), `FEC_API_KEY` (OpenFEC) | Daniel enters them with `wrangler secret put`; never echoed |
+| Vars | `LANES` (4), `INGEST_PAUSE`, `INGEST_FAULT_AFTER` and `INGEST_OFFLINE` (drills only) | Pause and fault injection without database access |
+| Shared code | `@democracy-watch/shared/ledger`: work queue, token buckets, `fetchWithRetry`, with an injected `Queryable` and logger and no Node imports | The tested SQL, runnable in workerd |
+
+**Lanes.** Each lane is a row in `ops.drain_lanes` with a lease. A minute-cron invocation claims one free lane
+(`FOR UPDATE SKIP LOCKED`), then loops: reap expired item leases, claim a batch of items for that lane's kinds,
+process, commit, repeat. It stops claiming at 9 minutes of wall time and releases its lane. The lane lease is
+14 minutes (under the 15-minute wall limit), and no `exclusive` or `fec.part.load` item starts after 7 minutes,
+so a lease never expires under running work. So concurrency is exactly `LANES`, and an idle system costs one
+query a minute. Lanes belong to a pool (`prod`); tests use private pools.
+
+| Lane | Kinds, in priority order |
+|---|---|
+| 1, 2 | light HTTP kinds: `legis.file`, `vote.house`, `vote.senate`, `bill.status`, `geo.zcta`, `fec.file`, `fec.lpac.page` |
+| 3 | `phase.step`, `fec.part.load`, `fec.member.sweep`, `assert.chunk`, then lane 1's kinds |
+| 4 | `fec.member.fetch`, `fec.member.filter` (one per invocation, then exit), then lane 3's kinds |
+
+At most two FEC loads run at once on the t4g.micro. **Per invocation:** one pg Client, at most two concurrent
+fetches, one R2 operation: four of the six allowed connections.
+
+### Every item follows the same path
+
+```
+claim (lane, kinds, batch) ─► take tokens for the host ─► fetch (conditional GET where the host supports it)
+  ─► content check ─► archive bytes to R2 by sha256 ─► skip if sha256 and parser_version are unchanged
+  ─► parse (outside any transaction) ─► BEGIN; set-based upserts; succeedMany (fenced) ; COMMIT
+```
+
+- **Data and ledger commit together.** `succeedMany` runs inside the data transaction and is fenced on
+  `claimed_by`. If it updates fewer rows than were claimed, the lease was lost: ROLLBACK.
+- **No network I/O inside a transaction** (idle-in-transaction is 60 s).
+- **Outcomes per item:** `succeed`; `fail` (transient: retried with jittered backoff); `failPermanent` (dead
+  now: a parse error, a URL/content mismatch); `defer` (a dependency isn't loaded yet, such as an unknown
+  bioguide: `run_after` +6 h, counts an attempt; vote kinds get `max_attempts` 10 ≈ 2.5 days).
+
+### Rate limits (one bucket per host, in `ops.rate_limit_buckets`)
+
+| Bucket | Refill / capacity | Notes |
+|---|---|---|
+| `www.govinfo.gov` | 4/s / 8 | 39.7k bills ≈ 2.8 h |
+| `clerk.house.gov` | 2/s / 5 | existing row |
+| `senate.gov` | 1/s / 2 | Akamai caution (existing row, lowered) |
+| `unitedstates.github.io` | 2/s / 4 | |
+| `congress.gov` | 1.3889/s / 20 | existing row; House count cross-check only |
+| `fec.gov` (OpenFEC) | 0.25/s / 5 | 900/hour, headroom under the 1,000/hour key |
+| `fec-bulk` (www.fec.gov + its S3) | 0.5/s / 2 | |
+| `census.gov` | 1/s / 2 | |
+| `voteview.com` | 0.5/s / 2 | optional Task 27 |
+
+A caller never asks for more tokens than the bucket's capacity. A 429 or 503 calls `penalizeBucket` (blocks
+every lane, capped at 300 s) and honours `Retry-After`.
+
+### R2 layout and provenance
+
+- `raw/sha256/{aa}/{bb}/{sha256}`: every buffered body exactly as received. Custom metadata: url, fetched_at,
+  etag, last_modified. Registered in `ops.raw_objects`.
+- `raw/fec/{cycle}/indiv/{member}/{crc32}-{csize}.deflate`: FEC `by_date` members as raw deflate bytes (streamed,
+  never buffered, so keyed by CRC32 and size). Re-inflatable.
+- `manifest/{source}/{scope}/{run_id}.json`: index snapshots (govinfo listings, vote menus, probe results).
+- `manifest/fec/{cycle}/scope/{scope_sha}.txt`: every pinned FEC scope list (no expiry; the rebuild filters with it).
+- `index/{source}/…`: the rebuild index (see Runs, below).
+- `stage/fec/{cycle}/{run_id}/{member}/…`: derived parts and `ids.bin`; deleted after 30 days. **Never** whole
+  zips. Nothing an assertion or a later run needs lives here: per-member committee totals go to the database
+  (`finance.fec_indiv_member_cmte_totals`).
+- **Provenance:** members, terms, bills, roll calls and the small FEC tables carry `src_sha256`; child rows
+  inherit through their parent; itemized FEC rows carry `src_member_id` → `finance.fec_indiv_members` (zip URL,
+  Last-Modified, member name, CRC32).
+
+### Skip rules
+
+1. **Before fetching:** the planner re-arms an item only when its version token changed (govinfo `size:lastmod`,
+   FEC S3 Last-Modified/ETag, FEC member `crc32:csize:scope_sha`). A conditional GET answering 304 is a success,
+   except when the planner re-armed the item because a listing changed: then the stored object's byte length must equal the listing's `size`, or the 304 is a transient
+   failure (the listing can run ahead of the file).
+2. **After fetching:** sha256 equal to `ops.source_files.current_sha256` **and** `parser_version` unchanged
+   means no parse and no write. The Clerk has no validators, so it always reaches this tier.
+3. **Forced reparse.** Bumping a parser's `PARSER_VERSION` constant, `IngestAdmin reparse {kind}` and `rebuild`
+   all re-arm items with payload `{force: true, sha256}`. A forced item reads those bytes from R2, makes **no
+   upstream request**, and bypasses rule 2. This is also the rebuild-from-archive mechanism.
+
+`upsertWork` re-arms rows that are `succeeded`, `pending` or **`dead`** when the version differs, and never
+touches `claimed` rows. A poison item stays dead until upstream changes or someone redrives it.
+
+### Runs, phases and assertions
+
+- `ops.ingest_runs` holds one running run per source group (`congress`, `fec-2024`, `fec-2026`, `geo`), enforced
+  by a partial unique index. Phases:
+  - congress: `members → votes → link → assert → done`. The `votes` phase holds `vote.house` and `vote.senate`,
+    and Task 16 adds `bill.status` to it (the phase name never changes, so runs in flight survive the deploy).
+    Until Task 16, `link` only resolves vote types;
+  - FEC: `small → scope → members → loads → sweep → assert → done`;
+  - geo: `files → assert → done`.
+- **Every kind declares `{group, phase}`** in the kind registry (Task 10). The planner enqueues only the items of
+  a run's first phase; each time the finalizer advances a run, it runs the new phase's enqueue step once. So vote
+  items never race the member files they depend on. A phase whose work is one set-based statement rather than
+  items (congress `link`; FEC `scope`; FEC `members`, which reads the zip directory and enqueues member items;
+  the `sweep` enqueue) runs as a single `phase.step` item keyed `{run_id}/{phase}` (lane 3). The finalizer
+  advances a run when every item of its current phase has succeeded and none is dead.
+- **Cross-group gate:** an FEC run's `scope` phase never starts before the congress group's `members` phase has
+  succeeded at least once (the scope joins `members.members.fec_ids`).
+- **The planner stores the expected key set from the source's own index for every run**
+  (`ops.source_manifests`). Assertion items compare by key set (anti-join, listing up to 50 missing keys) and by
+  count, in chunks so each statement stays under 5 s. Results go to `ops.count_assertions`. Any failure fails
+  the run; nothing is silently "mostly done".
+- **A 304, or an index item that wasn't re-armed, still yields a manifest:** the planner rebuilds the key set from
+  the stored body (`ops.source_files.current_sha256` → `raw/sha256/…`). A manifest with `expected_count = 0`
+  fails its assertion unless `emptyIsOk(congress, session, date)`.
+- Rows that a source adds after the run's manifest belong to the next run.
+- **Rebuild index:** when a run finishes, the finalizer writes `index/{source}/{run_id}.jsonl` and then
+  `index/{source}/latest` pointing at it. The file is the source's **full current key set** (from
+  `ops.source_files`, or `finance.fec_indiv_members` for FEC members), not just the keys this run touched: one
+  line per natural key, `{natural_key, sha256 | raw_r2_key, parser_version}`, plus for FEC members `scope_sha`,
+  `crc32`, `csize`, `usize`, `zip_url` and `zip_last_modified`. With these and the raw objects, R2 alone can rebuild the database even
+  if `ops.*` is lost with it. Nothing writes `index/` or `manifest/` while `INGEST_OFFLINE` is set.
+
+### The 119th → 120th rollover (2027-01-03)
+
+- Configured congresses = every congress from the 118th through the current one on the run date (the boundary
+  is January 3), so the 120th stays planned after the 121st begins. Only sessions whose year has started are
+  planned (`sessionsToPlan`).
+- A 404 on `BILLSTATUS/120`, a 301 on `vote_menu_120_1`, or no House rolls in 2027 means **"zero so far" until
+  2027-02-15**, and an error after that. Each session gets the same grace: an empty 120/2 is fine until
+  2028-02-15.
+- House keys come **from the XML** (`congress`, `session`, `rollcall-num`); the URL year is computed only to
+  build URLs: `year = 2·congress + 1787 + (session − 1)`.
+- FEC cycles stay [2024, 2026]; the 2026 year-end report (due 2027-01-31) arrives as an ordinary weekly version.
+
+---
+
+## Ground rules for every task
+
+- **TDD.** Each test is seen to fail against the defect it guards before the fix makes it pass (the house
+  rule since M1). Fixtures **cross the boundary under test**: a page or batch that isn't a multiple of the batch
+  size, a split line across a chunk, a missing roll in the middle of a range.
+- **Real fixtures.** Capture real source files into `packages/ingest/test/fixtures/` (HR 1 at 2 MB is fine).
+  Name each after its source URL path. Never hand-write XML that the real source wouldn't produce; a test may
+  mechanically rewrite ids or numbers in a real file (e.g. congress 119 → 901) if the test says so.
+- **Test isolation in the shared CI database:** synthetic congress numbers 900+, cycles 2900+; kinds, bucket keys,
+  lane pools and source-group names `it.<uuid>…` (the lane loop takes its pool, kind list and group names as
+  parameters); members with synthetic bioguides `Z9…` (fixtures' ids rewritten to match in the test); cleanup in
+  `afterAll`. DB-backed test files run serially (`fileParallelism: false` in the ingest vitest config). Ingest
+  and migration tests run as `dw_app` (Task 3); the existing ledger tests in `packages/shared` keep the superuser
+  `DATABASE_URL`.
+- **Upstream is injected.** Handlers call `deps.fetch`, never the global `fetch`, so tests serve fixtures and count
+  requests per URL. (`fetchMock` no longer exists in `@cloudflare/vitest-plugin` 1.5.)
+- **Logging:** structured JSON through `console`, with an `event` field. Never log an error's message text
+  (it can carry connection details); log its class, SQLSTATE or a fixed label, as edge-health does.
+- **Approvals.** Tasks marked **[Daniel]** change cloud resources, spend or production data. Stop and get an
+  explicit go-ahead in the conversation before running them.
+- **Passwords** are read from Secrets Manager into shell variables and never printed (`grep -v "$PW"` on
+  output); the operator /32 is removed after every admin window.
+- **Record every task in Results** at the bottom of this file: date, commit, what was verified, deviations.
+- **Deploy** with `pnpm --filter @democracy-watch/ingest run deploy` (bare `deploy` is pnpm's built-in).
+
+---
+
+## Tasks
+
+Raw hour estimates; plan at ×1.7–2.2 (the measured optimism factor). **[Daniel]** = stop for an explicit go-ahead.
+
+### Task 1: Spike S1, Worker egress to every source (~1.5 h)
+
+**Why first:** senate.gov sits behind Akamai Bot Manager and clerk.house.gov behind Azure Front Door. Both
+answered a residential IP, but neither has been tried from Cloudflare's egress. If one blocks Workers, the
+design for that host changes before any code depends on it.
+
+**Files:** `packages/ingest/spikes/egress/{wrangler.jsonc,src/index.ts}` (throwaway; deleted at the end of
+the task, its result recorded in Results). Its `wrangler.jsonc` sets `workers_dev: false` and `preview_urls: false`;
+it is never deployed.
+
+**Steps:**
+1. A Worker with one `fetch` handler that takes `?host=senate|house|govinfo|legis|fec|apis` and makes that host's
+   requests sequentially at the planned rate (at most 21 fetches per request, reading only the first 120 bytes of
+   each body), returning per-request status, bytes, the first 120 bytes and the response headers that matter:
+   - `https://www.senate.gov/legislative/LIS/roll_call_lists/vote_menu_119_2.xml` and 19 vote XMLs
+     (`…/roll_call_votes/vote1192/vote_119_2_00001.xml` upward), with `redirect: 'manual'`;
+   - `https://clerk.house.gov/evs/2026/roll001.xml` upward, plus one known-missing roll (`roll999.xml`) to
+     capture the 65-byte body;
+   - govinfo: the `BILLSTATUS/119/hr` JSON listing and 19 bill XMLs;
+   - `https://unitedstates.github.io/congress-legislators/legislators-current.json`;
+   - FEC: `HEAD` and a `Range: bytes=0-1023` GET on `https://www.fec.gov/files/bulk-downloads/2026/cn26.zip`
+     (confirm the 302 to S3 is followed and the 206 survives the redirect);
+   - `https://api.open.fec.gov/v1/committees/?designation=D&cycle=2026&api_key=DEMO_KEY&per_page=1` (one call);
+   - `https://api.congress.gov/v3/house-vote/119/2?api_key=DEMO_KEY&limit=1` (one call).
+2. Run it with `npx wrangler dev --remote` (runs on Cloudflare's network under the account's plan limits: on
+   Workers Free that is 50 subrequests and 10 ms CPU per invocation, hence one host per request; it can run
+   before Task 2). Set a plain `User-Agent: democracy-watch-ingest/1.0 (+https://democracy.watch)`.
+3. **Pass:** every host returns correct bodies for all 20 requests, with no 403 and no challenge page.
+4. A "Too many subrequests" or "Exceeded CPU" error is a spike bug, not a host block. **If a host fails:** record
+   the exact response. The fallback for that host is a GitHub Actions cron that
+   fetches into R2 over the S3 API (needs an R2 token: **[Daniel]**, +4 h), with Workers parsing from R2. For
+   the Senate, Voteview (about 5 days behind) is the backstop. Amend this plan before Task 9.
+
+### Task 2: Workers Paid (**[Daniel]**, ~15 min)
+
+Daniel upgrades the account (Dashboard → Workers & Pages → Plans → Workers Paid, $5/month). Verify:
+
+```bash
+CLOUDFLARE_ACCOUNT_ID=7667a089f158acb4987e305681b3ec71 cf accounts subscriptions get | jq -r '.[].rate_plan.public_name'
+# expect a Workers Paid entry alongside "Cloudflare Pro Plan"
+```
+
+The `democracy-watch-monthly` AWS budget does not see Cloudflare spend; note the new $5 line in Results.
+
+### Task 3: Migrations 015–017, and CI as `dw_app` (~7 h)
+
+**Files:**
+- Create: `packages/database/src/migrations/015_ops_ingest.sql`, `016_members.sql`, `017_voting.sql`
+- Create: `packages/database/src/__tests__/migrations-015-017.integration.test.ts`, plus a copy of the
+  `integration-db.ts` gate from `packages/shared` (it throws when `CI` is set without its URL)
+- Modify: `packages/database/package.json`: add `"test": "vitest run"` and devDependency `vitest ^2.1.8` (as in
+  `packages/shared`). Without a test script turbo never runs the file, and `tsc` fails on the `vitest` import.
+- Modify: `.github/workflows/ci.yml`, `turbo.json`
+
+**`015_ops_ingest.sql`**
+
+```sql
+-- Ingestion bookkeeping for M2 (docs/plans/2026-12-09-m2-ingestion.md).
+CREATE TABLE ops.raw_objects (
+    sha256        CHAR(64) PRIMARY KEY,
+    r2_key        TEXT NOT NULL,
+    bytes         BIGINT NOT NULL,
+    content_type  TEXT,
+    url           TEXT NOT NULL,
+    etag          TEXT,
+    last_modified TEXT,
+    fetched_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- One row per source file or page we track: its current content and the parser that last applied it.
+CREATE TABLE ops.source_files (
+    source           TEXT NOT NULL,            -- e.g. 'billstatus', 'house.clerk', 'fec.cn'
+    natural_key      TEXT NOT NULL,            -- e.g. '119/hr/1234', 'house/2026/341'
+    current_sha256   CHAR(64) REFERENCES ops.raw_objects(sha256) ON DELETE RESTRICT,
+    upstream_version TEXT,                     -- size:lastmod, ETag, Last-Modified ...
+    parser_version   INT NOT NULL DEFAULT 0,
+    checked_at       TIMESTAMPTZ,
+    changed_at       TIMESTAMPTZ,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (source, natural_key)
+);
+
+CREATE TABLE ops.ingest_runs (
+    run_id       UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_group TEXT NOT NULL,                -- 'congress' | 'fec-2024' | 'fec-2026' | 'geo'
+    phase        TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'running'
+                 CHECK (status IN ('running', 'succeeded', 'failed', 'abandoned')),
+    config       JSONB NOT NULL DEFAULT '{}',  -- pinned versions, scope_sha, congresses
+    error        TEXT,
+    started_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at  TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+-- The run mutex: at most one running run per source group.
+CREATE UNIQUE INDEX idx_ingest_runs_one_running ON ops.ingest_runs (source_group) WHERE status = 'running';
+
+CREATE TABLE ops.source_manifests (
+    run_id         UUID NOT NULL REFERENCES ops.ingest_runs(run_id) ON DELETE CASCADE,
+    source         TEXT NOT NULL,
+    scope          TEXT NOT NULL,              -- e.g. '119/hr', 'senate/119/2', 'fec-2026/cn'
+    expected_count BIGINT NOT NULL,
+    keys_r2_key    TEXT,                       -- sorted expected keys, one per line, in R2
+    raw_sha256     CHAR(64) REFERENCES ops.raw_objects(sha256) ON DELETE RESTRICT,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (run_id, source, scope)
+);
+
+CREATE TABLE ops.count_assertions (
+    run_id     UUID NOT NULL REFERENCES ops.ingest_runs(run_id) ON DELETE CASCADE,
+    check_name TEXT NOT NULL,
+    scope      TEXT NOT NULL,
+    expected   BIGINT,
+    actual     BIGINT,
+    passed     BOOLEAN NOT NULL,
+    detail     JSONB,                          -- e.g. up to 50 missing keys
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (run_id, check_name, scope)
+);
+
+-- Every upstream request, for the resume drill's "fetched exactly once" proof. Pruned after 30 days.
+CREATE TABLE ops.fetch_log (
+    id          BIGSERIAL PRIMARY KEY,
+    run_id      UUID,
+    kind        TEXT NOT NULL,
+    natural_key TEXT NOT NULL,
+    url         TEXT NOT NULL,
+    status      INT,
+    sha256      CHAR(64),
+    bytes       BIGINT,
+    ms          INT,
+    fetched_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_fetch_log_key ON ops.fetch_log (natural_key, fetched_at);
+CREATE INDEX idx_fetch_log_time ON ops.fetch_log (fetched_at);
+
+-- Lanes are grouped in pools so tests can lease private lanes ('it.<uuid>') without touching production's.
+CREATE TABLE ops.drain_lanes (
+    pool             TEXT NOT NULL DEFAULT 'prod',
+    lane             INT NOT NULL,
+    holder           TEXT,
+    lease_expires_at TIMESTAMPTZ,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (pool, lane)
+);
+INSERT INTO ops.drain_lanes (pool, lane) VALUES ('prod', 1), ('prod', 2), ('prod', 3), ('prod', 4)
+ON CONFLICT DO NOTHING;
+
+ALTER TABLE ops.work_items ADD COLUMN IF NOT EXISTS version TEXT;
+ALTER TABLE ops.work_items ADD COLUMN IF NOT EXISTS run_id UUID;
+CREATE INDEX IF NOT EXISTS idx_work_items_run ON ops.work_items (run_id, status);
+
+-- Hosts M2 fetches from. Existing rows: congress.gov, clerk.house.gov unchanged; senate.gov and fec.gov retuned.
+INSERT INTO ops.rate_limit_buckets (bucket_key, capacity, refill_per_sec, tokens) VALUES
+    ('www.govinfo.gov', 8, 4.0, 8),
+    ('unitedstates.github.io', 4, 2.0, 4),
+    ('fec-bulk', 2, 0.5, 2),
+    ('census.gov', 2, 1.0, 2),
+    ('voteview.com', 2, 0.5, 2)
+ON CONFLICT (bucket_key) DO NOTHING;
+UPDATE ops.rate_limit_buckets SET capacity = 2, refill_per_sec = 1.0, tokens = LEAST(tokens, 2)
+ WHERE bucket_key = 'senate.gov';
+-- OpenFEC: 1,000/hour per key, and the 7,200/hour tier was not granted (docs/phase-0-correspondence.md).
+UPDATE ops.rate_limit_buckets SET capacity = 5, refill_per_sec = 0.25, tokens = LEAST(tokens, 5)
+ WHERE bucket_key = 'fec.gov';
+```
+
+**`016_members.sql`**
+
+```sql
+-- congress-legislators becomes the member source and the ID crosswalk. Historical members need terms.
+ALTER TABLE members.members DROP COLUMN IF EXISTS lis_id;      -- duplicated lis_member_id (007)
+ALTER TABLE members.members DROP COLUMN IF EXISTS fec_id;      -- one member has several FEC candidate ids
+ALTER TABLE members.members
+    ADD COLUMN IF NOT EXISTS fec_ids        TEXT[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS icpsr_id       INTEGER,
+    ADD COLUMN IF NOT EXISTS wikidata_id    TEXT,
+    ADD COLUMN IF NOT EXISTS ballotpedia_id TEXT,
+    ADD COLUMN IF NOT EXISTS src_sha256     CHAR(64);
+CREATE INDEX IF NOT EXISTS idx_members_fec_ids ON members.members USING GIN (fec_ids);
+-- party/state_code/chamber/district stay NOT NULL: they are copied from the member's latest term,
+-- which congress-legislators always fills for anyone serving since 2023.
+
+CREATE TABLE members.member_terms (
+    id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    member_id          UUID NOT NULL REFERENCES members.members(id) ON DELETE CASCADE,
+    chamber            TEXT NOT NULL CHECK (chamber IN ('house', 'senate')),
+    state_code         CHAR(2) NOT NULL REFERENCES public.states(code),
+    district           SMALLINT CHECK (district >= 0),       -- House only; 0 = at-large or delegate
+    senate_class       SMALLINT CHECK (senate_class IN (1, 2, 3)),
+    party              TEXT NOT NULL,
+    start_date         DATE NOT NULL,
+    end_date           DATE NOT NULL,
+    how                TEXT,                                 -- e.g. 'appointment', 'special-election'
+    party_affiliations JSONB,                                -- mid-term switches, as the source gives them
+    src_sha256         CHAR(64),
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (member_id, chamber, start_date)
+);
+CREATE INDEX idx_member_terms_dates ON members.member_terms (start_date, end_date);
+
+ALTER TABLE members.committees ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE members.committee_memberships
+    ADD COLUMN IF NOT EXISTS title      TEXT,
+    ADD COLUMN IF NOT EXISTS rank       SMALLINT,
+    ADD COLUMN IF NOT EXISTS side       TEXT CHECK (side IN ('majority', 'minority')),
+    ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+```
+
+`members.committees.code` holds the `thomas_id` (`SSAF`, subcommittee `SSAF13`).
+
+**`017_voting.sql`**
+
+```sql
+-- Vote-question categories. GA §8: an unmapped raw value fails the run (assertion), never silently passes.
+CREATE TABLE voting.vote_types (
+    code        TEXT PRIMARY KEY,
+    category    TEXT NOT NULL,
+    description TEXT NOT NULL
+);
+-- The planner re-upserts these from vote-types.ts on every run, so adding a code needs no migration window.
+INSERT INTO voting.vote_types (code, category, description) VALUES
+    ('passage', 'legislation', 'Passage of a bill or resolution'),
+    ('amendment', 'legislation', 'Amendment'),
+    ('veto_override', 'legislation', 'Veto override'),
+    ('cloture', 'procedural', 'Cloture'),
+    ('motion', 'procedural', 'Motion'),
+    ('procedural', 'procedural', 'Other procedural question'),
+    ('quorum', 'procedural', 'Quorum call'),
+    ('nomination', 'nomination', 'Nomination'),
+    ('conviction', 'impeachment', 'Impeachment conviction'),
+    ('treaty', 'treaty', 'Treaty ratification'),
+    ('election', 'election', 'Election, e.g. of the Speaker'),
+    ('other', 'other', 'Other')
+ON CONFLICT (code) DO NOTHING;
+CREATE TABLE voting.vote_type_map (
+    chamber   TEXT NOT NULL CHECK (chamber IN ('house', 'senate')),
+    raw_value TEXT NOT NULL,           -- the vote question, whitespace-collapsed
+    code      TEXT NOT NULL REFERENCES voting.vote_types(code),
+    PRIMARY KEY (chamber, raw_value)
+);
+
+ALTER TABLE voting.roll_calls
+    DROP COLUMN IF EXISTS republican_yea, DROP COLUMN IF EXISTS republican_nay,
+    DROP COLUMN IF EXISTS democrat_yea,  DROP COLUMN IF EXISTS democrat_nay,
+    ADD COLUMN IF NOT EXISTS vote_type_code       TEXT REFERENCES voting.vote_types(code),
+    ADD COLUMN IF NOT EXISTS majority_requirement TEXT,
+    ADD COLUMN IF NOT EXISTS amendment_ref        TEXT,
+    ADD COLUMN IF NOT EXISTS document_ref         TEXT,   -- '{congress}/{type}/{number}' from the vote XML, e.g. '119/hr/1'
+    ADD COLUMN IF NOT EXISTS src_sha256           CHAR(64),
+    ADD COLUMN IF NOT EXISTS updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW();
+-- vote_type keeps the raw House vote-type (YEA-AND-NAY, RECORDED VOTE, ...). Party totals move to their own table.
+
+DROP TABLE voting.votes;           -- empty on RDS; replaced with a narrower table keyed by roll call
+CREATE TABLE voting.votes (
+    roll_call_id  UUID NOT NULL REFERENCES voting.roll_calls(id) ON DELETE CASCADE,
+    member_id     UUID NOT NULL REFERENCES members.members(id) ON DELETE RESTRICT,
+    position      TEXT NOT NULL
+                  CHECK (position IN ('Yea', 'Nay', 'Present', 'Not Voting', 'Guilty', 'Not Guilty', 'Other')),
+    position_raw  TEXT NOT NULL,       -- e.g. a candidate's name in a Speaker election (House 2025 roll 2)
+    party_at_vote TEXT NOT NULL,       -- as printed in the vote XML: R, D, I ...
+    vote_date     DATE NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (roll_call_id, member_id)
+);
+CREATE INDEX idx_votes_member_date ON voting.votes (member_id, vote_date DESC);
+
+CREATE TABLE voting.roll_call_party_totals (
+    roll_call_id UUID NOT NULL REFERENCES voting.roll_calls(id) ON DELETE CASCADE,
+    party        TEXT NOT NULL,
+    yea          INT NOT NULL,
+    nay          INT NOT NULL,
+    present      INT NOT NULL,
+    not_voting   INT NOT NULL,
+    other        INT NOT NULL,
+    PRIMARY KEY (roll_call_id, party)
+);
+
+ALTER TABLE voting.bills
+    ADD COLUMN IF NOT EXISTS origin_chamber     TEXT,
+    ADD COLUMN IF NOT EXISTS source_update_date TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS src_sha256         CHAR(64);
+
+CREATE TABLE voting.bill_actions (
+    bill_id       UUID NOT NULL REFERENCES voting.bills(id) ON DELETE CASCADE,
+    seq           INT NOT NULL,        -- position in the source file
+    action_date   DATE NOT NULL,
+    action_code   TEXT,
+    action_type   TEXT,
+    source_system TEXT,
+    text          TEXT NOT NULL,
+    PRIMARY KEY (bill_id, seq)
+);
+CREATE TABLE voting.bill_cosponsors (
+    bill_id          UUID NOT NULL REFERENCES voting.bills(id) ON DELETE CASCADE,
+    member_id        UUID NOT NULL REFERENCES members.members(id) ON DELETE RESTRICT,
+    sponsorship_date DATE,
+    withdrawn_date   DATE,
+    is_original      BOOLEAN NOT NULL,
+    PRIMARY KEY (bill_id, member_id)
+);
+CREATE INDEX idx_bill_cosponsors_member ON voting.bill_cosponsors (member_id);
+CREATE TABLE voting.bill_summaries (
+    bill_id      UUID NOT NULL REFERENCES voting.bills(id) ON DELETE CASCADE,
+    seq          INT NOT NULL,
+    version_code TEXT,
+    action_date  DATE,
+    action_desc  TEXT,
+    update_date  TIMESTAMPTZ,
+    text         TEXT NOT NULL,
+    PRIMARY KEY (bill_id, seq)
+);
+-- The bill <-> roll call link, straight from BILLSTATUS actions/recordedVotes. Load order doesn't matter.
+CREATE TABLE voting.bill_recorded_votes (
+    bill_id     UUID NOT NULL REFERENCES voting.bills(id) ON DELETE CASCADE,
+    chamber     TEXT NOT NULL CHECK (chamber IN ('house', 'senate')),
+    congress    INT NOT NULL,
+    session     INT NOT NULL,
+    roll_number INT NOT NULL,
+    PRIMARY KEY (bill_id, chamber, congress, session, roll_number)
+);
+CREATE INDEX idx_bill_recorded_votes_roll ON voting.bill_recorded_votes (chamber, congress, session, roll_number);
+```
+
+`packages/api` reads `votes.bill_id` and the dropped party columns. It is already broken against this schema
+and is rewritten in M4; say so in the commit message.
+
+**CI changes** (`.github/workflows/ci.yml`), so tests see production's privileges:
+1. After the service starts, as the container superuser (`dw`), stand in for what RDS gives `dw_admin`:
+   ```sql
+   CREATE ROLE dw_admin LOGIN PASSWORD 'dw_admin' CREATEROLE CREATEDB;  -- the RDS master user has both
+   ALTER DATABASE democracy_watch OWNER TO dw_admin;
+   -- pgvector isn't a trusted extension: only a superuser (on RDS, rds_superuser) may create it.
+   CREATE EXTENSION IF NOT EXISTS vector;
+   CREATE EXTENSION IF NOT EXISTS pg_trgm;
+   ```
+   001 uses `IF NOT EXISTS`, so it then succeeds as `dw_admin`. (`CREATEDB` is needed: app-role.sql's
+   `ALTER ROLE … NOCREATEDB` fails without it on PG16+.)
+2. As `dw_admin`: migrate, migrate again (the idempotency check), seed (`pnpm --filter @democracy-watch/database seed`),
+   then `DW_APP_PASSWORD=dw_app_ci_only_password pnpm --filter @democracy-watch/database app-role` (the script
+   refuses passwords under 16 characters). All three scripts read `DATABASE_URL`, which the job sets to the
+   superuser, so these steps override it: `DATABASE_URL=postgres://dw_admin:dw_admin@localhost:5432/democracy_watch`.
+   Without the override the migrations silently run as superuser.
+3. Export `DATABASE_URL` (Node tests; unchanged, superuser is fine for the ledger tests) and
+   `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_INGEST=postgres://dw_app:dw_app_ci_only_password@localhost:5432/democracy_watch`
+   (the migration test and the ingest tests connect as `dw_app` through it).
+4. Add that variable to `turbo.json` `test.env`. **Strict env mode silently strips undeclared variables, and
+   the ingest tests would then skip instead of failing** (the M1 lesson).
+
+**Test** (`migrations-015-017.integration.test.ts`, real-Postgres gate): connect as `dw_app` and assert it can
+INSERT/UPDATE/DELETE every new table and `nextval` the `fetch_log` sequence, cannot `CREATE TABLE`, and that
+inserting a second `running` run for one source group violates `idx_ingest_runs_one_running`. Run locally in a
+scratch database on `dw-pg-test` set up exactly as CI step 1, then push and watch CI. **Commit.**
+
+### Task 4: The ledger in workerd (~6 h)
+
+The queue (`work-items.ts`), the limiter (`rate-limit.ts`) and `fetchWithRetry` are correct SQL and logic but
+can't load in a Worker: they import a module-level `pg.Pool`, and the `@democracy-watch/shared` barrel pulls in
+the AWS SDK, pino and `fs`. Move them behind an injected database handle, and add the operations the ingest
+design needs.
+
+**Files:**
+- Create: `packages/shared/src/ledger/{index.ts,types.ts,work-items.ts,rate-limit.ts,fetch-with-retry.ts}`
+- Delete: `packages/shared/src/queue/work-items.ts`, `packages/shared/src/queue/rate-limit.ts`,
+  `packages/shared/src/http/fetch-with-retry.ts` (moved, not copied)
+- Modify: `packages/shared/src/index.ts` (re-export `./ledger` plus `nodeDb()`), `packages/shared/package.json`
+  (`exports`, `pg` → `^8.23.1`)
+- Move and update: the existing tests under `packages/shared/src/queue/__tests__/` and
+  `packages/shared/src/http/__tests__/` → `packages/shared/src/ledger/__tests__/`
+
+**The injected handle** (`ledger/types.ts`). Both `pg.Client` and `pg.Pool` satisfy it, so Node code passes the
+pool and Workers pass a per-invocation client:
+
+```ts
+export interface Queryable {
+  query<R extends Record<string, unknown> = Record<string, unknown>>(
+    text: string, params?: unknown[],
+  ): Promise<{ rows: R[]; rowCount: number | null }>;
+}
+export interface LedgerLogger {
+  info(event: string, fields?: Record<string, unknown>): void;
+  warn(event: string, fields?: Record<string, unknown>): void;
+  error(event: string, fields?: Record<string, unknown>): void;
+}
+export const silentLogger: LedgerLogger = { info() {}, warn() {}, error() {} };
+```
+
+**Rules for `src/ledger/**`:** no imports from outside `src/ledger/` and no Node built-ins (a test asserts this
+by scanning the files' import lines). Every exported function takes `db: Queryable` as its first parameter. The
+SQL of the existing functions does not change. `BucketKey` becomes `string`.
+
+**`package.json`:** keep `main`/`types` for Node consumers and add
+
+```json
+"exports": {
+  ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+  "./ledger": { "types": "./src/ledger/index.ts", "default": "./src/ledger/index.ts" }
+}
+```
+
+so the Worker bundles the TypeScript source directly (wrangler's esbuild and the vitest plugin both handle it).
+Before adding `exports`, confirm nothing imports a deep path: `grep -rn "@democracy-watch/shared/" packages --include='*.ts'`.
+
+**New operations** (each with a failing test first, unit tests against a fake `Queryable` plus real-Postgres
+tests through the existing `integration-db.ts` gate):
+
+1. `upsertWork(db, kind, items: {naturalKey, version, payload?, priority?}[], {runId, maxAttempts})` →
+   `{created, rearmed, skippedClaimed}`.
+   One statement. Inserts new rows. For existing rows whose `version` differs and whose status is not
+   `claimed`: set `status='pending'`, `attempts=0`, `version`, `payload`, `run_id`, `run_after=NOW()`,
+   `last_error=NULL`. **Dead rows are re-armed too.** Same-version rows are untouched.
+
+   ```sql
+   INSERT INTO ops.work_items (kind, natural_key, version, payload, priority, max_attempts, run_id)
+   SELECT $1, k, v, COALESCE(p, '{}'::jsonb), COALESCE(pr, 0), $6, $7 FROM UNNEST($2::text[], $3::text[], $4::jsonb[], $5::int[]) AS t(k, v, p, pr)
+   ON CONFLICT (kind, natural_key) DO UPDATE
+     SET status = 'pending', attempts = 0, version = EXCLUDED.version, payload = EXCLUDED.payload,
+         run_id = EXCLUDED.run_id, run_after = NOW(), last_error = NULL, updated_at = NOW()
+     WHERE ops.work_items.version IS DISTINCT FROM EXCLUDED.version
+       AND ops.work_items.status <> 'claimed'
+   RETURNING (xmax = 0) AS created
+   ```
+   (Rows filtered out by the `WHERE` return nothing, so `created` + `rearmed` = rows returned.) A second query
+   in the same call returns `skippedClaimed`: keys that exist with a different version but are `claimed`.
+   Callers that must not lose a re-arm (the FEC filter and fetch) roll back and `fail` when it is non-empty.
+2. `claimKinds(db, kinds: string[], workerId, {limit, leaseSeconds})`: `claim` generalized to a priority-ordered
+   kind list (`kind = ANY($1)`, ordered by `array_position($1, kind)`, then `priority DESC, run_after,
+   created_at`). Keeps the `attempts < max_attempts` guard and the claim-time `attempts + 1`.
+3. `succeedMany(db, ids: string[], workerId, result?)` → number updated. Fenced on `status='claimed' AND
+   claimed_by=$workerId`. **The caller runs it inside its data transaction and rolls back if the count is short.**
+4. `failPermanent(db, id, workerId, error)` → `'dead' | 'lost'`. Dead now, regardless of attempts.
+5. `defer(db, id, workerId, reason, delaySeconds)` → `'pending' | 'dead' | 'lost'`. Back to pending with
+   `run_after = NOW() + delay`; dead if attempts are exhausted. (It still counts the claim's attempt, so an
+   unresolvable dependency eventually dead-letters instead of looping forever.)
+6. Lane leases on `ops.drain_lanes` (table from Task 3):
+   ```sql
+   -- acquire: returns the lane number, or no row if all lanes are busy
+   UPDATE ops.drain_lanes SET holder = $1, lease_expires_at = NOW() + make_interval(secs => $2), updated_at = NOW()
+   WHERE pool = $4
+     AND lane = (SELECT lane FROM ops.drain_lanes
+                 WHERE pool = $4 AND lane <= $3 AND (lease_expires_at IS NULL OR lease_expires_at < NOW())
+                 ORDER BY lane FOR UPDATE SKIP LOCKED LIMIT 1)
+   RETURNING lane
+   -- release: UPDATE ops.drain_lanes SET holder = NULL, lease_expires_at = NULL
+   --          WHERE pool = $3 AND lane = $1 AND holder = $2
+   ```
+7. `takeTokens(db, key, n)`: `tryConsume` in a loop with in-invocation sleeps, but **throws if `n > capacity`**
+   (the caller must split), and returns the total wait. `fetchWithRetry` takes an optional
+   `limiter: { take(key: string): Promise<void>; penalize(key: string, ms: number): Promise<void> }` instead of
+   importing the bucket module, and an optional `fetchImpl` (default `globalThis.fetch`) so Worker handlers pass
+   `deps.fetch`.
+
+**Integration properties to add** (from `docs/integration-test-requirements.md`, through the real-Postgres
+gate): **#4** fencing after reclaim (worker A's lease expires, B reclaims and succeeds, A's `succeedMany`
+returns 0), and **#15** (`NOW()` freezes inside a caller's transaction: a claim and a reap inside one transaction
+see the same instant, so the lane loop must not wrap them together). Keep #1, #2 and #10 green through
+`nodeDb()`.
+
+**Run:** `pnpm --filter @democracy-watch/shared build && DATABASE_URL=postgres://dw:dw@127.0.0.1:54329/democracy_watch pnpm --filter @democracy-watch/shared test`
+(local container `dw-pg-test`, migrated to 015 first (Task 3); its password comes from `docker inspect`, never
+typed). Lane tests lease lanes in a private pool `it.<uuid>` that the test inserts and deletes. Then the whole repo:
+`pnpm build && pnpm -r exec tsc --noEmit && pnpm test`. **Commit** (one commit per new operation is fine).
+
+### Task 5: Admin window 1 (**[Daniel]**, ~2 h)
+
+Apply 015–017 to RDS, then create the two new resources.
+
+1. Open the operator /32: `cdk deploy DemocracyWatch-Data -c adminCidr=<current ip>/32` (as in M1 Task 15).
+2. Migrate as `dw_admin` over verify-full (build the URL as in M1 Task 15; password into a shell variable).
+   Expect `Running 015_ops_ingest`, `016_members`, `017_voting`, and nothing on a second run.
+   Then seed reference data as `dw_admin` over the same URL: `pnpm --filter @democracy-watch/database seed`
+   (idempotent). **RDS has never been seeded**, and every member row needs `public.states`.
+3. Verify `SELECT count(*) FROM public.states` = 56 (50 states, DC, 5 territories), then as `dw_app` the same
+   checks as Task 3's test (a short `psql` script; output filtered with
+   `grep -v "$PW"`).
+4. Close the /32: redeploy without `-c adminCidr`. Confirm the security group again holds only the 15 CIDRs.
+5. Create the uncached Hyperdrive config. Check the flag names first with `npx wrangler hyperdrive create --help`:
+   ```bash
+   APP_PW=$(aws secretsmanager get-secret-value --profile vpcopilot --secret-id democracy-watch/dw_app \
+            --query SecretString --output text | jq -r .password)
+   npx wrangler hyperdrive create dw-ingest --origin-host <endpoint> --origin-port 5432 \
+     --database democracy_watch --origin-user dw_app --origin-password "$APP_PW" \
+     --sslmode verify-full --ca-certificate-id <id from M1 Task 16> \
+     --origin-connection-limit 10 --caching-disabled
+   unset APP_PW
+   ```
+6. Create the bucket and its lifecycle rule:
+   `npx wrangler r2 bucket create dw-raw`, then a rule deleting objects under `stage/` after 30 days
+   (`npx wrangler r2 bucket lifecycle add --help` for the syntax). No public access, no custom domain.
+7. Record the Hyperdrive id and the bucket in Results.
+
+### Task 6: Spike S2, the FEC member stream-filter in a Worker (**[Daniel]**, ~3 h; needs Tasks 2 and 5)
+
+**Question:** can one Worker invocation range-GET a `by_date` member of `indiv24`/`indiv26`, archive it to R2,
+then inflate it with `DecompressionStream('deflate-raw')` and filter it line by line, within the CPU budget?
+
+**Files:** `packages/ingest/spikes/fec-filter/` (throwaway, deleted at the end of the task). It must be deployed
+(`wrangler tail` doesn't attach to `dev --remote`) and it writes to `dw-raw`, hence **[Daniel]**. Its
+`wrangler.jsonc` sets `workers_dev: false`, `preview_urls: false`, `limits.cpu_ms: 300000` and no routes, and it
+runs each step from `scheduled()` (as lane 4 will) on a temporary `*/5 * * * *` cron. Without `cpu_ms` the
+default 30 s CPU cap would fail the spike for the wrong reason. At the end: `npx wrangler delete`, delete its R2
+objects, and record both in Results.
+
+1. Read the zip's end-of-central-directory with two Range GETs (the last 64 KB, then the central directory). Pick
+   the **largest** `by_date` member of each zip.
+2. Read its local header (30 bytes plus the name and extra lengths; **the local extra length can differ from the
+   central directory's**) to find the data offset. Send `If-Match: <the zip's ETag>` on both Range GETs and
+   confirm S3 honours it through the fec.gov 302 (Task 21 relies on a mid-week regeneration answering 412, not
+   different bytes). Range-GET exactly `compressed_size` bytes into
+   `RAW.put(key, body.pipeThrough(new FixedLengthStream(csize)))`.
+3. Second invocation: `RAW.get`, inflate, split lines on `0x0a` at the byte level (a line can straddle chunks),
+   keep a line if its first 9 bytes (`CMTE_ID`) are in a `Set` of 6,900 synthetic-but-realistic IDs (use the
+   real S5 list from the Q8 work if available), count kept and total lines, and compute a running CRC32 and byte
+   count. Try `node:zlib`'s `crc32` under `nodejs_compat` first; fall back to a table-driven JS CRC32.
+4. Measure CPU with `wrangler tail` (the `cpuTime` field) and Workers Logs.
+
+**Pass:** the largest member takes ≤ 90 s CPU, memory stays bounded, and the CRC32 and byte count match the
+central directory. **If it fails:** the Container fallback (**[Daniel]**: `basic` or `standard-1`, `max_instances`
+1; it writes the same `stage/` parts to R2 over the S3 API and **never** connects to RDS; +10–14 h, under $1 a
+month). Task 21 is then rewritten around it; Tasks 20 and 22 are unchanged.
+
+### Task 7: Spike S3, `UNNEST` upsert throughput through `dw-ingest` (**[Daniel]**, ~2 h; needs Task 5)
+
+It writes to production RDS and spends T4g CPU credits, hence **[Daniel]**. A throwaway Worker (`workers_dev:
+false`, `preview_urls: false`, no routes, run from a temporary cron, `npx wrangler delete` at the end) that upserts synthetic rows into
+a temporary kind-scoped table shape. **Use only `ops.fetch_log`** (it exists, `dw_app` can write it, and it has
+a natural index): insert batches of 1k, 2k and 5k rows with `INSERT … SELECT FROM UNNEST(...)`, measure p50/p95
+statement time over 20 batches each, then `DELETE` them by `kind = 'spike.<uuid>'`. Watch `CPUUtilization` and
+`CPUCreditBalance` in CloudWatch during and after.
+
+**Pass:** 5k-row upserts at p95 under 5 s. **If not:** drop to 2k rows and one heavy lane (`LANES` stays 4 but
+lane 4 loses `fec.part.load`). Record the numbers; Task 22 uses them.
+
+### Task 8: Spike S4, FEC `SUB_ID` stability between weekly versions (~1.5 h; after 2026-12-13 17:00 UTC)
+
+Local only, with DuckDB in a scratch virtualenv (never in the repo). Download `indiv26.zip` again after the
+2026-12-13 Sunday regeneration and compare it with the 2026-12-06 version:
+- how many `SUB_ID`s are shared, added and removed;
+- of the shared ones, how many have identical content in every column;
+- which `by_date` members changed CRC32, and whether member names and boundaries moved.
+
+**Pass:** ≥ 99.9% of shared `SUB_ID`s have identical content. Then weekly loads touch only changed rows.
+**If not:** the design stays correct (upserts compare content), but weekly 2026 loads approach a full upsert
+(about 1–2 h of database time a week). Record which.
+
+### Task 9: Scaffold `packages/ingest` (~8 h)
+
+**Files** (same shape as `packages/edge-health`; commit `worker-configuration.d.ts`):
+- `packages/ingest/{package.json,wrangler.jsonc,tsconfig.json,vitest.config.ts,worker-configuration.d.ts}`
+- `packages/ingest/src/index.ts`: `scheduled()` switch on `event.cron`, `export { IngestAdmin }`
+- `packages/ingest/src/db.ts`: `withClient`, `inTransaction`
+- `packages/ingest/src/lanes.ts`: lane acquisition and the drain loop (the kind registry is Task 10's `registry.ts`)
+- `packages/ingest/src/fetch.ts`: `fetchSource` (limiter, retries, conditional GET, content checks, `fetch_log`)
+- `packages/ingest/src/archive.ts`: `archiveBytes` (sha256, R2 put, `ops.raw_objects`, `ops.source_files`)
+- `packages/ingest/src/admin.ts`: the `IngestAdmin` Workflow
+- `packages/ingest/src/log.ts`: the JSON logger (implements `LedgerLogger`)
+- Tests under `packages/ingest/test/`
+
+**`package.json`:** name `@democracy-watch/ingest`, `"type": "module"`, scripts `dev`, `deploy`, `types`,
+`typecheck`, `test` as in edge-health. Dependencies: `@democracy-watch/shared` (`workspace:*`; imports only
+`@democracy-watch/shared/ledger`), `pg ^8.23.1`, `fast-xml-parser ^5.3.4`. Dev dependencies as in edge-health
+(including the **`vite ^8.0.16` pin**) plus `@types/pg`.
+
+**`wrangler.jsonc`:**
+
+```jsonc
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "democracy-watch-ingest",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  // pg needs node:net/tls shims; on Workers it connects through cloudflare:sockets.
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  // No public surface at all: cron and the admin Workflow are the only entry points. workers.dev would expose
+  // the account's shared Railhead subdomain.
+  "workers_dev": false,
+  "preview_urls": false,
+  // Cron invocations get 5 min CPU at intervals under 1 h; ask for all of it (Workers Paid).
+  "limits": { "cpu_ms": 300000 },
+  "triggers": {
+    "crons": [
+      "* * * * *",      // lane tick: drain up to 9 min per lane
+      "*/10 * * * *",   // finalizer: reap, advance phases, assertions, prune
+      "15 8 * * *"      // planner: after FEC's ~06:40 UTC daily refresh
+    ]
+  },
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE_INGEST",
+      // dw-ingest: dw_app, caching DISABLED (claims and existence checks must never be stale), origin limit 10.
+      "id": "<id from Task 5>",
+      // CI's credentials; locally, set CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_INGEST instead.
+      "localConnectionString": "postgres://dw_app:dw_app_ci_only_password@localhost:5432/democracy_watch"
+    }
+  ],
+  "r2_buckets": [{ "binding": "RAW", "bucket_name": "dw-raw" }],
+  "workflows": [{ "name": "ingest-admin", "binding": "ADMIN_WF", "class_name": "IngestAdmin" }],
+  "vars": {
+    "LANES": "4",
+    "INGEST_PAUSE": "",        // any non-empty value: the crons return at once (checked in scheduled());
+                               // IngestAdmin ops, including replan, still run
+    "INGEST_FAULT_AFTER": "",  // drills only: throw inside the Nth batch transaction of each invocation
+    "INGEST_OFFLINE": ""       // rebuild drill only (Task 25): no upstream fetches, R2 writes only under
+                               // rebuild-drill/, nothing written to index/ or manifest/
+  }
+}
+```
+
+**`db.ts`** (the edge-health pattern, generalized):
+
+```ts
+import { Client } from 'pg';
+
+export async function withClient<T>(env: Env, ctx: ExecutionContext, fn: (c: Client) => Promise<T>): Promise<T> {
+  const client = new Client({
+    connectionString: env.HYPERDRIVE_INGEST.connectionString,
+    connectionTimeoutMillis: 10_000,
+    query_timeout: 55_000,          // under Hyperdrive's 60 s cap; dw_app's own statement_timeout is 30 s
+  });
+  let closing = false;              // pg-cloudflare's end() raises a code-less TypeError: not a real error
+  client.on('error', (e) => { if (!closing) log.error('ingest_db_client_error', describe(e)); });
+  await client.connect();
+  try { return await fn(client); }
+  finally { closing = true; ctx.waitUntil(client.end().catch(() => {})); }
+}
+
+export async function inTransaction<T>(c: Client, fn: () => Promise<T>): Promise<T> {
+  await c.query('BEGIN');
+  try { const r = await fn(); await c.query('COMMIT'); return r; }
+  catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
+}
+```
+
+**The drain loop** (`lanes.ts`):
+
+```ts
+export interface KindHandler {
+  kind: string;
+  group: string;                   // 'congress' | 'fec' | 'geo'; an 'fec' handler serves runs of both fec-2024
+                                   // and fec-2026 and takes the cycle from the run's config
+  phase: string;                   // the run phase whose items it processes
+  bucket: string | null;           // rate-limit bucket for its host
+  batch: number;                   // items claimed at once
+  leaseSeconds: number;            // 720 light, 840 heavy
+  exclusive?: boolean;             // FEC fetch/filter: one item, then end the invocation
+  process(items: WorkItem[], c: Client, deps: Deps): Promise<void>;  // must succeedMany inside its transaction
+}
+```
+
+- `Deps` = `{ env, fetch, raw, log, workerId, now }`. `fetch` is injected (production passes `globalThis.fetch`)
+  so tests serve fixtures and count requests per URL.
+- `scheduled()` returns at once if `INGEST_PAUSE` is set. Otherwise acquire a lane in pool `prod` (Task 4 SQL)
+  with a 14-minute lease (under the 15-minute wall limit); if none, return.
+- Loop until 9 minutes of wall time (no `exclusive` or `fec.part.load` item starts after 7 minutes):
+  `reapExpiredLeases`, then `claimKinds(laneKinds, workerId, {limit:
+  handler.batch})` for the first kind with eligible work; run the handler; on a thrown error, `fail` every item
+  still claimed by this worker (the ledger's backoff applies); stop if nothing was claimed.
+- Release the lane in `finally`.
+- `workerId` = `lane-{n}-{crypto.randomUUID()}` per invocation.
+- `INGEST_FAULT_AFTER=N`: the Nth batch transaction throws after its parent upserts and before its child
+  writes and `succeedMany`. It logs `ingest_fault_injected` (lane, kind, batch) first, so a drill can prove the
+  fault fired. Used by the resume tests and the production drill only.
+
+**`fetch.ts`:** `fetchSource(deps, {url, bucket, kind, naturalKey, conditional?: {etag, lastModified},
+redirect?, range?, check})` returns `{status: 'ok' | 'not-modified' | 'missing', bytes?, headers}`.
+- Every request goes through `deps.fetch`, never the global. With `INGEST_OFFLINE` set it throws. A forced item
+  (`payload.force`) never calls it: the handler reads `raw/sha256/…` for `payload.sha256` and bypasses skip rule 2.
+  Before touching `ops.source_files` it upserts `ops.raw_objects` from the R2 object's size and custom metadata
+  (url, fetched_at, etag, last_modified), because in a fresh database (the rebuild) the foreign key would fail.
+- Takes a token before every attempt; `fetchWithRetry` semantics (timeouts, 408/425/429/5xx retries,
+  `Retry-After`, `penalize` on 429/503); writes one `ops.fetch_log` row per attempt.
+- `check` is the per-source content rule: House rejects a body that doesn't start with `<?xml` and contain
+  `<rollcall-vote` (**the 65-byte error body is transient: retry, never parse**); Senate treats a 301 as
+  `missing`; JSON sources must parse; zips must start with `PK`.
+
+**`archive.ts`:** `archiveBytes(deps, {bytes, url, contentType, etag, lastModified, source, naturalKey,
+parserVersion})` computes sha256 with `crypto.subtle.digest`, puts to `raw/sha256/{aa}/{bb}/{sha}` only if
+`RAW.head` misses, upserts `ops.raw_objects`, and returns `{sha256, unchanged}` where `unchanged` = the sha and
+`parser_version` both equal `ops.source_files`. The caller updates `ops.source_files` **inside its data
+transaction**, so a rolled-back batch is re-applied next time.
+
+**`IngestAdmin`:** a Workflow whose `run(event, step)` switches on `event.payload.op`: `stats`
+(`getQueueStats` + latest runs and failed assertions), `dead` (`getDeadItems`, 100), `redrive {kind}`, `replan
+{group}` (runs the planner for one group now), `reparse {kind}` (re-arms a kind's items with version
+`reparse-<timestamp>` and payload `{force: true, sha256: <ops.source_files.current_sha256>}`, so they replay from
+R2 with no upstream request), `fec-reload {cycle, allowShrink?}`, `analyze {tables}` (runs `ANALYZE` as `dw_app`, with `SET LOCAL statement_timeout = '55s'` in its
+transaction), `assertions {group}` (read-only: every `ops.count_assertions` row of the group's latest finished
+run),
+and `rebuild {sources}` (Task 25). Each op is one `step.do` with a fresh
+client. Usage: `npx wrangler workflows trigger ingest-admin '{"op":"stats"}'`, then
+`npx wrangler workflows instances describe ingest-admin <id> --json | jq` (without `--json` the step output is cut
+at 5,000 characters).
+
+**Tests** (workerd, `@cloudflare/vitest-plugin`; DB tests gated on `DB_TESTS` exactly as edge-health does,
+with `HYPERDRIVE_INGEST` from the CI variable):
+- the lane loop never exceeds `LANES` concurrent lanes (run 6 ticks concurrently against 4 lanes in a private pool: 4 drain,
+  2 exit after one query);
+- a paused system claims nothing;
+- `fetchSource` retries the House 65-byte body and never returns it as `ok` (with an injected `deps.fetch` stub);
+  a Senate 301 is `missing`; a 304 is `not-modified`;
+- `archiveBytes` puts once for identical bytes (second call: `RAW.head` hit, no put);
+- a handler error leaves no item `claimed` (all failed back to pending with `run_after` in the future);
+- `INGEST_FAULT_AFTER` rolls back the faulted batch completely and logs `ingest_fault_injected`;
+- a `reparse` item whose sha and parser_version are unchanged still rewrites its rows and makes no upstream request;
+- with `INGEST_OFFLINE` set, `fetchSource` throws and an R2 put outside `rebuild-drill/` throws.
+
+**Commit** after each green test group.
+
+### Task 10: The run framework and the congress calendar (~6 h)
+
+**Files:** `packages/ingest/src/{runs.ts,calendar.ts,registry.ts,finalizer.ts,planner/index.ts,assert.ts}`, tests.
+
+**`calendar.ts`** (pure functions, unit-tested with a fake clock):
+
+```ts
+// A congress starts on January 3 of the odd year after the election.
+export function congressOn(date: Date): number {
+  const y = date.getUTCFullYear();
+  const beforeJan3 = date.getUTCMonth() === 0 && date.getUTCDate() < 3;
+  const effectiveYear = beforeJan3 ? y - 1 : y;
+  return Math.floor((effectiveYear - 1789) / 2) + 1;
+}
+export function houseYear(congress: number, session: 1 | 2): number { return 2 * congress + 1787 + (session - 1); }
+// Every congress from the 118th through the current one, so the 120th stays planned after the 121st begins.
+export function configuredCongresses(date: Date): number[] {
+  const cur = congressOn(date);
+  return Array.from({ length: cur - 118 + 1 }, (_, i) => 118 + i);
+}
+// Only sessions whose calendar year has started.
+export function sessionsToPlan(congress: number, date: Date): (1 | 2)[] {
+  return ([1, 2] as const).filter((s) => houseYear(congress, s) <= date.getUTCFullYear());
+}
+// "Zero so far" is acceptable for a session only until Feb 15 of its year.
+export function emptyIsOk(congress: number, session: 1 | 2, date: Date): boolean {
+  return date < new Date(Date.UTC(houseYear(congress, session), 1, 15));
+}
+```
+
+Tests at 2027-01-02, 2027-01-03, 2027-01-04 and 2027-02-16 (`congressOn` → 119, 120, 120, 120;
+`emptyIsOk(120, 1, …)` → true, true, true, false); `houseYear(118, 1) = 2023`, `houseYear(119, 2) = 2026`;
+`sessionsToPlan(120, 2027-03-01)` = [1]; an empty 120/2 is OK on 2028-01-10 and an error on 2028-02-16;
+`configuredCongresses(2029-01-03)` = [118, 119, 120, 121].
+
+**`registry.ts`:** every `KindHandler` declares `{group, phase}`. Each phase may declare an `enqueue(run)` step
+(the planner runs it for a new run's first phase; the finalizer runs it once on each advance, idempotently via
+`upsertWork` keys that include the run) and, for single-statement phases, a `phase.step` handler keyed
+`{run_id}/{phase}`. The lane loop and the planner take the registry as a parameter, so tests register `it.<uuid>`
+kinds and groups.
+
+**`runs.ts`:** `startRun(c, group, phase, config)` (catches the unique violation → returns the existing running
+run), `advancePhase`, `failRun(reason)`, `finishRun`, `abandonStaleRuns` (running > 7 days → abandoned; its
+items persist and the next run re-plans them). `putManifest(c, deps, {runId, source, scope, keys})` sorts the
+keys, writes them to `manifest/{source}/{scope}/{run_id}.txt`, and inserts `ops.source_manifests`. On a 304, or
+when the index item wasn't re-armed, the planner reads the keys from the stored body (Architecture › Runs).
+
+**`finalizer.ts`** (the `*/10` cron): reap expired leases; `abandonStaleRuns`; for each running run, if every
+item with its `run_id` in the current phase is `succeeded` and none is `dead`, advance (the `assert` phase
+enqueues `assert.chunk` items); if any is dead, `failRun` with the dead item list in `error`; when a run finishes,
+write the rebuild index (`index/{source}/{run_id}.jsonl`, then `index/{source}/latest`) unless `INGEST_OFFLINE`
+is set; prune `ops.fetch_log` older than 30 days. The index files ship with M2a (Task 15), so production holds
+them long before the Task 25 drill.
+
+**`assert.ts`:** `assert.chunk` items carry `{check, scope, chunk}`. The generic key-set check streams the
+manifest's keys from R2 in chunks of 5,000 and runs
+`SELECT k FROM UNNEST($1::text[]) k WHERE NOT EXISTS (<check's key query>)`, recording `expected`, `actual` and
+up to 50 missing keys in `ops.count_assertions`. Each check registers its key query (e.g. for House rolls:
+`SELECT 1 FROM voting.roll_calls r WHERE r.chamber='house' AND 'house/'||r.congress||'/'||r.session||'/'||r.roll_call_number = k`).
+
+**Tests:** a run cannot start twice for one group; a phase doesn't advance while an item is pending; a dead item
+fails the run and names the item; a key-set check with 12,345 expected keys and 3 missing (crossing the 5,000
+chunk boundary) reports exactly those 3; the planner enqueues only the current phase's kinds; a 304 on an index
+still yields a manifest of N keys; an empty manifest fails unless `emptyIsOk`; the index file is written when a
+run finishes and not when `INGEST_OFFLINE` is set. **Commit.**
+
+### Task 11: Members, terms and committees (~4 h)
+
+**Files:** `packages/ingest/src/sources/legislators.ts`, `packages/ingest/src/parse/json-array-stream.ts`, tests,
+fixtures (trimmed copies of the four files: 20 current members including one senator appointed mid-term, one
+with two FEC ids, one House-to-Senate switcher; 10 historical members, 3 with terms ending after 2023-01-03).
+
+- **Kind** `legis.file`, bucket `unitedstates.github.io`, 4 items keyed by file name, version = ETag.
+- `legislators-historical.json` (13.5 MB) is scanned with a **streaming top-level array splitter** (tracks
+  depth and string/escape state; emits each element's text for `JSON.parse`). Keep only people with any term
+  ending on or after 2023-01-03. Test it on a fixture where an element contains `]`, `{` and escaped quotes in
+  strings.
+- **Writes** (one transaction per file):
+  - `members.members` upsert on `bioguide_id`: names, `fec_ids`, `lis_member_id`, `icpsr_id`, `wikidata_id`,
+    `ballotpedia_id`, `opensecrets_id`, `govtrack_id`, `thomas_id`, `votesmart_id`; `party`, `state_code`,
+    `chamber`, `district`, `current_term_start`/`end` from the **latest** term; `is_active` = present in
+    `legislators-current.json`; `website_url` = latest term `url`; `src_sha256`.
+  - `members.member_terms`: replace that member's terms (DELETE by member, then UNNEST INSERT) in the same
+    transaction. Chamber `rep` → `house`, `sen` → `senate`.
+  - Committees (code = `thomas_id`; subcommittees as `{parent}{sub thomas_id}` with `parent_committee_id`) and
+    current-congress memberships (`side`, `rank`, `title`), replaced per file.
+  - The `committee-membership-current.json` item defers (60 s) until the `legislators-current.json` and
+    `committees-current.json` items have succeeded at their current versions (`max_attempts` 20 for this kind,
+    since each defer counts an attempt). An unknown bioguide or committee code → defer, never a partial write.
+- Members that drop out of both files are **never deleted** (votes reference them); they keep their last state.
+- **Manifest/assertions:** the bioguide key set of everyone kept (556 for the 119th today), committee and
+  subcommittee counts, assignment count.
+- **Unit tests** on the fixtures for every mapping above, and that a member with no `fec` id gets `{}`.
+
+**Commit.**
+
+### Task 12: House roll calls (~6 h)
+
+**Files:** `packages/ingest/src/sources/house.ts`, `packages/ingest/src/parse/house-clerk.ts` (ported from
+`packages/ingestion/src/congress/house-clerk.ts`), `packages/ingest/src/vote-types.ts`,
+`packages/ingest/src/vote-type-map.json`, tests, fixtures: rolls 2025/2 (Speaker election), one `Aye`/`No`
+recorded vote, one quorum call, one with 432 rows, a vote on an amendment, the 65-byte error body.
+
+**Index (the planner):** per configured congress and each of `sessionsToPlan(c, today)` (year from `houseYear`),
+probe upward from the
+highest roll already loaded: `Range: bytes=0-255` GETs looking for `<rollcall-vote`, doubling the step until a
+miss, then binary search; **confirm the end twice** (N exists, N+1 and N+2 don't). Cross-check with
+`GET https://api.congress.gov/v3/house-vote/{c}/{s}?limit=1&api_key=…` (`pagination.count`): **if the API
+count exceeds N, fail the run** (the probe stopped early); if it is smaller, warn (the API's 118th coverage is
+unverified). Manifest: keys `house/{c}/{s}/1..N`. A session with no rolls follows `emptyIsOk(c, s, today)`.
+
+**Item** (kind `vote.house`, key `house/{c}/{s}/{roll}`, the manifest's key; the URL year comes from `houseYear`;
+batch 10):
+- Fetch; content check (Task 9); archive; skip rule.
+- Parse; **congress, session and roll number come from the XML**; if the URL year disagrees, `failPermanent`.
+  The port changes the old parser's "use today's date" fallback into a thrown error. Store `vote_question` and
+  `document_ref` (from `legis-num`, normalized to `{congress}/{type}/{number}`, e.g. `119/hr/1`).
+- Positions: `Yea`/`Aye` → Yea, `Nay`/`No` → Nay, `Present`, `Not Voting`; anything else (Speaker candidates)
+  → `Other`, with the text kept in `position_raw`.
+- **Vote types are resolved in SQL, not at parse time**, so fixing the map never needs a reparse. At the start of
+  every planner run, `vote-types.ts` upserts `voting.vote_types` and then `voting.vote_type_map` from
+  `vote-type-map.json` (no migration window needed). The congress `link` phase then runs:
+
+  ```sql
+  UPDATE voting.roll_calls r SET vote_type_code = m.code
+  FROM voting.vote_type_map m
+  WHERE m.chamber = r.chamber
+    AND m.raw_value = regexp_replace(btrim(r.vote_question), '\s+', ' ', 'g')
+    AND r.vote_type_code IS DISTINCT FROM m.code
+  ```
+
+  An unmapped question leaves a NULL code and fails the `unmapped_vote_types = 0` assertion (the dead list stays
+  empty); a reviewed addition to the JSON fixes it on the next run. Seed the JSON from the fixtures plus a
+  one-off local script (output kept in the scratchpad, not committed) that fetches every 2023–2026 House and
+  Senate vote question at the bucket rates, so Task 15 fails only on genuinely new questions.
+- **Before BEGIN**, one query finds the batch's unknown members:
+  `SELECT b FROM UNNEST($1::text[]) b WHERE NOT EXISTS (SELECT 1 FROM members.members WHERE bioguide_id = b)`.
+  Exactly the items that reference one are `defer`red (a member not loaded yet); the rest proceed.
+- **One transaction per batch:** upsert `roll_calls` on (congress, chamber, session, roll_call_number) with
+  `DO UPDATE … WHERE (cols…) IS DISTINCT FROM (EXCLUDED.cols…)`. **Then read the ids by natural key**, because
+  `RETURNING` gives nothing for an unchanged row:
+  `SELECT id, congress, session, roll_call_number FROM voting.roll_calls WHERE chamber = 'house' AND
+  (congress, session, roll_call_number) IN (SELECT * FROM UNNEST($1::int[], $2::int[], $3::int[]))` (a batch can
+  mix congresses). Then per roll call
+
+  ```sql
+  WITH v AS (
+    SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[]) AS t(bioguide, position, position_raw, party)
+  ), unmatched AS (
+    SELECT count(*) AS n FROM v LEFT JOIN members.members m ON m.bioguide_id = v.bioguide WHERE m.id IS NULL
+  ), ins AS (
+    INSERT INTO voting.votes (roll_call_id, member_id, position, position_raw, party_at_vote, vote_date)
+    SELECT $1, m.id, v.position, v.position_raw, v.party, $6 FROM v JOIN members.members m ON m.bioguide_id = v.bioguide
+    ON CONFLICT (roll_call_id, member_id) DO UPDATE
+      SET position = EXCLUDED.position, position_raw = EXCLUDED.position_raw, party_at_vote = EXCLUDED.party_at_vote
+      WHERE (voting.votes.position, voting.votes.position_raw, voting.votes.party_at_vote)
+            IS DISTINCT FROM (EXCLUDED.position, EXCLUDED.position_raw, EXCLUDED.party_at_vote)
+    RETURNING 1
+  )
+  SELECT (SELECT n FROM unmatched) AS unmatched, (SELECT count(*) FROM ins) AS written
+  ```
+
+  If `unmatched` > 0 anyway (a race with the pre-check), roll back, `defer` only the offending item, and re-run
+  the rest in a new transaction; never a partial roll call. Then prune members the roll no longer lists:
+  `DELETE FROM voting.votes WHERE roll_call_id = $1 AND member_id NOT IN (SELECT m.id FROM UNNEST($2::text[]) b
+  JOIN members.members m ON m.bioguide_id = b)`; replace `roll_call_party_totals` with one grouped INSERT from the
+  stored vote rows; run the in-item assertion; update `ops.source_files`; `succeedMany`; COMMIT.
+- **In-item assertion**, after the writes and before `succeedMany`: `SELECT count(*) FROM voting.votes WHERE
+  roll_call_id = $1` = number of `<recorded-vote>` elements = the XML totals sum. A mismatch throws and the batch
+  rolls back.
+- **Re-check policy** (planner): rolls voted in the last 14 days are re-armed nightly (version
+  `recheck-{date}`); the whole current session weekly on Sundays; everything on a `PARSER_VERSION` bump.
+
+**Tests:** each fixture's mapping; in a batch where one roll references an unknown bioguide, only that item is
+deferred and the others are written; v2 of a roll with one member removed leaves exactly v2's rows; a forced
+reparse that changes only positions rewrites the votes while the `roll_calls` row's `xmin` is unchanged; a map
+addition fixes a NULL `vote_type_code` on the next link phase without a reparse; a 432-row roll written in one
+statement; the in-item assertion catches a dropped row (mutate the
+parsed array in the test); the probe finds N with a gap-free fixture server and refuses to stop at a single
+transient miss. **Commit.**
+
+### Task 13: Senate roll calls (~3 h)
+
+**Files:** `packages/ingest/src/sources/senate.ts`, `packages/ingest/src/parse/senate-lis.ts` (ported from
+`senate-clerk.ts`), tests, fixtures: `vote_menu_119_2.xml`, a 99-member vote, a cloture vote, an impeachment
+vote with Guilty/Not Guilty (find one in the 116th if none exists since; otherwise a synthetic variant of a real
+file, labelled as such), an en-bloc entry in a menu.
+
+- **Index:** `vote_menu_{c}_{s}.xml` for each of `sessionsToPlan(c, today)` (bucket `senate.gov`,
+  `If-Modified-Since`). Manifest = its vote numbers; on a 304 they come from the stored body. A 301 on the menu
+  follows `emptyIsOk(c, s, today)`.
+  `vote_date` in the menu has no year: take it from `congress_year`.
+- **Item** (kind `vote.senate`, key `senate/{c}/{s}/{n}`): fetch with `redirect: 'manual'`; a 301 for a listed
+  vote is transient (`fail`); members by `lis_member_id`; party from `<party>`; positions include `Guilty` and
+  `Not Guilty`; `majority_requirement` from the XML; same transaction shape and unmatched-member rule as the
+  House (pre-check and defer by `lis_member_id`; ids read by natural key; unlisted members pruned).
+  `document_ref` from `<document><document_type>` + `<document_number>`.
+- **In-item assertion:** stored rows for the vote = `<member>` elements = the XML `count` block's sum. **Never
+  assert 100.**
+- Same re-check policy as the House.
+
+**Tests:** mapping per fixture; a 301 is retried, not stored; the 99-member vote passes its assertion; a 304 on
+the menu still yields a manifest of N keys, and a vote missing from the database fails the run. **Commit.**
+
+### Task 14: Resume, fencing and replay tests in CI (~4 h)
+
+**File:** `packages/ingest/test/resume.integration.test.ts` (real Postgres via `HYPERDRIVE_INGEST`, R2 via
+Miniflare, upstream via an injected `deps.fetch` fixture server that counts requests per URL; lanes in a private
+pool, kinds and group `it.<uuid>…`).
+
+1. **Interrupted backfill.** 23 House roll fixtures at batch size 10 (copies of real files in which the test
+   mechanically rewrites `<congress>` to 901, the roll numbers to 1..23 and the bioguides to synthetic `Z9…`
+   ids, served at `houseYear(901, 1)` URLs),
+   with `INGEST_FAULT_AFTER=2`: batch 2's transaction throws after the roll-call upserts and before the votes.
+   Run the lane loop to completion over repeated ticks. Assert: no roll call exists without its vote rows (no
+   half-written roll); batch 1's URLs were fetched exactly once; final counts equal the manifest; batch 2's
+   items have `attempts = 2`; nothing is dead.
+2. **Lease loss.** Worker A claims, stalls past its lease (shorten it to 2 s); B reclaims and commits; A's
+   commit rolls back because `succeedMany` returned 0, and the data A wrote is not visible.
+3. **Replay is a no-op.** Re-arm the 23 items with `{force: true}` (so skip rule 2 can't short-circuit the
+   upserts) and drain again: zero rows change
+   (`updated_at` and `xmin` unchanged on `roll_calls`; vote rows untouched because of `IS DISTINCT FROM`).
+4. **All-or-nothing roll.** A 432-row roll whose vote insert is forced to fail after the roll-call upsert leaves
+   neither row behind.
+5. **Stale rows are pruned.** v2 of a roll with one member removed, forced through, leaves exactly v2's rows and
+   party totals.
+
+Each test must be seen to fail against a deliberately broken variant (e.g. `succeedMany` outside the
+transaction for test 1). **Commit.**
+
+### Task 15: Deploy M2a, members and votes (**[Daniel]**, ~2 h)
+
+1. Set the Hyperdrive id in `wrangler.jsonc`; regenerate types; `pnpm --filter @democracy-watch/ingest run deploy`
+   with the crons **paused** (`INGEST_PAUSE=1`). Deploying first creates the Worker with workers.dev and preview
+   URLs off; a `secret put` against a Worker that doesn't exist yet would create a placeholder without them.
+2. Daniel enters the secrets: `npx wrangler secret put CONGRESS_API_KEY` and `FEC_API_KEY` (in `packages/ingest`;
+   each put deploys a new version of the paused Worker). Their current location is unknown; if they can't be
+   found, request new keys from api.data.gov (the OpenFEC and Congress.gov APIs share that key system).
+3. Trigger `replan congress` through `IngestAdmin`, inspect `stats` (expected item counts per kind), then
+   deploy with `INGEST_PAUSE=""`.
+4. Watch it drain (`stats` every ~30 min; `wrangler tail` for errors; CloudWatch `CPUCreditBalance` and
+   `FreeStorageSpace`). Expected wall time: members minutes, House about 2,100 rolls at 2/s, Senate about
+   1,700 at 1/s, so a few hours.
+5. **Done when** the congress run (phases `members → votes → link → assert`; `bill.status` joins the `votes` phase in Task 16) reaches
+   `done` with every assertion passed (members, House rolls per session,
+   Senate votes per session, per-roll vote rows, `unmapped_vote_types = 0`, dead = 0).
+6. Record in Results: counts per table, wall time, CPU-credit behaviour, any host trouble. **M2a ships.**
+
+### Task 16: Bills from BILLSTATUS (~8 h)
+
+**Files:** `packages/ingest/src/sources/billstatus.ts`, `packages/ingest/src/parse/billstatus.ts`, tests,
+fixtures: HR 1 of the 119th (2 MB, 493 amendments, 87 recorded votes, no cosponsors), a bill with cosponsors
+including one withdrawn, a simple resolution, a bill whose sponsor is not in the fixture member set.
+
+- **Planner:** for each configured congress, GET the 8 type listings
+  (`https://www.govinfo.gov/bulkdata/json/BILLSTATUS/{c}/{type}`; types `hr s hjres sjres hconres sconres hres
+  sres`), archive them as the manifest, and `upsertWork` one item per file with version
+  `{size}:{formattedLastModifiedTime}`. Only changed files are re-armed (about 930 a week). This task adds the
+  `bill.status` kind to the congress `votes` phase.
+- **Item** (kind `bill.status`, key `{c}/{type}/{n}`, batch 25): `If-Modified-Since` (a 304 is a success only if the stored object's byte length equals the listing's `size`,
+  else a transient `fail`);
+  archive; skip rule; parse all 25 outside the transaction (a parse failure → `failPermanent` for that item
+  only, the rest proceed).
+- **One transaction per batch:** upsert `voting.bills` on (congress, bill_type, bill_number) with title,
+  short title, `introduced_date`, `origin_chamber`, `latest_action`, `latest_action_date`, `became_law`,
+  `law_number`, sponsor (by bioguide), `primary_policy_area_id` (find-or-create by name), `subjects`, the latest
+  summary text in `summary`, `source_update_date`, `src_sha256` (`DO UPDATE … WHERE … IS DISTINCT FROM`), then
+  read the ids by natural key over `(congress, bill_type, bill_number)` arrays, as in Task 12; replace `bill_actions`,
+  `bill_summaries` and `bill_recorded_votes` per bill (dedupe recorded votes on chamber, congress, session,
+  roll); upsert and prune `bill_cosponsors`. **Unknown sponsor or cosponsor bioguides are found before BEGIN, as in Task 12, and only those items are
+  deferred.**
+- **Link step** (the congress `link` phase, one `phase.step`): compute a target for **every** roll call in the
+  configured congresses: the bill from `bill_recorded_votes` when exactly one bill references the roll, else the
+  bill matching `roll_calls.document_ref` when exactly one does, else NULL (ambiguous or unreferenced). Then
+  `UPDATE voting.roll_calls r SET bill_id = t.bill_id FROM targets t WHERE r.id = t.roll_call_id AND r.bill_id
+  IS DISTINCT FROM t.bill_id`, so a link that becomes ambiguous or disappears is cleared. Ambiguous rolls go
+  into the assertion detail. The same phase runs Task 12's vote-type UPDATE.
+- **Assertions:** bill key set per (congress, type) from the listing manifest; every `bill_recorded_votes` row
+  in scope resolves to a loaded roll call (`unresolved_recorded_votes = 0`, after the 14-day re-check window).
+- The 2 MB HR 1 must parse within the CPU budget: test it.
+
+**Commit.**
+
+### Task 17: Bills backfill and the production resume drill (**[Daniel]**, ~3 h)
+
+1. Deploy Task 16. `replan congress`. About 39,700 bill items at 4/s ≈ 3 hours.
+2. **The drill (the exit criterion's resume half):** at about 50% through, deploy with `INGEST_FAULT_AFTER=3`
+   for 15 minutes, then redeploy clean. (A 9-minute invocation runs only ~20 bill batches at 4/s, so a large N
+   would never fire.)
+3. **Proof**, recorded in Results: at least one `ingest_fault_injected` event per lane during the window (none
+   means the drill is void: run it again); every assertion passes at the end; **no item that had succeeded before the
+   fault was fetched again after it** (no `ops.fetch_log` rows after the fault time for those natural keys;
+   earlier rows can be transient retries); no item is dead; the faulted batches show one extra attempt.
+4. Record wall time, counts and CPU-credit behaviour. **M2b ships.**
+
+### Task 18: Migrations 018–019, finance and geography (~4 h; needs Tasks 6 and 8)
+
+**Files:** `packages/database/src/migrations/018_finance_bulk.sql`, `019_geo.sql`, an integration test like
+Task 3's; `packages/infrastructure/src/stacks/data-stack.ts` (+ its test): a CloudWatch alarm on the instance's
+`FreeStorageSpace` < 6 GB, notifying the budget-alert address read from SSM `/democracy-watch/alerts/email` at
+deploy time (never committed). It deploys with Task 19's window.
+
+**`018_finance_bulk.sql`.** Replaces the never-populated legacy finance tables with tables shaped like the FEC
+bulk files. `ref_sectors`, `ref_industries` and `classification_cache` stay (the taxonomy seed uses them).
+
+```sql
+DROP TABLE IF EXISTS finance.classified_contributions, finance.raw_contributions,
+    finance.member_industry_totals, finance.member_top_donors, finance.member_funding_summary,
+    finance.id_crosswalk, finance.fec_committee_cache;
+
+-- cn: candidate master (header: cn_header_file.csv)
+CREATE TABLE finance.fec_candidates (
+    cycle SMALLINT NOT NULL, cand_id CHAR(9) NOT NULL,
+    cand_name TEXT, cand_pty_affiliation TEXT, cand_election_yr SMALLINT, cand_office_st TEXT,
+    cand_office CHAR(1), cand_office_district TEXT, cand_ici CHAR(1), cand_status CHAR(1), cand_pcc CHAR(9),
+    cand_st1 TEXT, cand_st2 TEXT, cand_city TEXT, cand_st TEXT, cand_zip TEXT,
+    src_sha256 CHAR(64) NOT NULL,
+    PRIMARY KEY (cycle, cand_id)
+);
+-- cm: committee master
+CREATE TABLE finance.fec_committees (
+    cycle SMALLINT NOT NULL, cmte_id CHAR(9) NOT NULL,
+    cmte_nm TEXT, tres_nm TEXT, cmte_st1 TEXT, cmte_st2 TEXT, cmte_city TEXT, cmte_st TEXT, cmte_zip TEXT,
+    cmte_dsgn CHAR(1), cmte_tp CHAR(1), cmte_pty_affiliation TEXT, cmte_filing_freq CHAR(1), org_tp CHAR(1),
+    connected_org_nm TEXT, cand_id CHAR(9),
+    src_sha256 CHAR(64) NOT NULL,
+    PRIMARY KEY (cycle, cmte_id)
+);
+-- ccl: candidate-committee linkages
+CREATE TABLE finance.fec_linkages (
+    cycle SMALLINT NOT NULL, linkage_id BIGINT NOT NULL,
+    cand_id CHAR(9) NOT NULL, cand_election_yr SMALLINT, fec_election_yr SMALLINT, cmte_id CHAR(9) NOT NULL,
+    cmte_tp CHAR(1), cmte_dsgn CHAR(1),
+    src_sha256 CHAR(64) NOT NULL,
+    PRIMARY KEY (cycle, linkage_id)
+);
+CREATE INDEX idx_fec_linkages_cand ON finance.fec_linkages (cycle, cand_id);
+-- weball (all candidates) and webl (House/Senate current campaigns): same 30 columns
+CREATE TABLE finance.fec_candidate_summaries (
+    cycle SMALLINT NOT NULL, source_file TEXT NOT NULL CHECK (source_file IN ('weball', 'webl')),
+    cand_id CHAR(9) NOT NULL, cand_name TEXT, cand_ici CHAR(1), pty_cd TEXT, cand_pty_affiliation TEXT,
+    ttl_receipts NUMERIC(14,2), trans_from_auth NUMERIC(14,2), ttl_disb NUMERIC(14,2), trans_to_auth NUMERIC(14,2),
+    coh_bop NUMERIC(14,2), coh_cop NUMERIC(14,2), cand_contrib NUMERIC(14,2), cand_loans NUMERIC(14,2),
+    other_loans NUMERIC(14,2), cand_loan_repay NUMERIC(14,2), other_loan_repay NUMERIC(14,2),
+    debts_owed_by NUMERIC(14,2), ttl_indiv_contrib NUMERIC(14,2), cand_office_st TEXT, cand_office_district TEXT,
+    spec_election TEXT, prim_election TEXT, run_election TEXT, gen_election TEXT, gen_election_precent NUMERIC,
+    other_pol_cmte_contrib NUMERIC(14,2), pol_pty_contrib NUMERIC(14,2), cvg_end_dt DATE,
+    indiv_refunds NUMERIC(14,2), cmte_refunds NUMERIC(14,2),
+    src_sha256 CHAR(64) NOT NULL,
+    PRIMARY KEY (cycle, source_file, cand_id)
+);
+-- webk: PAC and party summaries (27 columns)
+CREATE TABLE finance.fec_committee_summaries (
+    cycle SMALLINT NOT NULL, cmte_id CHAR(9) NOT NULL, cmte_nm TEXT, cmte_tp CHAR(1), cmte_dsgn CHAR(1),
+    cmte_filing_freq CHAR(1), ttl_receipts NUMERIC(14,2), trans_from_aff NUMERIC(14,2), indv_contrib NUMERIC(14,2),
+    other_pol_cmte_contrib NUMERIC(14,2), cand_contrib NUMERIC(14,2), cand_loans NUMERIC(14,2),
+    ttl_loans_received NUMERIC(14,2), ttl_disb NUMERIC(14,2), tranf_to_aff NUMERIC(14,2), indv_refunds NUMERIC(14,2),
+    other_pol_cmte_refunds NUMERIC(14,2), cand_loan_repay NUMERIC(14,2), loan_repay NUMERIC(14,2),
+    coh_bop NUMERIC(14,2), coh_cop NUMERIC(14,2), debts_owed_by NUMERIC(14,2), nonfed_trans_received NUMERIC(14,2),
+    contrib_to_other_cmte NUMERIC(14,2), ind_exp NUMERIC(14,2), pty_coord_exp NUMERIC(14,2),
+    nonfed_share_exp NUMERIC(14,2), cvg_end_dt DATE,
+    src_sha256 CHAR(64) NOT NULL,
+    PRIMARY KEY (cycle, cmte_id)
+);
+-- independent_expenditure_{yyyy}.csv (23 columns). Replaced per file: the natural key's uniqueness is unverified.
+CREATE TABLE finance.fec_indep_exp (
+    cycle SMALLINT NOT NULL, line_no INT NOT NULL,
+    cand_id TEXT, cand_name TEXT, spe_id TEXT, spe_nam TEXT, ele_type TEXT, can_office_state TEXT,
+    can_office_dis TEXT, can_office TEXT, cand_pty_aff TEXT, exp_amo NUMERIC(14,2), exp_date DATE,
+    agg_amo NUMERIC(14,2), sup_opp TEXT, pur TEXT, pay TEXT, file_num BIGINT, amndt_ind TEXT, tran_id TEXT,
+    image_num TEXT, receipt_dat DATE, fec_election_yr SMALLINT, prev_file_num BIGINT, dissem_dt DATE,
+    src_sha256 CHAR(64) NOT NULL,
+    PRIMARY KEY (cycle, line_no)
+);
+CREATE INDEX idx_fec_indep_exp_cand ON finance.fec_indep_exp (cycle, cand_id);
+
+-- Leadership PACs and their sponsors, from OpenFEC (bulk cm links only 37 of 949).
+CREATE TABLE finance.fec_leadership_pac_sponsors (
+    cycle SMALLINT NOT NULL, cmte_id CHAR(9) NOT NULL, sponsor_cand_id CHAR(9) NOT NULL,
+    run_id UUID NOT NULL,
+    PRIMARY KEY (cycle, cmte_id, sponsor_cand_id)
+);
+
+-- The committee scope (S5) is computed once per FEC run and pinned by its sha256.
+CREATE TABLE finance.fec_scope_sets (
+    cycle SMALLINT NOT NULL, scope_sha CHAR(64) NOT NULL, n INT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (cycle, scope_sha)
+);
+CREATE TABLE finance.fec_committee_scope (
+    cycle SMALLINT NOT NULL, scope_sha CHAR(64) NOT NULL, cmte_id CHAR(9) NOT NULL, reasons TEXT[] NOT NULL,
+    PRIMARY KEY (cycle, scope_sha, cmte_id),
+    FOREIGN KEY (cycle, scope_sha) REFERENCES finance.fec_scope_sets (cycle, scope_sha) ON DELETE CASCADE
+);
+
+-- One row per by_date member of an indiv zip: the provenance and the reconciliation state.
+CREATE TABLE finance.fec_indiv_members (
+    id                SMALLINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    cycle             SMALLINT NOT NULL,
+    member_name       TEXT NOT NULL,            -- e.g. by_date/itcont_2026_20250101_20250131.txt
+    crc32             BIGINT NOT NULL,
+    csize             BIGINT NOT NULL,
+    usize             BIGINT NOT NULL,
+    zip_url           TEXT NOT NULL,
+    zip_last_modified TEXT NOT NULL,
+    raw_r2_key        TEXT,
+    scope_sha         CHAR(64),
+    total_lines       BIGINT,
+    kept_lines        BIGINT,
+    ends_with_newline BOOLEAN,
+    filter_run        UUID,                     -- the run whose stage parts are current; older part loads are obsolete
+    present           BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (cycle, member_name)
+);
+
+-- Per-member, per-committee totals from the filter. The reconciliation assertion compares fec_indiv against
+-- these, so it never depends on objects under the expiring stage/ prefix.
+CREATE TABLE finance.fec_indiv_member_cmte_totals (
+    member_id SMALLINT NOT NULL REFERENCES finance.fec_indiv_members(id) ON DELETE CASCADE,
+    cmte_id   CHAR(9) NOT NULL,
+    n         BIGINT NOT NULL,
+    sum_cents BIGINT NOT NULL,
+    PRIMARY KEY (member_id, cmte_id)
+);
+
+-- Itemized individual receipts (indiv), filtered to the scope. ~22M rows, budget ~330–360 B/row.
+CREATE TABLE finance.fec_indiv (
+    sub_id          BIGINT PRIMARY KEY,
+    cycle           SMALLINT NOT NULL,
+    cmte_id         CHAR(9) NOT NULL,
+    amndt_ind       CHAR(1),
+    rpt_tp          TEXT,
+    transaction_pgi TEXT,
+    image_num       TEXT,
+    transaction_tp  TEXT,
+    entity_tp       TEXT,
+    name            TEXT,                       -- contributor PII: keep column-allowlisted for paid exports
+    city            TEXT,
+    state           TEXT,
+    zip_code        TEXT,
+    employer        TEXT,
+    occupation      TEXT,
+    transaction_dt  DATE,                       -- NULL when the source date is invalid
+    transaction_amt NUMERIC(14,2),
+    other_id        TEXT,
+    tran_id         TEXT,
+    file_num        BIGINT,
+    memo_cd         CHAR(1),
+    memo_text       TEXT,
+    src_member_id   SMALLINT NOT NULL REFERENCES finance.fec_indiv_members(id) ON DELETE RESTRICT
+);
+CREATE INDEX idx_fec_indiv_cmte_date ON finance.fec_indiv (cmte_id, transaction_dt);
+CREATE INDEX idx_fec_indiv_member ON finance.fec_indiv (src_member_id, sub_id);
+
+-- pas2: committee contributions to candidates. Small enough to replace per cycle.
+CREATE TABLE finance.fec_pas2 (
+    sub_id BIGINT PRIMARY KEY, cycle SMALLINT NOT NULL, cmte_id CHAR(9) NOT NULL, amndt_ind CHAR(1),
+    rpt_tp TEXT, transaction_pgi TEXT, image_num TEXT, transaction_tp TEXT, entity_tp TEXT, name TEXT,
+    city TEXT, state TEXT, zip_code TEXT, employer TEXT, occupation TEXT, transaction_dt DATE,
+    transaction_amt NUMERIC(14,2), other_id TEXT, cand_id CHAR(9), tran_id TEXT, file_num BIGINT,
+    memo_cd CHAR(1), memo_text TEXT,
+    src_sha256 CHAR(64) NOT NULL
+);
+CREATE INDEX idx_fec_pas2_cand ON finance.fec_pas2 (cycle, cand_id);
+```
+
+**`ANALYZE` as `dw_app`:** PostgreSQL 17's `MAINTAIN` privilege allows it (verified on PG 17.12). Don't put the
+grant in 018: CI migrates before `dw_app` exists. Add it to `packages/database/src/roles/app-role.sql`:
+
+```sql
+DO $$ BEGIN
+  IF to_regclass('finance.fec_indiv') IS NOT NULL THEN
+    GRANT MAINTAIN ON finance.fec_indiv, finance.fec_pas2 TO dw_app;
+  END IF;
+END $$;
+```
+
+CI already applies the app role after migrating; production re-runs it in Task 19.
+
+**`019_geo.sql`.** One ZIP table. The two existing ones conflict, and `get_representatives_for_zip()` references
+columns that don't exist, so it fails when called.
+
+```sql
+DROP FUNCTION IF EXISTS members.get_representatives_for_zip(VARCHAR);
+DROP FUNCTION IF EXISTS members.get_districts_for_zip(VARCHAR);
+DROP TABLE IF EXISTS members.zip_to_districts;               -- its trigger goes with it
+DROP FUNCTION IF EXISTS members.update_zip_districts_timestamp();
+DROP TABLE IF EXISTS public.zip_districts;
+CREATE TABLE public.zip_districts (
+    zcta       CHAR(5) NOT NULL,
+    state_code CHAR(2) NOT NULL REFERENCES public.states(code),
+    district   SMALLINT NOT NULL CHECK (district >= 0),       -- 0 = at-large or delegate
+    congress   SMALLINT NOT NULL,                             -- the district map's congress (119)
+    land_share NUMERIC(6,5) NOT NULL,                         -- share of the ZCTA's land in this district
+    source     TEXT NOT NULL,
+    src_sha256 CHAR(64) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (zcta, state_code, district, congress)
+);
+```
+
+`packages/api` reads the dropped ZIP table; it is rewritten in M4. **Commit.**
+
+### Task 19: Admin window 2 (**[Daniel]**, ~1.5 h)
+
+As Task 5 steps 1–4 for 018–019. Before closing the /32, re-run `pnpm --filter @democracy-watch/database app-role`
+as `dw_admin` with `DW_APP_PASSWORD` read from Secrets Manager `democracy-watch/dw_app` into a shell variable (the
+**same** value, so Hyperdrive keeps working), which adds the `MAINTAIN` grant. Verify
+`SELECT has_table_privilege('dw_app', 'finance.fec_indiv', 'MAINTAIN')` is true. Record in Results.
+
+### Task 20: FEC small files, leadership PACs and the scope (~7 h)
+
+**Files:** `packages/ingest/src/sources/fec-small.ts`, `fec-lpac.ts`, `fec-scope.ts`,
+`packages/ingest/src/parse/{zip.ts,pipe.ts,csv.ts,fec-dates.ts}`, tests, fixtures (the first 200 lines of each
+real file, re-zipped with the same layout; the real IE CSV head).
+
+- **Planner** (FEC groups `fec-2024`, `fec-2026`): `HEAD https://www.fec.gov/files/bulk-downloads/{yyyy}/{file}`
+  (follows the 302); version = S3 `Last-Modified` + `ETag`. Files: `cn{yy}.zip`, `cm{yy}.zip`, `ccl{yy}.zip`,
+  `weball{yy}.zip`, `webl{yy}.zip`, `webk{yy}.zip`, `pas2{yy}.zip`, `independent_expenditure_{yyyy}.csv`.
+- **`zip.ts`:** read the end-of-central-directory (signature `0x06054b50`; for zip64 the locator `0x07064b50`
+  and record `0x06064b50`), walk central-directory entries (`0x02014b50`; zip64 sizes and offset come from
+  extra field `0x0001` when the 32-bit fields are `0xFFFFFFFF`), and for a member return
+  `{name, method, crc32, csize, usize, localHeaderOffset}`. `dataOffset(localHeaderBytes)` reads the local header
+  (`0x04034b50`) and adds **its own** name and extra lengths. Tested on: a small real zip, a synthetic zip64
+  built in the test, and a member whose local extra length differs from the central one.
+- **Item** (kind `fec.file`): buffer and archive the whole small file (largest is ~25 MB); inflate its single
+  member through `DecompressionStream('deflate-raw')`; split lines; decode as UTF-8 with `fatal: true`,
+  falling back to latin-1 per line (2024's `cn`/`ccl` are UTF-8, other files latin-1); split on `|`. The IE
+  CSV uses an RFC 4180 parser with its header row.
+- **Writes:** replace per (cycle, file) in one transaction: `DELETE … WHERE cycle = $1` (and `source_file` for
+  the summaries), then inflate and parse **incrementally inside the transaction**, flushing every 5k rows (Task
+  7's number) as one `UNNEST` INSERT. Never hold the whole file as rows: the isolate has 128 MB and a parsed
+  `pas2` alone is ~200 MB; only the compressed bytes (≤ 25 MB) stay in memory. This is database I/O only, no
+  upstream request, so the no-network-in-a-transaction rule holds. Duplicate primary keys: duplicates whose
+  lines are byte-identical are collapsed and counted (a `Map` of key → 32-bit line hash, a number, to stay small); duplicates with differing
+  content `failPermanent` the item, listing up to 50 keys, until a per-file rule is added. `pas2` goes to
+  `fec_pas2` the same way.
+- **Assertion:** rows = distinct keys in the verified stream, with zero rejected lines.
+- **Leadership PACs** (kind `fec.lpac.page`, bucket `fec.gov`): `GET https://api.open.fec.gov/v1/committees/?designation=D&cycle={yyyy}&per_page=100&page={n}&api_key=…`;
+  page 1 enqueues the rest from `pagination.pages`. Items use version = `run_id`, so every run re-fetches every
+  page. Write `(cmte_id, sponsor_cand_id)` for each `sponsor_candidate_ids` entry with the run's `run_id`. The
+  `scope` phase step begins by asserting that the distinct `cmte_id`s written for (cycle, run_id) equal `pagination.count` as
+  reported by both the first and the last page (recorded in `ops.count_assertions`); only then delete the
+  cycle's rows from other runs. A mismatch (the set moved under offset pagination) fails the run and keeps the
+  previous rows.
+- **Scope** (FEC phase `scope`, one `phase.step`; gated on the congress `members` phase having succeeded once):
+  one statement computes S5 for the cycle and pins it:
+
+  ```sql
+  WITH cands AS (
+    SELECT cand_id, cand_pcc FROM finance.fec_candidates WHERE cycle = $1 AND cand_office IN ('H', 'S')
+  ), reasons AS (
+    SELECT cand_pcc AS cmte_id, 'pcc' AS reason FROM cands WHERE cand_pcc IS NOT NULL
+    UNION ALL SELECT l.cmte_id, 'ccl-' || l.cmte_dsgn FROM finance.fec_linkages l JOIN cands USING (cand_id)
+              WHERE l.cycle = $1 AND l.cmte_dsgn IN ('P', 'A')
+    UNION ALL SELECT m.cmte_id, 'cm-' || m.cmte_dsgn FROM finance.fec_committees m JOIN cands c ON c.cand_id = m.cand_id
+              WHERE m.cycle = $1 AND m.cmte_dsgn IN ('P', 'A')
+    UNION ALL SELECT s.cmte_id, 'lpac-openfec' FROM finance.fec_leadership_pac_sponsors s
+              JOIN members.members mm ON s.sponsor_cand_id = ANY (mm.fec_ids) WHERE s.cycle = $1
+    UNION ALL SELECT m.cmte_id, 'lpac-cm' FROM finance.fec_committees m
+              JOIN members.members mm ON m.cand_id = ANY (mm.fec_ids) WHERE m.cycle = $1 AND m.cmte_dsgn = 'D'
+    UNION ALL SELECT l.cmte_id, 'lpac-ccl' FROM finance.fec_linkages l
+              JOIN members.members mm ON l.cand_id = ANY (mm.fec_ids) WHERE l.cycle = $1 AND l.cmte_dsgn = 'D'
+  )
+  SELECT cmte_id, array_agg(DISTINCT reason ORDER BY reason) AS reasons
+  FROM reasons
+  WHERE cmte_id NOT IN ('C00401224', 'C00694323')   -- ActBlue, WinRed: their gifts appear under the recipient
+  GROUP BY cmte_id ORDER BY cmte_id
+  ```
+
+  `scope_sha` = sha256 of the sorted `cmte_id`s joined by `\n`. Insert `fec_scope_sets` and
+  `fec_committee_scope` (idempotent on the primary key), and write the list to `manifest/fec/{cycle}/scope/{sha}.txt` (never expires; the rebuild filters with it).
+  **Shrink guard:** if the new scope drops more than 1% of the committees in the cycle's previously pinned scope,
+  fail the run with the dropped list; `fec-reload {cycle, allowShrink: true}` overrides.
+  **Sanity check, recorded in Results:** for 2026 the set should be close to Q8's 6,863 committees (S5), 3,392
+  of them with 2026 rows.
+
+**Commit.**
+
+### Task 21: FEC itemized, planning, member fetch and filter (~9 h)
+
+**Files:** `packages/ingest/src/sources/fec-indiv/{plan.ts,fetch.ts,filter.ts}`, `packages/ingest/src/parse/{lines.ts,crc32.ts}`, tests.
+
+- **Plan** (FEC phase `members`, one `phase.step`; at most one active run per cycle): runs in every FEC run and
+  enqueues nothing when neither the member CRCs nor the `scope_sha` changed (a scope-only change still
+  re-filters). Read the zip's EOCD and central directory with Range
+  GETs (bucket `fec-bulk`) and record the zip's ETag in the run's `config`; **never download the whole zip or `itcont.txt`.**
+  - **Assert Σ uncompressed size(`by_date/*`) = uncompressed size(`itcont.txt`)**, counting the tail member and
+    `itcont_{yyyy}_invalid_dates.txt`. A mismatch fails the run.
+  - Per `by_date` member, version = `{crc32}:{csize}:{scope_sha}`: CRC changed → `fec.member.fetch`; only the
+    scope changed → `fec.member.filter` from the archived raw object; both unchanged → nothing. Members known
+    to the database but absent from the central directory → `present = false` (swept in Task 22).
+- **Fetch** (kind `fec.member.fetch`, lane 4, exclusive): read the local header; Range-GET exactly `csize`
+  bytes; `RAW.put('raw/fec/{cycle}/indiv/{member}/{crc32}-{csize}.deflate', body.pipeThrough(new FixedLengthStream(csize)))`;
+  verify the stored size; upsert `fec_indiv_members`; in the same transaction, enqueue the member's filter item.
+  Both Range GETs send `If-Match: <the ETag the plan recorded>`: a 412 (FEC regenerated the zip mid-run) fails
+  the run, and the next plan re-reads the directory. The local header's file name must equal `member_name`.
+- **Filter** (kind `fec.member.filter`, lane 4, exclusive; ≤ 90 s CPU per Task 6):
+  - `RAW.get` → `DecompressionStream('deflate-raw')`, with a running CRC32 and byte count.
+  - `lines.ts`: a byte-level splitter on `0x0a` that carries a partial line across chunks (tested with a line
+    split at every possible offset of a small input). At end of stream it emits any non-empty remainder as a
+    final line. The filter checks Σ(line bytes + 1 per newline) + remainder = `usize` and records
+    `ends_with_newline`. An empty line is a rejected line, never silently skipped. Tests also cover input with no
+    trailing newline and input ending in two newlines.
+  - Keep a line if its first 9 bytes are a `cmte_id` in the pinned scope `Set` (read from
+    `finance.fec_committee_scope` for the pinned `scope_sha`); decode only kept lines.
+  - Write 25k-row parts, each buffered, gzipped (`CompressionStream('gzip')`) and put with a known length:
+    `stage/fec/{cycle}/{run}/{member}/part-{NNNN}.tsv.gz`.
+  - Collect kept `SUB_ID`s in a growable `BigInt64Array`, sort, write `ids.bin`.
+  - Write `member.json` **last**, as the commit marker: `total_lines`, `kept_lines`, `parts`, and per committee
+    `{count, sum_cents}`.
+  - At the end, **CRC32 must equal the central directory's and bytes must equal `usize`**. On a mismatch the
+    filter deletes the raw object, clears `raw_r2_key`, re-arms `fec.member.fetch` with version
+    `{crc32}:{csize}:{scope_sha}:refetch-{n}` (a new version, so `upsertWork` re-arms it; the refetch enqueues its
+    filter item with the same suffix), and succeeds with `{refetch: true}`. After two refetches a mismatch fails
+    the run instead: a deterministic mismatch is a bug, not bad bytes.
+  - Transaction: update `fec_indiv_members` (`scope_sha`, line counts, `ends_with_newline`, `filter_run` = this
+    run); replace the member's rows in `finance.fec_indiv_member_cmte_totals` from `member.json`; mark the
+    member's pending `fec.part.load` items from older runs as succeeded with result `{obsolete: true}`;
+    `upsertWork` this run's `fec.part.load` items (version = `{run}:{part}`); if `upsertWork` reports
+    `skippedClaimed`, roll back and `fail` (retry later); succeed.
+  - A filter killed mid-stream reruns deterministically and overwrites the same part keys; load items exist only
+    after `member.json` commits.
+
+**Tests:** a synthetic zip with three `by_date` members of 61,234, 40,001 and 7 lines plus an `invalid_dates`
+member, built in the test with real field layouts; CRC mismatch detection (flip one byte); scope-only change
+produces filter items and no fetch; a vanished member is marked `present = false`; a CRC mismatch re-arms the
+fetch and deletes the bad object; a 412 on `If-Match` fails the run. **Commit.**
+
+### Task 22: FEC itemized, load, sweep and assert (~9 h)
+
+**Files:** `packages/ingest/src/sources/fec-indiv/{load.ts,sweep.ts,assert.ts}`, tests.
+
+- **Load** (kind `fec.part.load`, lanes 3–4): read the part; 5 × 5k-row `UNNEST` upserts (Task 7's batch size)
+  in one transaction with `succeedMany`. The transaction first runs `SELECT 1 FROM finance.fec_indiv_members
+  WHERE id = $member AND filter_run = $run FOR SHARE`; no row means a newer filter superseded this part, so it
+  succeeds with `{obsolete: true}` and writes nothing:
+
+  ```sql
+  INSERT INTO finance.fec_indiv (sub_id, cycle, cmte_id, …, src_member_id)
+  SELECT * FROM UNNEST($1::bigint[], $2::smallint[], $3::text[], …, $23::smallint[])
+  ON CONFLICT (sub_id) DO UPDATE SET cycle = EXCLUDED.cycle, cmte_id = EXCLUDED.cmte_id, …,
+                                     src_member_id = EXCLUDED.src_member_id
+  WHERE (finance.fec_indiv.cmte_id, …, finance.fec_indiv.src_member_id)
+        IS DISTINCT FROM (EXCLUDED.cmte_id, …, EXCLUDED.src_member_id)
+  ```
+
+  No run stamp is ever compared, so an unchanged row writes nothing. A row that moved to another member gets
+  its `src_member_id` rewritten.
+  **`SUB_ID` is never a JS number** (values reach 4.1 × 10¹⁸, above 2⁵³): parse it as a string, validate
+  `/^\d{1,19}$/`, pass it as text in `$1::bigint[]`, and convert `ids.bin` values with `.toString()` for sweep
+  parameters. A unit test round-trips 4123120251299841031.
+- **Sweep** (FEC phase `sweep`, after every load of the run succeeded; kind `fec.member.sweep`): for each member
+  whose rows changed, walk its sorted `ids.bin` in windows of 50,000 ids. Window *i* covers
+  `(ids[50000·i − 1], ids[50000·(i+1) − 1]]`, with the first window open below and the last open above. There are k = max(1, ⌈n / 50,000⌉) windows: with
+  n = 0 the single window is open on both sides with an empty `$4`, which deletes every row of the member, and
+  window k − 1 is open above even when n is a multiple of 50,000. Pass NULL for an open bound:
+
+  ```sql
+  DELETE FROM finance.fec_indiv f
+  WHERE f.src_member_id = $1
+    AND ($2::bigint IS NULL OR f.sub_id > $2)       -- NULL: open below
+    AND ($3::bigint IS NULL OR f.sub_id <= $3)      -- NULL: open above
+    AND NOT EXISTS (SELECT 1 FROM UNNEST($4::bigint[]) AS k(id) WHERE k.id = f.sub_id)
+  ```
+
+  Members with `present = false`: delete all their rows in `sub_id`-range batches, then delete the member row.
+  Together this handles amendments (new `SUB_ID`s plus superseded originals that disappear), withdrawn rows,
+  rows re-sliced between members, and committees entering or leaving the scope.
+- **Assert** (kind `assert.chunk`): per member, `count(*) WHERE src_member_id = $m` = `kept_lines`; per
+  committee, `(count, sum(transaction_amt))` = `SELECT cmte_id, sum(n), sum(sum_cents) FROM
+  finance.fec_indiv_member_cmte_totals GROUP BY cmte_id` (pure SQL; never reads `stage/`; both sides include memo
+  rows, because this reconciles storage, not reporting), in about 64 `cmte_id`-range chunks; the Σ-size check from Task 21. **On a mismatch the run fails, and the next run automatically does one
+  full reconcile** (re-filter every member from R2, load, sweep). A second consecutive failure stays failed.
+- **Re-measure throughput** on the real `finance.fec_indiv` during the first 2024 loads (p95 per 5k upsert, for
+  first inserts and for replays). Task 7 measured narrow plain inserts; if p95 exceeds 5 s here, drop to 2k rows
+  before continuing Task 23.
+
+**CI test (d), the FEC resume test:** the Task 21 synthetic zip, end to end; kill the run after part 2 of 3
+loads; resume; DB rows equal `kept_lines` and committee sums match. Then **version 2** of the zip with one row
+removed, one changed, one moved between members, one committee added to the scope and one member vanished:
+after the sweep the table equals the exact expected set. Also: a member whose re-filter keeps 0 lines ends with
+0 rows; a member with exactly 100,000 kept ids plus one stale row above `ids[99999]` loses that row; an old-run
+part load drained after the new run's filter writes nothing. Seen to fail with the sweep disabled. **Commit.**
+
+### Task 23: FEC backfill, 2024 and 2026 (**[Daniel]**, ~3 h; the M2 data exit)
+
+1. Deploy. `replan fec-2024` and `replan fec-2026`. The database grows by about 7.5–8 GB: watch CloudWatch
+   `FreeStorageSpace` (the volume autoscales to 100 GB at +$0.115/GB-month) and `CPUCreditBalance` (T4g
+   Unlimited charges for sustained surplus; expect a few dollars once).
+2. After the loads: `npx wrangler workflows trigger ingest-admin '{"op":"analyze","tables":["finance.fec_indiv","finance.fec_pas2"]}'`.
+   `ANALYZE` only warns when the privilege is missing, so confirm with `SELECT relname, last_analyze FROM
+   pg_stat_user_tables WHERE relname IN ('fec_indiv', 'fec_pas2')` that both were just analyzed.
+3. **Done when** both FEC runs reach `done` with every assertion passed, and the congress run's latest
+   assertions still pass.
+4. Record in Results: rows per table per cycle, the scope size, storage used, wall time, CPU credits.
+   **This is the M2 data exit:** full corpus loaded, row-count assertions passing, resume drill recorded (Task 17).
+   M2 closes when Task 25's rebuild drill is recorded too.
+
+### Task 24: ZIP → 119th-district crosswalk (~3 h)
+
+**Files:** `packages/ingest/src/sources/geo.ts`, tests, fixture (the file's first 500 lines).
+
+- Find the Census 2020 ZCTA5 ↔ CD119 relationship file under `https://www2.census.gov/geo/docs/maps-data/data/rel2020/`
+  (confirm the exact name and columns in the task and record them here). Kind `geo.zcta`, bucket `census.gov`,
+  version = `Last-Modified`.
+- Parse: state from the district GEOID's 2-digit FIPS (a constant FIPS → postal map in code, covering DC and the
+  territories); district from the last 2 digits (`00` and `98` → 0); skip unassigned (`ZZ`) rows;
+  `land_share` = land area of the part / land area of the ZCTA.
+- Replace per file in one transaction. Assertion: rows = parsed lines kept.
+- **Known limit:** states that redrew districts after 2022 aren't reflected in a CD119 file; record which states
+  in Results when the file's notes say so, for M4 to flag.
+- Geo phases: `files → assert → done`. **[Daniel]** deploy, then
+  `npx wrangler workflows trigger ingest-admin '{"op":"replan","group":"geo"}'`. Done when the geo run reaches
+  `done`; record the row count and the redistricted states in Results.
+
+**Commit.**
+
+### Task 25: The rebuild-from-R2 drill (**[Daniel]**, ~3 h)
+
+This is the M2 backup proof (decision 4). The index files it reads have been written by every run that finished
+since Task 15 (Task 10's finalizer), so production already holds them. **[Daniel]** because the drill reads and
+writes production `dw-raw` over a read-write remote binding (writes only under `rebuild-drill/`).
+
+1. **`rebuild` op:** an `IngestAdmin` op that reads `index/{source}/latest` for the requested sources, opens the
+   run-scoped index it points to, and `upsertWork`s one item per key with payload `{force: true, sha256 |
+   raw_r2_key}`. A fresh database has no `ops.source_files`, so the payload carries what the handler needs. For
+   FEC members the op upserts `finance.fec_indiv_members` from the index line (`crc32`, `csize`, `usize`,
+   `zip_url`, `zip_last_modified`, `raw_r2_key`) and loads `fec_scope_sets` / `fec_committee_scope` from the
+   archived `manifest/fec/{cycle}/scope/{scope_sha}.txt`. The scope is **never recomputed** in a rebuild (a
+   recompute could give a different sha, and its manifest write would throw offline); the filter keeps reading
+   the scope from the database as in Task 21.
+2. **Offline guard:** with `INGEST_OFFLINE=1`, `fetchSource` throws, `RAW.put` and `RAW.delete` throw except under
+   `rebuild-drill/` (where stage parts go), and nothing is written under `index/` or `manifest/`. Unit tests (Task
+   9) prove each guard. Nothing else makes the remote binding read-only.
+3. **The drill:** `npx wrangler dev -c wrangler.rebuild.jsonc`, a copy of `wrangler.jsonc` whose `r2_buckets` entry
+   has `"remote": true` (production `dw-raw`, read-write) and whose vars set `INGEST_OFFLINE=1`. Point
+   `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_INGEST` at a fresh scratch database on `dw-pg-test`
+   (`127.0.0.1:54329`), set up as in Task 3's CI step 1 (create the roles only if missing), migrated to 019,
+   seeded, and with the app role applied using the CI password. Crons don't fire in local dev:
+   drive the lanes with repeated `curl 'http://localhost:8787/cdn-cgi/local/scheduled?cron=*+*+*+*+*'` (and
+   `*/10+*+*+*+*` for the finalizer) until `stats` shows nothing pending. Trigger the admin ops against the
+   **local** Worker: `npx wrangler workflows trigger ingest-admin '{"op":"rebuild",…}' --local --port 8787`, and
+   `npx wrangler workflows instances describe ingest-admin <id> --local --port 8787 --json`. **Without `--local`
+   the command hits the deployed Worker and would enqueue the rebuild into production RDS.** Rebuild in order:
+   members; the 118th Congress's Senate votes; for one FEC cycle the small files and leadership-PAC pages, then
+   one `by_date` member (its scope loaded from the archive, step 1).
+4. Compare the rebuilt counts with production's, read with the deployed Worker's read-only
+   `assertions {group}` op (no admin window needed), and the member's rows with its production `kept_lines`. Delete `rebuild-drill/` afterwards. Record timing and the comparison in
+   Results. **M2 is complete.**
+
+### Task 26: Runbook, write-up, and retiring the legacy package (~2.5 h)
+
+- `docs/runbooks/ingest.md`: pause and resume (`INGEST_PAUSE`); reading `stats` and `dead`; redrive; reparse
+  after a parser fix; adding a `vote-type-map.json` entry; what each assertion failure means and the first
+  thing to check; the admin-window procedure for migrations; the drill commands.
+- **Delete `packages/ingestion`** (its parsers and mappings now live in `packages/ingest` with tests). Remove
+  it from anything that references it; `pnpm install`; CI green.
+- Results: totals, the hours actually spent against these estimates, and the follow-ups for M4 (the
+  `pg_dump` runner, the `packages/api` and `packages/ai` rewrite, industry classification, metrics).
+
+### Task 27 (optional): Cross-checks and an M4 input (~4 h)
+
+- **Voteview cross-check** (warn-only): `HS{c}_rollcalls.csv` House rolls = Clerk rolls minus quorum calls;
+  Senate counts equal, allowing for its ~5-day lag.
+- **Spike S5 (M4 input, [Daniel] for the Container):** a `lite` Container reports its egress IP and tries a
+  TCP connect to RDS:5432. If the IP falls inside the 15 Cloudflare CIDRs, M4's `pg_dump` runner can be a
+  Container; otherwise it is an in-VPC Fargate task.
+
+---
+
+## Estimates and milestones
+
+| Milestone | Tasks | Raw hours | At ×1.7–2.2 |
+|---|---|---|---|
+| Spikes and approvals | 1, 2, 6, 7, 8 | 8 | 14–18 |
+| Foundations | 3, 4, 5, 9, 10 | 29 | 49–64 |
+| **M2a: members and votes** | 11–15 | 19 | 32–42 |
+| **M2b: bills and the resume drill** | 16, 17 | 11 | 19–24 |
+| **FEC** | 18–23 | 33.5 | 57–74 |
+| Wrap-up | 24–26 | 8.5 | 14–19 |
+| **Total (excluding 27)** | | **≈ 109** | **≈ 185–240 h ≈ 14–18 weeks at 13.5 h/week** |
+
+The gap analysis guessed 40–60 h for M2, against a D1 design with no FEC itemized load. Cut candidates, in
+order, if time runs short: Task 27, Task 24 (moves to M4), then the FEC itemized block (Tasks 21–23) as an
+"M2.5". Daniel chose to keep FEC in M2 (2026-12-09).
+
+## Monthly cost
+
+| Item | $/month |
+|---|---|
+| Workers Paid (cron invocations ≈ 48k, well inside the included 10M requests and 30M CPU-ms) | 5.00 |
+| R2 `dw-raw`: ~1 GB XML + ~4 GB current FEC members + superseded versions + 30-day stage ≈ 10–14 GB | 0–0.50 |
+| RDS storage: ~11–12 GB stays inside the 20 GB volume | 0 |
+| T4g CPU surplus during the backfills | one-off, ≤ 5 |
+| **Delta** | **≈ 5.00–5.50**, so the stack is ≈ $23–24/month |
+
+## Risks, highest first
+
+| Risk | Retired by | If it bites |
+|---|---|---|
+| senate.gov or clerk.house.gov blocks Cloudflare egress | Task 1 | GitHub Actions fetcher into R2 for that host; Voteview as the Senate backstop |
+| The FEC member filter exceeds the Worker CPU budget | Task 6 | Container fallback that writes the same R2 parts |
+| The t4g.micro can't absorb 5k-row upserts | Task 7 | Smaller batches, one heavy lane; slower backfill |
+| Weekly FEC versions rewrite most rows | Task 8 | Correct but slower weekly loads |
+| A new silent-loss path | Tasks 12–14, 22: key-set and sum assertions, boundary-crossing fixtures, the drill | The run fails loudly; nothing passes "mostly done" |
+| Schedule: 12–17 weeks for a solo founder | Shippable increments (M2a, M2b, FEC) | Cut list above |
+
+---
+
+## Results
+
+Record each task here as it completes: date (UTC), commit, what was verified, numbers, deviations.
