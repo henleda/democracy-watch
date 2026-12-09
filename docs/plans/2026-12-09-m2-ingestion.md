@@ -2254,3 +2254,73 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     unique key); real upserts will be slower, but the margin is ~7x.
   - Cleanup: 160,000 rows deleted, COUNT 0 logged twice (the sequence advanced by 160,000; autovacuum takes the
     dead tuples); the Worker deleted (10007). An independent verifier recomputed the percentiles from the raw log.
+- **2026-12-09 (22:34–23:10 UTC): Task 11 done locally, not pushed.** Commit 2ed6349 (`sources/legislators.ts`,
+  `parse/json-array-stream.ts`, the BILLSTATUS empty-OK rule, the production registry's members phase) and this
+  entry. Nothing deployed, no cloud resource touched. Verified on `dw-pg-test` in a scratch database
+  (`dw_t11_legis`, set up as CI does: `dw_admin` owner, extensions, migrations 001–017, seed, app-role with the CI
+  `dw_app` password), dropped afterwards with the `dw_admin`/`dw_app` roles (absent before); `democracy_watch` was
+  not used and its ACL stayed `{=Tc/dw,dw=CTc/dw}`:
+  - **Design.** The four files are their own index, so the members phase's enqueue fetches each with a
+    conditional GET (`If-None-Match` = the ETag its item was last armed with), archives the body, and arms one
+    `legis.file` item per file (version = ETag, `max_attempts` 20, payload `{sha256}`, the membership file also
+    `{congress}` = the newest of the run's pinned congresses) through `ctx.upsertWork`. It then reads back what each
+    item is armed with and records four manifests from those bodies (a 304 reads the armed body from R2):
+    `legis.members/kept` (bioguides of everyone kept), `legis.committees/current`, `legis.subcommittees/current`
+    (`{parent}/{code}`, so the check proves the parent link) and `legis.assignments/current`
+    (`{congress}/{code}/{bioguide}`), each with a key-set check (members must also have terms). Items never fetch:
+    they read their pinned body from R2 (`readArchived`), apply skip rule 2 unless forced (so `reparse`/rebuild
+    work unchanged), and write in one transaction per file with `faultPoint`, `updateSourceFile` and a fenced
+    `succeedMany`. A batch (4) is processed with the membership file last. The congress group indexes source
+    `legis`.
+  - **Tests:** ingest 144 (was 123): `json-array-stream` 5, `legislators` 14 (9 offline mapping, 5 real-Postgres
+    runs), `assert` +1 (BILLSTATUS), `registry` +1 (the production members phase). Offline (no `_INGEST`, no `CI`)
+    94 run, 50 skip. Fixtures under `test/fixtures/unitedstates.github.io/congress-legislators/`: the four files
+    captured 2026-12-09 with the project UA (ETags `"6b107052-…"`, Last-Modified 2026-12-02), trimmed by a script
+    that re-serialises exactly as upstream does (`json.dumps(indent=2, ensure_ascii=True)` reproduces each real file
+    byte for byte): 20 current members (C000127 House→Senate with two FEC ids; G000608 appointed mid-term, no FEC
+    id; H001104 appointed; R000618 special election), 10 historical (3 kept: S000320 ending exactly 2023-01-03 with
+    a party switch, G000551, M001190; D000482 ending 2022-12-31 is dropped; C001082 with escaped quotes), 3
+    committees with 6 subcommittees (house, senate, joint) and their 51 assignments for those members. The DB tests
+    rewrite bioguides to `Z9nnnnn`, committee codes to `Z9…` and use congress 901.
+  - **Red first:** the BILLSTATUS test failed (`expected false to be true`) before `sessionScopeEmptyIsOk` learned
+    `{congress}/{type}`; the splitter tests failed on the missing module. The legislators and registry tests were
+    written alongside the code, so they were proven by mutation instead: scripted mutations, each restored after
+    its run, all caught by the test named for it: 29 (6 on the splitter: escapes, strings in containers, the partial
+    element across chunks, non-streaming decode, a swallowed scalar delimiter, a trailing comma; 22 on the source:
+    chamber map, earliest term, `['']` for no FEC id, the 2023-01-03 boundary exclusive, historical active,
+    subcommittee code without parent, side swapped, `website_url` not compared, no IS DISTINCT FROM, terms not
+    deleted first, no dependency wait, 6 h dependency wait, no unknown-reference pre-check, no assignment prune,
+    skip rule off, no conditional GET, 5 attempts, version not the ETag, manifest of the wrong congress, the
+    assignment check ignoring congress, the subcommittee check ignoring the parent, the member check ignoring
+    terms (survived at first; a test row without terms now catches it); 1 on the registry).
+  - **Behaviour checked, not assumed:** a run fetches each file exactly once and the items none (the tick's fetch
+    rejects); with only the membership file eligible it defers 60 s (`attempts` 1, `waiting for
+    committees-current.json, legislators-current.json to succeed`) and writes nothing, then succeeds at attempt 2;
+    an unknown bioguide and an unknown committee code defer it 6 h naming both, with 0 assignments written; v2 of
+    the current file without one member leaves her row byte-identical (never deleted); a new ETag on the same
+    committees bytes re-arms the item, which skips (`{skipped: 'unchanged'}`) with every committee's `xmin`
+    unchanged; the 304'd files still give the second run its manifests; a changed website rewrites exactly one
+    member row (`xmin`), and a dropped assignment is deleted while a rank change is updated.
+    **The full real files**, end to end through planner, lane and finalizer in the scratch DB (a temporary,
+    uncommitted test; its rows deleted): run succeeded, 4 requests; 714 members kept (539 current, 175 historical),
+    3,790 terms, 49 committees + 181 subcommittees, 3,915 assignments for the 119th, 0 unknown references; all four
+    assertions passed (714, 49, 181, 3,915); 4 members have `fec_ids = '{}'` (G000608 and 3 historical). The
+    historical file splits in about 125 ms in Node with about 1 MB of heap kept.
+  - **Whole repo** with `CI=true` (install `--frozen-lockfile`, build, `pnpm -r exec tsc --noEmit`, `pnpm test
+    --force` with the superuser `DATABASE_URL`): exit 0, 17/17 tasks, 0 cached; shared 170. `wrangler types
+    --strict-vars=false --check` up to date. No test rows left (members, committees, items, runs, source files, raw
+    objects, fetch log, private lanes); no `prod` lane held.
+  - **Deviations and interpretations:** (1) The enqueue fetches the bodies (they are the index, and the manifest
+    needs them); items read them from R2, so the kind's bucket is spent by the enqueue. (2) "556 for the 119th"
+    is not the kept count: keeping every term ending on or after 2023-01-03 keeps 714 people today, because
+    117th-Congress terms end on 2023-01-03 itself. Implemented as written (`>=`); `>` would drop the 117th's
+    departures and keep everyone who served in the 118th. Daniel may prefer that. (3) An unknown bioguide or code
+    defers 6 h (Architecture's default), not 60 s: the dependencies have succeeded by then, so only a later
+    `legislators-current.json` can fix it. (4) Committees are upserted and never deleted (a delete would cascade
+    the history of earlier congresses' assignments); assignments are replaced per congress by upsert plus prune
+    rather than DELETE then INSERT (same result, unchanged rows untouched). (5) `src_sha256` on `members.members`
+    is set when a row's data changes but isn't compared, so an unchanged member keeps the older file it was last
+    written from; terms always carry the newest file's sha256. (6) A body the enqueue can't parse fails the run
+    (`RunFailure`); the same body in an item dead-letters it (`failPermanent`). (7) Bio fields (birthday, gender)
+    and `committee_type` are not written: the task doesn't list them. (8) Not tested here: that the handler calls
+    `faultPoint` (Task 14's resume tests), and a forced `reparse` of `legis.file` (the generic path is Task 9's).
