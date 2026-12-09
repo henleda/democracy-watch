@@ -16,12 +16,20 @@
  *      is as wrong as giving up on a 503 immediately.
  */
 
-import { createLogger } from '../utils/logger';
-import { consumeToken, penalizeBucket } from '../queue/rate-limit';
+import { errorClass, silentLogger, type LogOptions } from './types';
 
-const logger = createLogger('fetch-with-retry');
+/**
+ * The shared rate limit, injected so this module needs no database handle: a caller builds it from takeTokens and
+ * penalizeBucket over its own connection.
+ */
+export interface RateLimiter {
+  /** Wait for one token from the bucket. */
+  take(key: string): Promise<void>;
+  /** Block the whole bucket for `ms` after an upstream 429. */
+  penalize(key: string, ms: number): Promise<void>;
+}
 
-export interface FetchRetryOptions {
+export interface FetchRetryOptions extends LogOptions {
   /** Per-attempt timeout. Default 30s. Applies to EVERY attempt, not the total. */
   timeoutMs?: number;
   /** Attempts including the first. Default 4. */
@@ -44,15 +52,18 @@ export interface FetchRetryOptions {
   /**
    * Take a token from this bucket before each attempt. This is what makes rate
    * limiting apply to RETRIES too -- a retry storm that bypasses the budget is
-   * how you turn one 429 into a ban.
+   * how you turn one 429 into a ban. Requires `limiter`.
    */
   bucketKey?: string;
+  /** Takes the tokens and applies the 429 penalty for `bucketKey`. */
+  limiter?: RateLimiter;
   /** Extra status codes to treat as retryable. */
   retryOn?: number[];
   /** Standard fetch init. */
   init?: RequestInit;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
+  /** Default: globalThis.fetch at call time. Worker handlers pass `deps.fetch`. */
   fetchImpl?: typeof fetch;
 }
 
@@ -103,11 +114,18 @@ export async function fetchWithRetry(
     maxBackoffMs = 60_000,
     maxTotalMs = 240_000,
     bucketKey,
+    limiter,
     retryOn = [],
     init,
     sleep = defaultSleep,
-    fetchImpl = fetch,
+    fetchImpl = globalThis.fetch,
+    log = silentLogger,
   } = options;
+
+  if (bucketKey && !limiter) {
+    // Without a limiter the bucket would be silently ignored: unlimited requests against a rate-limited host.
+    throw new TypeError(`fetchWithRetry: bucketKey '${bucketKey}' needs a limiter`);
+  }
 
   const retryable = new Set([...RETRYABLE_STATUS, ...retryOn]);
   const startedAt = Date.now();
@@ -116,8 +134,8 @@ export async function fetchWithRetry(
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     // Budget is consumed per ATTEMPT, so retries cannot outrun the rate limit.
-    if (bucketKey) {
-      await consumeToken(bucketKey);
+    if (bucketKey && limiter) {
+      await limiter.take(bucketKey);
     }
 
     try {
@@ -134,7 +152,7 @@ export async function fetchWithRetry(
 
       if (response.ok) {
         if (attempt > 1) {
-          logger.info({ url: redactUrl(url), attempt }, 'Request succeeded after retry');
+          log.info('fetch_succeeded_after_retry', { url: redactUrl(url), attempt });
         }
         return response;
       }
@@ -151,8 +169,8 @@ export async function fetchWithRetry(
       // A 429 must slow EVERY worker, not just this one. Without this the other
       // workers keep drawing tokens and hammering the API through the exact
       // window in which it asked us to stop.
-      if (response.status === 429 && bucketKey) {
-        await penalizeBucket(bucketKey, retryAfter ?? waitMs);
+      if (response.status === 429 && bucketKey && limiter) {
+        await limiter.penalize(bucketKey, retryAfter ?? waitMs);
       }
 
       // Do not start a wait we cannot finish inside the total budget -- that
@@ -161,10 +179,7 @@ export async function fetchWithRetry(
         throw new HttpError(response.status, url, body, attempt);
       }
 
-      logger.warn(
-        { url: redactUrl(url), status: response.status, attempt, maxAttempts, waitMs },
-        'Retryable HTTP error, backing off'
-      );
+      log.warn('fetch_retryable_status', { url: redactUrl(url), status: response.status, attempt, maxAttempts, waitMs });
       await sleep(waitMs);
       continue;
     } catch (error) {
@@ -179,10 +194,13 @@ export async function fetchWithRetry(
 
       const waitMs = backoffMs(attempt, baseBackoffMs, maxBackoffMs);
       if (waitMs >= remainingMs()) break;
-      logger.warn(
-        { url: redactUrl(url), attempt, maxAttempts, waitMs, error: lastError.message },
-        'Network error, backing off'
-      );
+      log.warn('fetch_network_error', {
+        url: redactUrl(url),
+        attempt,
+        maxAttempts,
+        waitMs,
+        errorClass: errorClass(lastError),
+      });
       await sleep(waitMs);
     }
   }

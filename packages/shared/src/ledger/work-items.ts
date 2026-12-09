@@ -13,12 +13,12 @@
  * Deliberately has no orchestrator dependency. The driver that calls this is
  * ~100 lines and swappable; the durable state lives here, which is what makes
  * the runtime (Fly, Render, a rented box) a low-stakes choice.
+ *
+ * Every function takes the database handle first (a pg.Pool under Node, a per-invocation pg.Client in a Worker),
+ * so the module loads in workerd.
  */
 
-import { query, queryOne } from '../utils/database';
-import { createLogger } from '../utils/logger';
-
-const logger = createLogger('work-items');
+import { errorClass, rowsOf, silentLogger, type LogOptions, type Queryable } from './types';
 
 export type WorkItemStatus = 'pending' | 'claimed' | 'succeeded' | 'dead';
 
@@ -55,12 +55,14 @@ export interface EnqueueOptions {
  * Returns true if a new row was created, false if it already existed.
  */
 export async function enqueue(
+  db: Queryable,
   kind: string,
   naturalKey: string,
   payload: Record<string, unknown> = {},
   options: EnqueueOptions = {}
 ): Promise<boolean> {
-  const rows = await query<{ id: string }>(
+  const rows = await rowsOf<{ id: string }>(
+    db,
     `
     INSERT INTO ops.work_items (kind, natural_key, payload, priority, max_attempts, run_after)
     VALUES ($1, $2, $3::jsonb, $4, $5, COALESCE($6, NOW()))
@@ -84,13 +86,16 @@ export async function enqueue(
  * enqueue over 32,000 bills is safe and reports 0.
  */
 export async function enqueueMany(
+  db: Queryable,
   kind: string,
   items: Array<{ naturalKey: string; payload?: Record<string, unknown>; priority?: number }>,
-  options: EnqueueOptions = {}
+  options: EnqueueOptions & LogOptions = {}
 ): Promise<number> {
   if (items.length === 0) return 0;
+  const log = options.log ?? silentLogger;
 
-  const rows = await query<{ id: string }>(
+  const rows = await rowsOf<{ id: string }>(
+    db,
     `
     INSERT INTO ops.work_items (kind, natural_key, payload, priority, max_attempts, run_after)
     SELECT $1, k, p::jsonb, pr, $5, COALESCE($6, NOW())
@@ -107,7 +112,7 @@ export async function enqueueMany(
       options.runAfter ?? null,
     ]
   );
-  logger.info({ kind, submitted: items.length, created: rows.length }, 'Bulk enqueue');
+  log.info('work_items_enqueued', { kind, submitted: items.length, created: rows.length });
   return rows.length;
 }
 
@@ -136,6 +141,7 @@ export interface ClaimOptions {
  * would be re-claimed forever.
  */
 export async function claim<P = Record<string, unknown>>(
+  db: Queryable,
   kind: string,
   workerId: string,
   options: ClaimOptions = {}
@@ -143,7 +149,8 @@ export async function claim<P = Record<string, unknown>>(
   const leaseSeconds = options.leaseSeconds ?? 300;
   const limit = options.limit ?? 1;
 
-  return query<WorkItem<P>>(
+  return rowsOf<WorkItem<P>>(
+    db,
     `
     UPDATE ops.work_items
     SET status = 'claimed',
@@ -179,11 +186,14 @@ export async function claim<P = Record<string, unknown>>(
  * its work instead of believing it landed.
  */
 export async function succeed(
+  db: Queryable,
   id: string,
   workerId: string,
-  result: Record<string, unknown> = {}
+  result: Record<string, unknown> = {},
+  options: LogOptions = {}
 ): Promise<boolean> {
-  const rows = await query<{ id: string }>(
+  const rows = await rowsOf<{ id: string }>(
+    db,
     `
     UPDATE ops.work_items
     SET status = 'succeeded',
@@ -201,10 +211,8 @@ export async function succeed(
     [id, workerId, JSON.stringify(result)]
   );
   if (rows.length === 0) {
-    logger.warn(
-      { id, workerId },
-      'succeed() ignored: lease no longer held (item was reaped or already finished)'
-    );
+    // The item was reaped or already finished.
+    (options.log ?? silentLogger).warn('work_item_succeed_lost', { id, workerId });
     return false;
   }
   return true;
@@ -219,16 +227,19 @@ export async function succeed(
  * there and were never noticed.
  */
 export async function fail(
+  db: Queryable,
   id: string,
   workerId: string,
   error: unknown,
-  options: { baseBackoffMs?: number; maxBackoffMs?: number } = {}
+  options: { baseBackoffMs?: number; maxBackoffMs?: number } & LogOptions = {}
 ): Promise<'pending' | 'dead' | 'lost'> {
+  const log = options.log ?? silentLogger;
   const baseBackoffMs = options.baseBackoffMs ?? 1_000;
   const maxBackoffMs = options.maxBackoffMs ?? 15 * 60 * 1_000;
   const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 
-  const row = await queryOne<{ status: 'pending' | 'dead'; attempts: number; kind: string }>(
+  const [row] = await rowsOf<{ status: 'pending' | 'dead'; attempts: number; kind: string }>(
+    db,
     `
     UPDATE ops.work_items
     SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
@@ -256,19 +267,23 @@ export async function fail(
     // Either the id is unknown, or -- far more likely -- this worker's lease
     // expired and the item was reaped and re-claimed by someone else. Do not
     // rewrite state we no longer own.
-    logger.warn({ id, workerId }, 'fail() ignored: lease no longer held');
+    log.warn('work_item_fail_lost', { id, workerId });
     return 'lost';
   }
 
   if (row.status === 'dead') {
     // Dead-lettering is a real event that needs a human eventually. Log it
     // loudly; the nightly digest reads ops.work_items for dead rows.
-    logger.error(
-      { id, kind: row.kind, attempts: row.attempts, error: message },
-      'Work item dead-lettered after exhausting attempts'
-    );
+    // The message stays in last_error; logs carry the class only.
+    log.error('work_item_dead_lettered', {
+      id,
+      kind: row.kind,
+      attempts: row.attempts,
+      route: 'fail',
+      errorClass: errorClass(error),
+    });
   } else {
-    logger.warn({ id, kind: row.kind, attempts: row.attempts, error: message }, 'Work item failed, will retry');
+    log.warn('work_item_failed', { id, kind: row.kind, attempts: row.attempts, errorClass: errorClass(error) });
   }
   return row.status;
 }
@@ -300,12 +315,14 @@ export interface ReapResult {
  *      of its kind on every tick -- starving all other work of that kind.
  */
 export async function reapExpiredLeases(
-  options: { baseBackoffMs?: number; maxBackoffMs?: number } = {}
+  db: Queryable,
+  options: { baseBackoffMs?: number; maxBackoffMs?: number } & LogOptions = {}
 ): Promise<ReapResult> {
+  const log = options.log ?? silentLogger;
   const baseBackoffMs = options.baseBackoffMs ?? 1_000;
   const maxBackoffMs = options.maxBackoffMs ?? 15 * 60 * 1_000;
 
-  const rows = await query<{
+  const rows = await rowsOf<{
     id: string;
     kind: string;
     claimed_by: string | null;
@@ -313,6 +330,7 @@ export async function reapExpiredLeases(
     max_attempts: number;
     status: 'pending' | 'dead';
   }>(
+    db,
     `
     UPDATE ops.work_items
     SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
@@ -339,17 +357,14 @@ export async function reapExpiredLeases(
   const reclaimed = rows.filter((r) => r.status === 'pending');
 
   if (reclaimed.length > 0) {
-    logger.warn(
-      { count: reclaimed.length, kinds: [...new Set(reclaimed.map((r) => r.kind))] },
-      'Reclaimed work items with expired leases'
-    );
+    log.warn('work_items_reclaimed', {
+      count: reclaimed.length,
+      kinds: [...new Set(reclaimed.map((r) => r.kind))],
+    });
   }
   for (const r of dead) {
-    // Same shape fail() uses, so one alert rule covers both routes to dead.
-    logger.error(
-      { id: r.id, kind: r.kind, attempts: r.attempts, error: 'worker died repeatedly without reporting' },
-      'Work item dead-lettered after exhausting attempts'
-    );
+    // Same event fail() uses, so one alert rule covers every route to dead.
+    log.error('work_item_dead_lettered', { id: r.id, kind: r.kind, attempts: r.attempts, route: 'reap' });
   }
 
   return { reclaimed: reclaimed.length, deadLettered: dead.length };
@@ -363,11 +378,14 @@ export async function reapExpiredLeases(
  * dead worker's item sits unavailable for that whole period.
  */
 export async function extendLease(
+  db: Queryable,
   id: string,
   workerId: string,
-  leaseSeconds = 300
+  leaseSeconds = 300,
+  options: LogOptions = {}
 ): Promise<boolean> {
-  const rows = await query<{ id: string }>(
+  const rows = await rowsOf<{ id: string }>(
+    db,
     `
     UPDATE ops.work_items
     SET lease_expires_at = NOW() + ($3 * INTERVAL '1 second'),
@@ -382,7 +400,7 @@ export async function extendLease(
   if (rows.length === 0) {
     // The lease was already reaped. The caller should abandon its work rather
     // than finish and try to record a result it no longer owns.
-    logger.warn({ id, workerId }, 'extendLease() failed: lease already lost');
+    (options.log ?? silentLogger).warn('work_item_lease_lost', { id, workerId });
   }
   return rows.length > 0;
 }
@@ -413,8 +431,9 @@ export interface QueueStats {
  * job kind is 100% failing, which is precisely how the House offset bug went
  * unnoticed for seven months.
  */
-export async function getQueueStats(kind?: string): Promise<QueueStats[]> {
-  return query<QueueStats>(
+export async function getQueueStats(db: Queryable, kind?: string): Promise<QueueStats[]> {
+  return rowsOf<QueueStats>(
+    db,
     `
     SELECT
       kind,
@@ -435,8 +454,9 @@ export async function getQueueStats(kind?: string): Promise<QueueStats[]> {
 }
 
 /** Dead-lettered items, for the digest and for manual re-drive. */
-export async function getDeadItems(kind?: string, limit = 100): Promise<WorkItem[]> {
-  return query<WorkItem>(
+export async function getDeadItems(db: Queryable, kind?: string, limit = 100): Promise<WorkItem[]> {
+  return rowsOf<WorkItem>(
+    db,
     `
     SELECT * FROM ops.work_items
     WHERE status = 'dead' AND ($1::text IS NULL OR kind = $1)
@@ -451,8 +471,14 @@ export async function getDeadItems(kind?: string, limit = 100): Promise<WorkItem
  * Re-drive dead items back to pending with a fresh attempt budget.
  * Use after fixing the bug that killed them.
  */
-export async function redriveDeadItems(kind: string, extraAttempts = 5): Promise<number> {
-  const rows = await query<{ id: string }>(
+export async function redriveDeadItems(
+  db: Queryable,
+  kind: string,
+  extraAttempts = 5,
+  options: LogOptions = {}
+): Promise<number> {
+  const rows = await rowsOf<{ id: string }>(
+    db,
     `
     UPDATE ops.work_items
     SET status = 'pending',
@@ -464,6 +490,6 @@ export async function redriveDeadItems(kind: string, extraAttempts = 5): Promise
     `,
     [kind, extraAttempts]
   );
-  logger.info({ kind, count: rows.length }, 'Re-drove dead work items');
+  (options.log ?? silentLogger).info('work_items_redriven', { kind, count: rows.length });
   return rows.length;
 }

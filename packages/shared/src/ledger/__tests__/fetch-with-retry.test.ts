@@ -1,16 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-
-vi.mock('../../utils/logger', () => ({
-  createLogger: () => ({ info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() }),
-}));
-
-const mockConsumeToken = vi.fn();
-const mockPenalizeBucket = vi.fn();
-vi.mock('../../queue/rate-limit', () => ({
-  consumeToken: (...args: unknown[]) => mockConsumeToken(...args),
-  penalizeBucket: (...args: unknown[]) => mockPenalizeBucket(...args),
-}));
-
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   fetchWithRetry,
   fetchJson,
@@ -18,6 +6,14 @@ import {
   backoffMs,
   HttpError,
 } from '../fetch-with-retry';
+
+// The limiter is injected (the Worker passes one backed by its per-invocation client), never imported.
+const mockConsumeToken = vi.fn();
+const mockPenalizeBucket = vi.fn();
+const limiter = {
+  take: (key: string) => mockConsumeToken(key),
+  penalize: (key: string, ms: number) => mockPenalizeBucket(key, ms),
+};
 
 /** Minimal Response stand-in; only the bits the client touches. */
 function res(
@@ -100,6 +96,7 @@ describe('fetchWithRetry', () => {
       fetchImpl,
       sleep: noSleep,
       bucketKey: 'congress.gov',
+      limiter,
     });
 
     // A retry storm that bypasses the budget turns one 429 into a ban.
@@ -158,6 +155,7 @@ describe('fetchWithRetry', () => {
       fetchImpl,
       sleep: noSleep,
       bucketKey: 'congress.gov',
+      limiter,
     });
 
     // Without this, every OTHER worker keeps issuing at full rate through the
@@ -175,6 +173,7 @@ describe('fetchWithRetry', () => {
       fetchImpl,
       sleep: noSleep,
       bucketKey: 'congress.gov',
+      limiter,
     });
 
     expect(mockPenalizeBucket).not.toHaveBeenCalled();
@@ -214,11 +213,43 @@ describe('fetchWithRetry', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1); // never started an unfinishable wait
   });
 
+  it('takes no token when no bucket is named', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(res(200, '{}'));
+    await fetchWithRetry('https://api.example.gov/x', { fetchImpl, sleep: noSleep, limiter });
+    expect(mockConsumeToken).not.toHaveBeenCalled();
+  });
+
+  it('refuses a bucketKey without a limiter rather than silently not rate limiting', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(res(200, '{}'));
+    await expect(
+      fetchWithRetry('https://api.example.gov/x', { fetchImpl, sleep: noSleep, bucketKey: 'congress.gov' })
+    ).rejects.toThrow(/limiter/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('fetchJson parses the body', async () => {
     const fetchImpl = vi.fn().mockResolvedValue(res(200, '{"bills":[1,2]}'));
     await expect(
       fetchJson<{ bills: number[] }>('https://api.example.gov/x', { fetchImpl, sleep: noSleep })
     ).resolves.toEqual({ bills: [1, 2] });
+  });
+});
+
+describe('fetchWithRetry without fetchImpl', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('calls globalThis.fetch as it is at call time', async () => {
+    // A Worker installs nothing at module load; a test runtime may swap the global after import.
+    const globalFetch = vi.fn().mockResolvedValue(res(200, '{}'));
+    vi.stubGlobal('fetch', globalFetch);
+
+    const out = await fetchWithRetry('https://api.example.gov/x', { sleep: noSleep });
+
+    expect(out.status).toBe(200);
+    expect(globalFetch).toHaveBeenCalledTimes(1);
+    expect(globalFetch.mock.calls[0][0]).toBe('https://api.example.gov/x');
   });
 });
 

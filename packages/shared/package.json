@@ -4,6 +4,16 @@
   "private": true,
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./ledger": {
+      "types": "./src/ledger/index.ts",
+      "default": "./src/ledger/index.ts"
+    }
+  },
   "scripts": {
     "build": "tsc",
     "clean": "rm -rf dist",
@@ -12,7 +22,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-secrets-manager": "^3.712.0",
-    "pg": "^8.13.1",
+    "pg": "^8.23.1",
     "pino": "^9.6.0"
   },
   "devDependencies": {

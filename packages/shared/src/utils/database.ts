@@ -1,5 +1,6 @@
 import { readFileSync } from 'fs';
 import { Pool, PoolConfig } from 'pg';
+import type { Queryable } from '../ledger/types';
 import { getDatabaseCredentials } from './secrets';
 import { pgConfigFromUrl } from './ssl-config';
 
@@ -52,6 +53,11 @@ async function connectionConfig(): Promise<PoolConfig> {
     password: credentials.password,
     ssl: { rejectUnauthorized: false },
   };
+}
+
+/** The process-wide pool as the ledger's database handle, for Node callers (Workers pass a per-invocation client). */
+export function nodeDb(): Promise<Queryable> {
+  return getPool();
 }
 
 export async function query<T>(text: string, params?: unknown[]): Promise<T[]> {

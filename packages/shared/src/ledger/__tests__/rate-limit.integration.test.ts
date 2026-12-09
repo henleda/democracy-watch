@@ -5,14 +5,20 @@
  * under contention is server behaviour, and it is the whole mechanism, so it is tested here.
  */
 import { randomUUID } from 'crypto';
-import { afterAll, describe, expect, it } from 'vitest';
-import { closePool, query, queryOne } from '../../utils/database';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { closePool, nodeDb, query, queryOne } from '../../utils/database';
+import type { Queryable } from '../types';
 import { tryConsume, upsertBucket } from '../rate-limit';
 import { DATABASE_URL, requireDatabaseInCi } from './integration-db';
 
 requireDatabaseInCi('ops.rate_limit_buckets');
 
 describe.skipIf(!DATABASE_URL)('ops.rate_limit_buckets on real Postgres', () => {
+  let db: Queryable;
+  beforeAll(async () => {
+    db = await nodeDb();
+  });
+
   const buckets: string[] = [];
   const newBucket = (label: string): string => {
     const key = `it.${label}.${randomUUID()}`;
@@ -32,10 +38,10 @@ describe.skipIf(!DATABASE_URL)('ops.rate_limit_buckets on real Postgres', () => 
     const CAPACITY = 10;
     const CALLS = 40; // N > C: the boundary under test is the bucket running dry mid-burst.
     // Refill so slow that the test's duration cannot mint even one extra token (0.0001/s x a few seconds).
-    await upsertBucket(bucket, CAPACITY, 0.0001);
+    await upsertBucket(db, bucket, CAPACITY, 0.0001);
 
     // Concurrent calls over the pool's 10 connections, so the debits genuinely race for the same row.
-    const results = await Promise.all(Array.from({ length: CALLS }, () => tryConsume(bucket)));
+    const results = await Promise.all(Array.from({ length: CALLS }, () => tryConsume(db, bucket)));
 
     expect(results.filter(Boolean)).toHaveLength(CAPACITY);
     const row = await queryOne<{ tokens: string }>(

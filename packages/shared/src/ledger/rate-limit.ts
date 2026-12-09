@@ -10,13 +10,10 @@
  * no background process to run and nothing to break when the forge restarts.
  */
 
-import { query, queryOne } from '../utils/database';
-import { createLogger } from '../utils/logger';
+import { rowsOf, silentLogger, type LogOptions, type Queryable } from './types';
 
-const logger = createLogger('rate-limit');
-
-/** Buckets seeded by migration 014. */
-export type BucketKey = 'congress.gov' | 'fec.gov' | 'clerk.house.gov' | 'senate.gov';
+/** A row of ops.rate_limit_buckets, seeded by migrations 014 and 015: one per upstream host. */
+export type BucketKey = string;
 
 export interface ConsumeOptions {
   /** Tokens to take. Default 1. */
@@ -40,7 +37,8 @@ const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
  * never blocks forever holding a work-item lease.
  */
 export async function consumeToken(
-  bucketKey: BucketKey | string,
+  db: Queryable,
+  bucketKey: BucketKey,
   options: ConsumeOptions = {}
 ): Promise<void> {
   const tokens = options.tokens ?? 1;
@@ -51,22 +49,17 @@ export async function consumeToken(
   // wall-clock, and the authoritative refill arithmetic happens in Postgres
   // against its own clock, not this one.
   const deadline = Date.now() + maxWaitMs;
-  let waits = 0;
 
   for (;;) {
-    if (await tryConsume(bucketKey, tokens)) {
-      if (waits > 0) {
-        logger.debug({ bucketKey, waits }, 'Acquired rate-limit tokens after waiting');
-      }
+    if (await tryConsume(db, bucketKey, tokens)) {
       return;
     }
 
-    const waitMs = await estimateWaitMs(bucketKey, tokens);
+    const waitMs = await estimateWaitMs(db, bucketKey, tokens);
     if (Date.now() + waitMs > deadline) {
       throw new RateLimitTimeoutError(bucketKey, tokens, maxWaitMs);
     }
 
-    waits++;
     // Small jitter so concurrent workers do not wake in lockstep and
     // thunder onto the same row.
     await sleep(waitMs + Math.floor(Math.random() * 50));
@@ -82,7 +75,8 @@ export async function consumeToken(
  * exclusion mechanism -- there is no advisory lock and no transaction to hold.
  */
 export async function tryConsume(
-  bucketKey: BucketKey | string,
+  db: Queryable,
+  bucketKey: BucketKey,
   tokens = 1
 ): Promise<boolean> {
   const sql = `
@@ -101,7 +95,7 @@ export async function tryConsume(
           ) >= $2
     RETURNING tokens
   `;
-  const rows = await query<{ tokens: string }>(sql, [bucketKey, tokens]);
+  const rows = await rowsOf<{ tokens: string }>(db, sql, [bucketKey, tokens]);
   return rows.length > 0;
 }
 
@@ -112,13 +106,14 @@ export async function tryConsume(
  * conditional UPDATE in tryConsume, which may still lose a race to another
  * worker. Losing that race just means another loop iteration.
  */
-async function estimateWaitMs(bucketKey: BucketKey | string, tokens: number): Promise<number> {
-  const row = await queryOne<{
+async function estimateWaitMs(db: Queryable, bucketKey: BucketKey, tokens: number): Promise<number> {
+  const [row] = await rowsOf<{
     deficit: string;
     refill_per_sec: string;
     capacity: string;
     blocked_ms: string | null;
   }>(
+    db,
     `
     SELECT
       $2::numeric - LEAST(
@@ -141,7 +136,7 @@ async function estimateWaitMs(bucketKey: BucketKey | string, tokens: number): Pr
   if (!row) {
     throw new Error(
       `Rate limit bucket '${bucketKey}' does not exist. ` +
-        `Buckets are seeded by migration 014_work_queue.sql.`
+        `Buckets are seeded by migrations 014 and 015 (ops.rate_limit_buckets).`
     );
   }
 
@@ -180,11 +175,13 @@ async function estimateWaitMs(bucketKey: BucketKey | string, tokens: number): Pr
  * api.data.gov grants the 7,200/hr FEC tier, refillPerSec goes 0.2778 -> 2.0.
  */
 export async function upsertBucket(
-  bucketKey: string,
+  db: Queryable,
+  bucketKey: BucketKey,
   capacity: number,
-  refillPerSec: number
+  refillPerSec: number,
+  options: LogOptions = {}
 ): Promise<void> {
-  await query(
+  await db.query(
     `
     INSERT INTO ops.rate_limit_buckets (bucket_key, capacity, refill_per_sec, tokens)
     VALUES ($1, $2, $3, $2)
@@ -197,7 +194,7 @@ export async function upsertBucket(
     `,
     [bucketKey, capacity, refillPerSec]
   );
-  logger.info({ bucketKey, capacity, refillPerSec }, 'Rate limit bucket configured');
+  (options.log ?? silentLogger).info('rate_limit_bucket_configured', { bucketKey, capacity, refillPerSec });
 }
 
 /**
@@ -212,11 +209,13 @@ export async function upsertBucket(
  * lifts.
  */
 export async function penalizeBucket(
-  bucketKey: BucketKey | string,
-  blockMs: number
+  db: Queryable,
+  bucketKey: BucketKey,
+  blockMs: number,
+  options: LogOptions = {}
 ): Promise<void> {
   const clamped = Math.max(0, Math.min(blockMs, 300_000));
-  await query(
+  await db.query(
     `
     UPDATE ops.rate_limit_buckets
     SET blocked_until = GREATEST(
@@ -229,7 +228,7 @@ export async function penalizeBucket(
     `,
     [bucketKey, clamped]
   );
-  logger.warn({ bucketKey, blockMs: clamped }, 'Bucket blocked after upstream 429');
+  (options.log ?? silentLogger).warn('rate_limit_bucket_blocked', { bucketKey, blockMs: clamped });
 }
 
 export class RateLimitTimeoutError extends Error {
