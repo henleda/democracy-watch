@@ -2077,7 +2077,7 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     `CI=true` on a scratch DB set up like CI (`dw_t9_fix2`, dropped afterwards with the `dw_admin`/`dw_app` roles):
     exit 0, 17/17 turbo tasks; ingest 83 (offline 62 + 21 skipped), shared 170, the rest unchanged;
     `wrangler types --check` up to date; no test rows left, no `prod` lane held.
-- **2026-12-09 (21:25–21:40 UTC): Task 2 done; Task 5 done except the R2 bucket.** Daniel upgraded the account to
+- **2026-12-09 (21:25–21:40 UTC): Task 2 done; Task 5 done.** Daniel upgraded the account to
   Workers Paid (`cf accounts subscriptions get`: "Workers Paid, Paid, 5 USD monthly"). Admin window 1, with
   Daniel's go-ahead:
   - Opened the operator /32 (`cdk diff` showed one "Operator" ingress rule on 5432), then migrated as `dw_admin`
@@ -2093,6 +2093,7 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     `dc352f6a-fd34-4147-80fe-b7726d076d3b` (the RSA2048 G1 root from M1), origin connection limit 10, caching
     disabled (checked with `wrangler hyperdrive get`). Origin limits total 30 with `dw-postgres` (20) against
     max_connections 79. `packages/ingest/wrangler.jsonc` keeps its placeholder until Task 15, as planned.
-  - **R2 is not enabled on the account:** `wrangler r2 bucket create dw-raw` failed with code 10042 ("Please
-    enable R2 through the Cloudflare Dashboard"). `dw-raw` and its `stage/` 30-day rule wait for Daniel to enable
-    R2 in the dashboard. Nothing else in Task 5 depends on it.
+  - R2 was not enabled on the account at first (`wrangler r2 bucket create` → code 10042); Daniel enabled it in
+    the dashboard. **`dw-raw`** created 2026-12-09 21:40 UTC (Standard class, location WNAM). Lifecycle: rule
+    `expire-stage` (prefix `stage/`, expire after 30 days) plus R2's default 7-day multipart abort. The r2.dev
+    URL is disabled and no custom domain is connected.
