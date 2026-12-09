@@ -979,8 +979,9 @@ redirect?, range?, check})` returns `{status: 'ok' | 'not-modified' | 'missing',
   `Retry-After`, `penalize` on 429/503); writes one `ops.fetch_log` row per attempt.
 - Every source request sets `cache: 'no-store'` (passed through `fetchWithRetry`'s `init`): Spike S1 found that
   without it Cloudflare's subrequest cache answers repeat fetches (Results, Task 1, deviation 2). The per-attempt
-  timeout stays at `fetchWithRetry`'s 30 s default or longer, never shorter: the govinfo listing takes 7.6–10.4 s
-  to its first byte. A test asserts both on the init `deps.fetch` receives.
+  timeout stays at `fetchWithRetry`'s 30 s default or longer, never shorter: the 4 MB govinfo `hr` listing took
+  7.6–10.4 s to its first byte (the other types were not measured). A test asserts both on the init `deps.fetch`
+  receives.
 - `check` is the per-source content rule: House rejects a body that doesn't start with `<?xml` and contain
   `<rollcall-vote` (**the 65-byte error body is transient: retry, never parse**); Senate treats a 301 as
   `missing`; JSON sources must parse; zips must start with `PK`.
@@ -1840,8 +1841,9 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
   needs the GitHub Actions fallback.** The throwaway Worker (`packages/ingest/spikes/egress`, `workers_dev` and
   `preview_urls` false) ran under `npx wrangler dev --remote` on Workers Free, colo PHX, and was deleted
   afterwards, uncommitted. `wrangler deployments list --name dw-spike-egress` answers 10007 "does not exist", so
-  nothing was deployed. Commits: 99e6e74 (this entry), 68377f2 (corrections), and the follow-up that adds the
-  pointers from Tasks 9 and 16 to the findings below. UA `democracy-watch-ingest/1.0 (+https://democracy.watch)`;
+  nothing was deployed. Commits: 99e6e74 (this entry), 68377f2 (corrections), f4114b1 (pointers from Tasks 9
+  and 16 to the findings below), and the review follow-up that names those hashes and the `hr` listing in Task 9.
+  UA `democracy-watch-ingest/1.0 (+https://democracy.watch)`;
   requests ran sequentially at the planned bucket rates, reading 120 bytes of each body. The final run used
   `cache: 'no-store'`, so every number below came from the origin:
   - **senate** (1/s, `redirect: 'manual'`): 20/20 HTTP 200 `text/xml`: `vote_menu_119_2.xml` opens
