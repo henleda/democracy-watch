@@ -2327,7 +2327,7 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     (`RunFailure`); the same body in an item dead-letters it (`failPermanent`). (7) Bio fields (birthday, gender)
     and `committee_type` are not written: the task doesn't list them. (8) Not tested here: that the handler calls
     `faultPoint` (Task 14's resume tests), and a forced `reparse` of `legis.file` (the generic path is Task 9's).
-  - **Review fix pass (2026-12-09, about 23:50–00:10 UTC), commit in the log after 20773cb**, on a scratch database
+  - **Review fix pass (2026-12-09, about 22:52–22:59 UTC; commit 50654c6)**, on a scratch database
     (`dw_t11_fix`, set up as CI does, dropped afterwards with the `dw_admin`/`dw_app` roles, absent before;
     `democracy_watch` not used):
     - **Fixed (important): skip rule 2 ignored the membership file's congress.** On or after 2027-01-03 a Pages
@@ -2356,3 +2356,65 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
       congress is the newest pinned one, as before this fix). This fix makes that write happen on an ETag-only
       change too, so the 120th can briefly hold 119th rosters. Upstream's file carries no congress; holding
       assignments back until a date, or labelling by term dates, would be a design change.
+      (Narrowed by the second pass below.)
+  - **Second review fix pass (2026-12-09, about 23:05–23:30 UTC), commit in the log after 50654c6**, on a scratch
+    database (`dw_t11_fix2`, set up as CI does, dropped afterwards with the `dw_admin`/`dw_app` roles, absent before;
+    `democracy_watch` not used, its ACL still `{=Tc/dw,dw=CTc/dw}`). Each new test was red before its fix:
+    - **Fixed (important): a `PARSER_VERSION` bump re-armed nothing.** The version was the bare ETag, so after a bump
+      the conditional GET answered 304, `upsertWork` saw the same version, and the items stayed `succeeded` with the
+      old parser's rows until the next Pages rebuild. The version is now `p{PARSER_VERSION}:{ETag}` (or
+      `p{N}:sha256:{sha}` when the host sends no ETag). The enqueue still sends `If-None-Match` with the stored ETag
+      (prefix stripped): a 304 means the archived body is current, and the items read R2 anyway, so a bump costs no
+      download. The new version re-arms all four items, and skip rule 2 lets them through because
+      `ops.source_files.parser_version` differs. `ops.source_files.upstream_version` keeps the bare ETag.
+      Interpretation of skip rule 3: this kind is re-armed by version rather than `{force: true}`; the
+      `parser_version` comparison has the same effect. Test: run 1, then the same bodies and ETags with the config's
+      parser version + 1: four conditional GETs, all 304; all four items re-armed on run 2 as `p2:…`, none skipped;
+      no member-term `xmin` survives; `source_files` at parser 2; run 3 re-arms nothing. Red before: all four stayed
+      on run 1 with bare ETags.
+    - **Fixed (minor, the reviewer's smaller design): a membership body keeps the congress it was first armed for**
+      while the same sha256 stays armed. So identical bytes re-armed on or after January 3 (new ETag, parser bump)
+      stay labelled 119 and skip; only changed bytes are labelled 120. The rollover test is rewritten: congresses
+      [900, 901], then [901, 902] with the same bytes under a new ETag (item re-armed on 901 and skipped, 0 rows for
+      902, run succeeded), then changed bytes, one assignment fewer (902 gets 50, 901 keeps 51). Red before: 51 rows
+      were written to 902. `congressWritten` stays as a guard for the one case pinning doesn't cover. Bytes B are
+      armed for 902 and die (here: an unknown bioguide), then bytes A come back. A is armed for 902, while
+      `source_files` still has A from 901. New test: 51 rows written to 902, run succeeded. This test also passed
+      before, because it guards existing behaviour; the mutation "no `congressWritten`" fails it at `assert`.
+    - **Fixed (minor): the membership file also waits for `legislators-historical.json`.** At the rollover, members
+      who just left move there while the membership file still lists them. Test: one assignment rewritten to a
+      historical-only member (G000551), the historical item held back. The membership file defers 60 s (`waiting for
+      legislators-historical.json to succeed`, 0 assignments), then succeeds at attempt 2 with 51. Red before: a
+      6 h defer, `unknown bioguides Z900010`. The first defer test's message now lists all three files.
+    - **Fixed (minor): a bioguide in both legislators files fails the run before any item is armed** (`RunFailure`
+      `legislators manifest: … is in both legislators-current.json and legislators-historical.json`). Before, the
+      historical write would have marked a sitting member inactive. The enqueue now parses the fetched bodies once
+      before arming, memoised by sha256, and the manifests reuse that parse. Test: the historical file with one
+      sitting member appended. The run failed with that message, 0 items, 0 members. Red before: the run was not
+      failed. On the real files of 2026-12-09 (539 current, 12,232 historical), 0 bioguides are in both, and 0 of
+      3,915 assignments name a historical-only member.
+    - **Behaviour change (deviation 6):** a body the enqueue can't map now fails the run before anything is armed.
+      Before, it was armed, and the item dead-lettered.
+    - **Mutations** (7, each restored after its run), each caught by the test named for it:
+      - version without the parser prefix;
+      - congress never kept;
+      - no historical dependency;
+      - no cross-file check;
+      - no `congressWritten`;
+      - skip rule 2 comparing the constant instead of the configured version;
+      - `upstream_version` keeping the prefix.
+    - **Tests:** `legislators` 19 (was 15).
+      - **Whole repo** with `CI=true` (install `--frozen-lockfile`, build, `pnpm -r exec tsc --noEmit`,
+        `pnpm exec turbo run test --force`): exit 0, 17/17 tasks, 0 cached. Ingest 149 (was 145), shared 170.
+      - `wrangler types --strict-vars=false --check`: up to date.
+      - No test rows left before the drop (Z9 members, Z9 committees, congress 900+ assignments, `it.%` items,
+        runs, source files, lanes, fetch log, raw objects: all 0).
+    - **Corrected:** the first review fix pass's time (commit 50654c6 is 22:59 UTC, not "23:50–00:10").
+    - **Open for Daniel (narrowed):** only membership bytes that *change* on or after 2027-01-03 are labelled the
+      120th. If upstream edits the 119th's rosters after January 3 and before it publishes the 120th's, those
+      edits land in 120, departed members included (their rows still exist). The options are:
+      - accept the brief overlap;
+      - hold new-congress assignments back until a date (for example the 2027-02-15 grace);
+      - hold them back until `legislators-current.json` shows 120th-Congress terms.
+
+      The keep-rule question (714 / 640 / 556) is still open.

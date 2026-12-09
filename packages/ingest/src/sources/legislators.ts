@@ -2,8 +2,9 @@
  * congress-legislators (https://unitedstates.github.io/congress-legislators/): members, their terms and ID
  * crosswalk, committees and current committee assignments. Four JSON files, each its own index: the members phase's
  * enqueue fetches them (conditional GET on the ETag the item was last armed with), archives each body, arms one
- * `legis.file` item per file pinned to that body's sha256 (version = ETag), and records the run's manifests from the
- * bodies the items are armed with. An item then writes its pinned body from R2, never fetching it a second time.
+ * `legis.file` item per file pinned to that body's sha256 (version = `p{PARSER_VERSION}:{ETag}`), and records the
+ * run's manifests from the bodies the items are armed with. An item then writes its pinned body from R2, never
+ * fetching it a second time.
  */
 import {
   defer,
@@ -34,7 +35,11 @@ export type LegisFile = (typeof LEGIS_FILES)[keyof typeof LEGIS_FILES];
 /** The order a batch is processed in: the membership file last, after the files it depends on. */
 const FILE_ORDER: LegisFile[] = [LEGIS_FILES.current, LEGIS_FILES.committees, LEGIS_FILES.historical, LEGIS_FILES.membership];
 
-/** Bump to re-arm every legis.file item for a forced reparse (Architecture › Skip rules). */
+/**
+ * Bump when the mapping changes. The version token carries it (`p{N}:{ETag}`), so the next members enqueue re-arms
+ * all four items even on a 304, and skip rule 2 lets them through (ops.source_files.parser_version differs): each
+ * rewrites its pinned body from R2 (Architecture › Skip rules, rule 3).
+ */
 export const PARSER_VERSION = 1;
 
 /** Historical members are kept only if some term of theirs ends on or after this date. */
@@ -60,7 +65,11 @@ export interface LegisConfig {
   /** The group and phase whose enqueue arms the items: 'congress', 'members'. */
   group: string;
   phase: string;
+  /** The parser version the items are armed and written with; PARSER_VERSION unless a test bumps it. */
+  parserVersion?: number;
 }
+
+const parserVersionOf = (cfg: LegisConfig): number => cfg.parserVersion ?? PARSER_VERSION;
 
 export const LEGIS: LegisConfig = {
   kind: 'legis.file',
@@ -74,7 +83,11 @@ export const LEGIS: LegisConfig = {
 export interface LegisPayload {
   /** The archived body this item writes. */
   sha256: string;
-  /** The membership file only: the congress its assignments belong to, pinned when armed. */
+  /**
+   * The membership file only: the congress its assignments belong to. Pinned when a body is first armed (the newest
+   * of the run's congresses) and kept while the same body stays armed, so identical bytes re-armed after January 3
+   * (a new ETag, a parser bump) are still the congress they were first written to.
+   */
   congress?: number;
   force?: boolean;
 }
@@ -161,6 +174,7 @@ interface RawPerson {
   terms?: RawTerm[];
 }
 
+const listed = (xs: string[]) => xs.slice(0, 10).join(', ') + (xs.length > 10 ? ` (and ${xs.length - 10} more)` : '');
 const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
 const int = (v: unknown): number | null => (typeof v === 'number' && Number.isInteger(v) ? v : null);
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -401,58 +415,129 @@ function runCongress(run: Run): number {
 /** A stored ETag, strong or weak, as opposed to a `reparse-…` or `sha256:…` version. */
 const ETAG = /^(W\/)?"/;
 
+/** An item's version: the parser version and the upstream's (the ETag, or `sha256:{sha}` if the host sends none). */
+export const legisVersion = (parserVersion: number, upstream: string): string => `p${parserVersion}:${upstream}`;
+
+/** The upstream part of an item's version (`reparse-…` and other foreign versions are returned whole). */
+export function upstreamVersion(version: string): string {
+  const m = /^p\d+:(.*)$/s.exec(version);
+  return m ? m[1] : version;
+}
+
+interface Fetched {
+  /** `p{parser version}:{ETag}` (or `…:sha256:{sha}`). */
+  version: string;
+  sha256: string;
+  bytes: Uint8Array;
+  /** The congress the item is armed with now, if it is armed with this same body (the membership file). */
+  armedCongress: number | null;
+}
+
 /**
- * One file as the source has it now: a conditional GET with the ETag its item was last armed with. On a 304 the
- * armed body is read back from R2. A 200 is archived (raw/sha256/…, ops.raw_objects); ops.source_files is left to
- * the item, which updates it in its data transaction. Version = the ETag (`sha256:{sha}` if the host sends none).
+ * One file as the source has it now: a conditional GET with the ETag its item was last armed with (whatever parser
+ * version that was: a 304 still means the archived body is current). On a 304 the armed body is read back from R2.
+ * A 200 is archived (raw/sha256/…, ops.raw_objects); ops.source_files is left to the item, which updates it in its
+ * data transaction. The version always carries this parser version, so a bump re-arms the item.
  */
-async function fetchFile(
-  deps: Deps,
-  c: Client,
-  cfg: LegisConfig,
-  file: LegisFile,
-  runId: string
-): Promise<{ version: string; sha256: string; bytes: Uint8Array }> {
-  const { rows: [armed] } = await c.query<{ version: string | null; sha256: string | null }>(
-    `SELECT version, payload->>'sha256' AS sha256 FROM ops.work_items WHERE kind = $1 AND natural_key = $2`,
+async function fetchFile(deps: Deps, c: Client, cfg: LegisConfig, file: LegisFile, runId: string): Promise<Fetched> {
+  const { rows: [armed] } = await c.query<{ version: string | null; sha256: string | null; congress: unknown }>(
+    `SELECT version, payload->>'sha256' AS sha256, payload->'congress' AS congress
+       FROM ops.work_items WHERE kind = $1 AND natural_key = $2`,
     [cfg.kind, file]
   );
-  const etag = armed?.sha256 && armed.version && ETAG.test(armed.version) ? armed.version : null;
+  const stored = armed?.version ? upstreamVersion(armed.version) : null;
+  const etag = armed?.sha256 && stored && ETAG.test(stored) ? stored : null;
+  const congressIf = (sha256: string) =>
+    armed?.sha256 === sha256 && Number.isInteger(armed.congress) ? (armed.congress as number) : null;
+  const version = (upstream: string) => legisVersion(parserVersionOf(cfg), upstream);
   const url = `${LEGIS_BASE_URL}${file}`;
   const res = await fetchSource(deps, c, {
     url, bucket: cfg.bucket, kind: cfg.kind, naturalKey: file, runId, check: checks.json,
     conditional: etag ? { etag } : undefined,
   });
   if (res.status === 'not-modified') {
-    return { version: etag!, sha256: armed!.sha256!, bytes: await readArchived(deps, c, armed!.sha256!) };
+    const sha256 = armed!.sha256!;
+    return { version: version(etag!), sha256, bytes: await readArchived(deps, c, sha256), armedCongress: congressIf(sha256) };
   }
   if (res.status !== 'ok') throw new Error(`legislators: ${file} answered HTTP ${res.httpStatus}`);
   const bytes = res.bytes!;
   const newEtag = res.headers.get('etag');
   const { sha256 } = await archiveBytes(deps, c, {
     bytes, url, contentType: res.headers.get('content-type'), etag: newEtag, lastModified: res.headers.get('last-modified'),
-    source: cfg.source, naturalKey: file, parserVersion: PARSER_VERSION,
+    source: cfg.source, naturalKey: file, parserVersion: parserVersionOf(cfg),
   });
-  return { version: newEtag ?? `sha256:${sha256}`, sha256, bytes };
+  return { version: version(newEtag ?? `sha256:${sha256}`), sha256, bytes, armedCongress: congressIf(sha256) };
 }
 
 /**
- * The members phase's enqueue: fetch the four files, arm one item per file (version = ETag, payload = the body's
- * sha256, and the congress for the membership file), then record the run's manifests from the bodies the items
- * are armed with. An item that stays armed on an older body (same ETag, or claimed right now) gives its manifest
- * from that body, so the manifest always describes what the run writes.
+ * The manifest keys of four bodies, or RunFailure if they can't be mapped. Each body is parsed once per enqueue (the
+ * historical file is 13.5 MB).
+ */
+function manifestParser() {
+  const memo = new Map<string, unknown>();
+  const once = <T>(file: LegisFile, sha256: string, parse: () => T): T => {
+    const key = `${file}:${sha256}`;
+    if (!memo.has(key)) memo.set(key, parse());
+    return memo.get(key) as T;
+  };
+  type Body = { sha256: string; bytes: Uint8Array };
+  const manifestOf = (bodies: Record<LegisFile, Body>, congress: number) => {
+    const people = (file: typeof LEGIS_FILES.current | typeof LEGIS_FILES.historical) =>
+      once(file, bodies[file].sha256, () => manifestKeys.members(parseLegislators(bodies[file].bytes, file)));
+    const current = people(LEGIS_FILES.current);
+    const historical = people(LEGIS_FILES.historical);
+    // The historical write runs after the current one and would mark a sitting member inactive.
+    const sitting = new Set(current);
+    const inBoth = historical.filter((b) => sitting.has(b)).sort();
+    if (inBoth.length > 0) {
+      const are = inBoth.length === 1 ? 'is' : 'are';
+      throw new LegisParseError(`${listed(inBoth)} ${are} in both ${LEGIS_FILES.current} and ${LEGIS_FILES.historical}`);
+    }
+    const committees = bodies[LEGIS_FILES.committees];
+    const committeeRows = once(LEGIS_FILES.committees, committees.sha256, () => parseCommittees(committees.bytes));
+    const membership = bodies[LEGIS_FILES.membership];
+    const assignmentRows = once(LEGIS_FILES.membership, membership.sha256, () => parseMemberships(membership.bytes));
+    return {
+      members: [...current, ...historical],
+      committees: manifestKeys.committees(committeeRows),
+      subcommittees: manifestKeys.subcommittees(committeeRows),
+      assignments: manifestKeys.assignments(assignmentRows, congress),
+      committeesSha: committees.sha256,
+      membershipSha: membership.sha256,
+    };
+  };
+  return (bodies: Record<LegisFile, Body>, congress: number): ReturnType<typeof manifestOf> => {
+    try {
+      return manifestOf(bodies, congress);
+    } catch (e) {
+      // The same bytes would fail the same way on every retry.
+      if (e instanceof LegisParseError) throw new RunFailure(`legislators manifest: ${e.message}`);
+      throw e;
+    }
+  };
+}
+
+/**
+ * The members phase's enqueue: fetch the four files, check them together (every body maps; no bioguide in both
+ * legislators files), arm one item per file (version = `p{N}:{ETag}`, payload = the body's sha256, and the congress
+ * for the membership file), then record the run's manifests from the bodies the items are armed with. An item that
+ * stays armed on an older body (same version, or claimed right now) gives its manifest from that body, so the
+ * manifest always describes what the run writes. Bodies that fail the check fail the run before anything is armed.
  */
 export function legisEnqueue(cfg: LegisConfig): NonNullable<PhaseDef['enqueue']> {
   return async (c, run, ctx) => {
     const congress = runCongress(run);
-    const fetched = new Map<LegisFile, { sha256: string; bytes: Uint8Array }>();
-    const items: UpsertWorkItem[] = [];
-    for (const file of FILE_ORDER) {
-      const got = await fetchFile(ctx.deps, c, cfg, file, run.run_id);
-      fetched.set(file, got);
-      const payload: LegisPayload = file === LEGIS_FILES.membership ? { sha256: got.sha256, congress } : { sha256: got.sha256 };
-      items.push({ naturalKey: file, version: got.version, payload: { ...payload } }); // a plain record for upsertWork
-    }
+    const fetched = new Map<LegisFile, Fetched>();
+    for (const file of FILE_ORDER) fetched.set(file, await fetchFile(ctx.deps, c, cfg, file, run.run_id));
+    const manifestOf = manifestParser();
+    const membershipCongress = fetched.get(LEGIS_FILES.membership)!.armedCongress ?? congress;
+    manifestOf(Object.fromEntries(fetched) as Record<LegisFile, Fetched>, membershipCongress); // the check only
+    const items: UpsertWorkItem[] = FILE_ORDER.map((file) => {
+      const got = fetched.get(file)!;
+      const payload: LegisPayload =
+        file === LEGIS_FILES.membership ? { sha256: got.sha256, congress: membershipCongress } : { sha256: got.sha256 };
+      return { naturalKey: file, version: got.version, payload: { ...payload } }; // a plain record for upsertWork
+    });
     await ctx.upsertWork(cfg.kind, items, { maxAttempts: LEGIS_MAX_ATTEMPTS });
 
     const { rows } = await c.query<{ natural_key: LegisFile; payload: LegisPayload }>(
@@ -467,33 +552,9 @@ export function legisEnqueue(cfg: LegisConfig): NonNullable<PhaseDef['enqueue']>
       return got.sha256 === sha256 ? got : { sha256, bytes: await readArchived(ctx.deps, c, sha256) };
     };
 
-    let parsed: {
-      members: string[]; committees: string[]; subcommittees: string[]; assignments: string[];
-      committeesSha: string; membershipSha: string;
-    };
-    try {
-      const current = await body(LEGIS_FILES.current);
-      const historical = await body(LEGIS_FILES.historical);
-      const committees = await body(LEGIS_FILES.committees);
-      const membership = await body(LEGIS_FILES.membership);
-      const committeeRows = parseCommittees(committees.bytes);
-      const armedCongress = armed.get(LEGIS_FILES.membership)?.congress ?? congress;
-      parsed = {
-        members: [
-          ...manifestKeys.members(parseLegislators(current.bytes, LEGIS_FILES.current)),
-          ...manifestKeys.members(parseLegislators(historical.bytes, LEGIS_FILES.historical)),
-        ],
-        committees: manifestKeys.committees(committeeRows),
-        subcommittees: manifestKeys.subcommittees(committeeRows),
-        assignments: manifestKeys.assignments(parseMemberships(membership.bytes), armedCongress),
-        committeesSha: committees.sha256,
-        membershipSha: membership.sha256,
-      };
-    } catch (e) {
-      // The same bytes would fail the same way on every retry.
-      if (e instanceof LegisParseError) throw new RunFailure(`legislators manifest: ${e.message}`);
-      throw e;
-    }
+    const bodies = {} as Record<LegisFile, { sha256: string; bytes: Uint8Array }>;
+    for (const file of FILE_ORDER) bodies[file] = await body(file);
+    const parsed = manifestOf(bodies, armed.get(LEGIS_FILES.membership)?.congress ?? membershipCongress);
     fetched.clear();
 
     const m = legisManifests(cfg);
@@ -640,13 +701,16 @@ async function writeMemberships(c: Client, deps: Deps, rows: MembershipRow[], co
   if (n !== rows.length) throw new Error(`legislators: congress ${congress} has ${n} assignments, the file ${rows.length}`);
 }
 
-/** The files the membership file waits for, among those that haven't succeeded at their current version. */
+/**
+ * The files the membership file waits for, among those that haven't succeeded at their current version. The
+ * historical file too: at the rollover, members who just left move there while the membership file still lists them.
+ */
 async function unmetDependencies(c: Client, kind: string): Promise<string[]> {
   const { rows } = await c.query<{ f: string }>(
     `SELECT f FROM UNNEST($2::text[]) f
       WHERE NOT EXISTS (SELECT 1 FROM ops.work_items w WHERE w.kind = $1 AND w.natural_key = f AND w.status = 'succeeded')
       ORDER BY f`,
-    [kind, [LEGIS_FILES.current, LEGIS_FILES.committees]]
+    [kind, [LEGIS_FILES.current, LEGIS_FILES.committees, LEGIS_FILES.historical]]
   );
   return rows.map((r) => r.f);
 }
@@ -663,20 +727,21 @@ async function unknownReferences(c: Client, rows: MembershipRow[]): Promise<{ bi
   return r;
 }
 
-async function isUnchanged(c: Client, source: string, file: string, sha256: string): Promise<boolean> {
+async function isUnchanged(c: Client, cfg: LegisConfig, file: string, sha256: string): Promise<boolean> {
   const { rows: [row] } = await c.query<{ current_sha256: string | null; parser_version: number }>(
     'SELECT current_sha256, parser_version FROM ops.source_files WHERE source = $1 AND natural_key = $2',
-    [source, file]
+    [cfg.source, file]
   );
-  return !!row && row.current_sha256 === sha256 && row.parser_version === PARSER_VERSION;
+  return !!row && row.current_sha256 === sha256 && row.parser_version === parserVersionOf(cfg);
 }
 
 /**
- * The membership file's bytes are applied to one congress, so its skip key includes that congress: the same bytes
- * re-armed for a newer congress (a new ETag after a Pages rebuild, on or after January 3) must still be written
- * there, or the run's assignments manifest (`{congress}/…`) can never pass. A congress counts as written once it
- * holds any assignment. Runs only move to newer congresses, so these bytes were the last applied to it. A file
- * listing no assignments is never skipped; writing it again changes nothing.
+ * The membership file's bytes are applied to one congress, so its skip key includes that congress. The enqueue keeps
+ * a body on the congress it was first armed for, so this normally holds already; it matters when a body comes back
+ * after a different one was armed but never written (dead), and is then armed for a newer congress that has no
+ * rows yet: skipping would leave the run's `{congress}/…` manifest unmet. A congress counts as written once it holds
+ * any assignment (an item's congress never goes back, so those rows came from these bytes). A file listing no
+ * assignments is never skipped; writing it again changes nothing.
  */
 async function congressWritten(c: Client, congress: unknown): Promise<boolean> {
   if (typeof congress !== 'number' || !Number.isInteger(congress)) return false; // dead-lettered below
@@ -686,8 +751,6 @@ async function congressWritten(c: Client, congress: unknown): Promise<boolean> {
   );
   return row.written;
 }
-
-const listed = (xs: string[]) => xs.slice(0, 10).join(', ') + (xs.length > 10 ? ` (and ${xs.length - 10} more)` : '');
 
 async function processFile(cfg: LegisConfig, item: WorkItem, c: Client, deps: Deps): Promise<void> {
   const file = item.natural_key as LegisFile;
@@ -709,7 +772,7 @@ async function processFile(cfg: LegisConfig, item: WorkItem, c: Client, deps: De
   // the item was forced (reparse, rebuild).
   if (
     !payload.force &&
-    (await isUnchanged(c, cfg.source, file, sha256)) &&
+    (await isUnchanged(c, cfg, file, sha256)) &&
     (file !== LEGIS_FILES.membership || (await congressWritten(c, payload.congress)))
   ) {
     await inTransaction(c, async () => {
@@ -753,7 +816,10 @@ async function processFile(cfg: LegisConfig, item: WorkItem, c: Client, deps: De
 
   await inTransaction(c, async () => {
     const result = await write();
-    await updateSourceFile(c, { source: cfg.source, naturalKey: file, sha256, upstreamVersion: item.version, parserVersion: PARSER_VERSION });
+    await updateSourceFile(c, {
+      source: cfg.source, naturalKey: file, sha256, parserVersion: parserVersionOf(cfg),
+      upstreamVersion: item.version === null ? null : upstreamVersion(item.version), // the ETag, without `p{N}:`
+    });
     if ((await succeedMany(c, [item.id], deps.workerId, result)) !== 1) throw new Error(`lost the lease on ${item.kind} ${file}`);
   });
 }
