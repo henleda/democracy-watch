@@ -1116,6 +1116,11 @@ with two FEC ids, one House-to-Senate switcher; 10 historical members, 3 with te
 - **Manifest/assertions:** the bioguide key set of everyone kept (556 for the 119th today), committee and
   subcommittee counts, assignment count.
 - **Unit tests** on the fixtures for every mapping above, and that a member with no `fec` id gets `{}`.
+- **Carried from Task 10 review:** `sessionScopeEmptyIsOk` (`assert.ts`) only treats scopes ending
+  `/{congress}/{session}` as possibly empty. govinfo BILLSTATUS scopes such as `120/hr` must also be empty-OK until
+  Feb 15 of the congress's first session year (Architecture › rollover: a 404 on `BILLSTATUS/120` is "zero so far"
+  until 2027-02-15). Extend it, with a test, before any BILLSTATUS check registers it. Enqueue steps arm items
+  with `ctx.upsertWork` (Task 10 second review pass), not `upsertWork` directly.
 
 **Commit.**
 
@@ -2097,7 +2102,7 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     the dashboard. **`dw-raw`** created 2026-12-09 21:40 UTC (Standard class, location WNAM). Lifecycle: rule
     `expire-stage` (prefix `stage/`, expire after 30 days) plus R2's default 7-day multipart abort. The r2.dev
     URL is disabled and no custom domain is connected.
-- **2026-12-09 (21:42–22:05 UTC): Task 10 done locally, not pushed.** Commits fe93004 (calendar, registry, runs,
+- **2026-12-09 (21:42–21:57 UTC): Task 10 done locally, not pushed.** Commits fe93004 (calendar, registry, runs,
   planner, finalizer, assert, `replan`, and the finalizer and planner crons wired) and the follow-up with this entry
   (`LANE_KINDS` renamed `laneKinds`). Nothing deployed, no cloud resource touched. Verified on `dw-pg-test` in a
   scratch database (`dw_t10_runs`, set up as CI does: `dw_admin` owner, extensions, migrations 001–017, seed,
@@ -2185,3 +2190,29 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     does, `--force`): exit 0, 17/17 tasks, 0 cached; shared 170 tests. `wrangler types --check` reports the types up to date. No test
     rows were left and no `prod` lane was held. Not done: a test for `finishRun` returning false (it needs a
     concurrent finalizer).
+  - **Second review pass (2026-12-09, about 22:17–22:27 UTC), commit 1d98d50**, on a scratch database
+    (`dw_t10_fix2`, set up as CI does, dropped afterwards with the `dw_admin`/`dw_app` roles, absent before):
+    (a) when `advancePhase` loses, the finalizer re-reads the run: still running (another finalizer advanced it) →
+    `waiting`, reported in its current phase; failed or abandoned meanwhile → `gone`;
+    (b) `index/{source}/latest` is written only after `finishRun` returns true (`pointLatest`); the per-run file is
+    still written before. A run abandoned between the two reports `gone` and `latest` keeps naming the previous
+    succeeded run. This closes the first pass's "not done": the test injects the change through an `R2Bucket`
+    proxy (and the advance test through a `Client` proxy), so no concurrency is needed;
+    (c) `ASSERTION_COMPLETE_SQL` is NULL-safe (`COALESCE(jsonb_array_length(…), 0)`): a row with `total_chunks`
+    but no `chunks` array is in progress (`chunks_done` 0) and `complete` false, not missing from both lists;
+    (d) `validate()` requires every group's last phase to be `assert`, `noManifests` groups included (the plan
+    gives every group an assert phase; `noManifests` only means it has nothing to check). No opt-out was added:
+    only the production registry and `registry.test.ts`'s own registries are validated;
+    (e) enqueue steps get `EnqueueContext.upsertWork` (the ledger's, bound to the run); claimed rows it couldn't
+    re-arm are logged once per enqueue, even if the step then throws, as `ingest_enqueue_skipped_claimed`
+    (warn: `runId`, `group`, `phase`, `count`, `kinds`). `PhaseDef.enqueue` documents that they finish on their
+    old version and the next planner run re-arms them. Task 11's carried note: use `ctx.upsertWork`.
+    **Tests:** ingest 123 (was 119): runs +3, registry +1, and the stats and assertions tests extended. Offline:
+    78 run, 45 skip. All 6 new or changed tests failed first against e4e308b's code (the claimed-items test with
+    `PlannerError`, since `ctx.upsertWork` didn't exist yet). 11 scripted mutations, each restored after its run,
+    were all caught: the `gone` branch dropped; `waiting` reporting the stale phase; `latest` written before
+    `finishRun`, or never; the `COALESCE` removed; the assert-last check removed, exempting `noManifests`, or
+    accepting `assert` anywhere; the skipped-claimed log dropped, miscounted, or skipped when the step throws.
+    Whole repo with `CI=true` (install `--frozen-lockfile`, build, `pnpm -r exec tsc --noEmit`, `pnpm test`
+    `--force` with the superuser `DATABASE_URL`): exit 0, 17/17 tasks, 0 cached; shared 170 tests.
+    `wrangler types --check` up to date. No test rows were left and no `prod` lane was held.
