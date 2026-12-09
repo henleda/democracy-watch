@@ -977,6 +977,10 @@ redirect?, range?, check})` returns `{status: 'ok' | 'not-modified' | 'missing',
   (url, fetched_at, etag, last_modified), because in a fresh database (the rebuild) the foreign key would fail.
 - Takes a token before every attempt; `fetchWithRetry` semantics (timeouts, 408/425/429/5xx retries,
   `Retry-After`, `penalize` on 429/503); writes one `ops.fetch_log` row per attempt.
+- Every source request sets `cache: 'no-store'` (passed through `fetchWithRetry`'s `init`): Spike S1 found that
+  without it Cloudflare's subrequest cache answers repeat fetches (Results, Task 1, deviation 2). The per-attempt
+  timeout stays at `fetchWithRetry`'s 30 s default or longer, never shorter: the govinfo listing takes 7.6–10.4 s
+  to its first byte. A test asserts both on the init `deps.fetch` receives.
 - `check` is the per-source content rule: House rejects a body that doesn't start with `<?xml` and contain
   `<rollcall-vote` (**the 65-byte error body is transient: retry, never parse**); Senate treats a 301 as
   `missing`; JSON sources must parse; zips must start with `PK`.
@@ -1271,7 +1275,9 @@ including one withdrawn, a simple resolution, a bill whose sponsor is not in the
 - **Planner:** for each configured congress, GET the 8 type listings
   (`https://www.govinfo.gov/bulkdata/json/BILLSTATUS/{c}/{type}`; types `hr s hjres sjres hconres sconres hres
   sres`), archive them as the manifest, and `upsertWork` one item per file with version
-  `{size}:{formattedLastModifiedTime}`. Only changed files are re-armed (about 930 a week). This task adds the
+  `{size}:{formattedLastModifiedTime}`. Each listing fetch allows ≥ 30 s per attempt (Spike S1 measured 7.6–10.4 s
+  to first byte for the 4 MB `hr` listing), and bill URLs come only from the listing, never from a number range
+  (numbers are skipped: `hr6` 404s). Only changed files are re-armed (about 930 a week). This task adds the
   `bill.status` kind to the congress `votes` phase.
 - **Item** (kind `bill.status`, key `{c}/{type}/{n}`, batch 25): `If-Modified-Since` (a 304 is a success only if the stored object's byte length equals the listing's `size`,
   else a transient `fail`);
@@ -1834,7 +1840,8 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
   needs the GitHub Actions fallback.** The throwaway Worker (`packages/ingest/spikes/egress`, `workers_dev` and
   `preview_urls` false) ran under `npx wrangler dev --remote` on Workers Free, colo PHX, and was deleted
   afterwards, uncommitted. `wrangler deployments list --name dw-spike-egress` answers 10007 "does not exist", so
-  nothing was deployed. This entry is the task's only commit. UA `democracy-watch-ingest/1.0 (+https://democracy.watch)`;
+  nothing was deployed. Commits: 99e6e74 (this entry), 68377f2 (corrections), and the follow-up that adds the
+  pointers from Tasks 9 and 16 to the findings below. UA `democracy-watch-ingest/1.0 (+https://democracy.watch)`;
   requests ran sequentially at the planned bucket rates, reading 120 bytes of each body. The final run used
   `cache: 'no-store'`, so every number below came from the origin:
   - **senate** (1/s, `redirect: 'manual'`): 20/20 HTTP 200 `text/xml`: `vote_menu_119_2.xml` opens
@@ -1856,7 +1863,9 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     with no cookie sent and no challenge. Task 12's `pagination.count` cross-check (run live in Task 15)
     needs no cookie handling, but should treat a non-JSON body as a challenge, not a count.
     OpenFEC `committees?designation=D` 200 `{"api_version":"1.0","pagination":{"count":949,…` on the first run, then
-    **429 `OVER_RATE_LIMIT`** on the no-store rerun (`x-ratelimit-limit: 10`, remaining 0). That is api.data.gov's
+    **429 `OVER_RATE_LIMIT`** on the no-store rerun (`x-ratelimit-limit: 10`, remaining 0, `retry-after: 14548`,
+    about 4 h). The body says "40 calls per hour", which disagrees with the header, so neither figure is a usable
+    `DEMO_KEY` budget. That is api.data.gov's
     per-IP `DEMO_KEY` quota on shared Cloudflare egress IPs, not a block. With the real `FEC_API_KEY` the limit
     is per key (1,000/h). Never use `DEMO_KEY` from Workers, even in smoke tests.
   - **Deviations:** (1) govinfo `hr6, 9, 11, 13, 16, 19` are absent from the listing and return an nginx HTML 404
