@@ -1840,8 +1840,8 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
   - **senate** (1/s, `redirect: 'manual'`): 20/20 HTTP 200 `text/xml`: `vote_menu_119_2.xml` opens
     `<vote_summary><congress>119</congress><session>2</session>`, and votes 00001–00019 each open `<roll_call_vote>`.
     No 403, no 3xx, no challenge, no Set-Cookie (Akamai Bot Manager sets none). 25–221 ms, 20.9 s wall.
-  - **house** (2/s, manual): roll001–019 are 20/20 HTTP 200 `application/xml`, each opening `<rollcall-vote><vote-metadata>`. `roll999.xml`
-    is HTTP 200, `content-length: 65`, `<xml>Error sanitizing file "roll999.xml". Please try again.</xml>`, which matches
+  - **house** (2/s, manual): roll001–019 are 19/19 HTTP 200 `application/xml`, each opening `<rollcall-vote><vote-metadata>`, and
+    `roll999.xml` (the 20th request) is HTTP 200, `content-length: 65`, `<xml>Error sanitizing file "roll999.xml". Please try again.</xml>`, which matches
     what a residential IP gets. No 403 or challenge from Azure Front Door. 92–358 ms.
   - **govinfo** (4/s): the `json/BILLSTATUS/119/hr` listing is 200 `{"files":[…` (4,008,500 B, 11,236 files),
     plus 19 bill XMLs, all 200 `<billStatus><version>3.0.0</version>`. **Gotcha:** the listing takes **7.6–10.4 s**
@@ -1851,7 +1851,10 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     `cg-519a459a-….s3-us-gov-west-1.amazonaws.com` (`res.redirected` true), `content-length: 316232`, ETag, Last-Modified
     2026-12-09 06:41:02 GMT. `Range: bytes=0-1023` GET **206** with `content-range: bytes 0-1023/316232`, body `PK\x03\x04…cn.txt`.
     The Range header survives the redirect.
-  - **apis**: Congress.gov `house-vote/119/2` 200 `{"houseRollCallVotes":[{"congress":119,…` (both runs).
+  - **apis**: Congress.gov `house-vote/119/2` 200 `{"houseRollCallVotes":[{"congress":119,…` (both runs). It sets a `__cf_bm`
+    cookie on Cloudflare egress (both runs), so Cloudflare Bot Management fronts api.congress.gov, yet it answered 200 JSON
+    with no cookie sent and no challenge. Task 12's `pagination.count` cross-check (run live in Task 15)
+    needs no cookie handling, but should treat a non-JSON body as a challenge, not a count.
     OpenFEC `committees?designation=D` 200 `{"api_version":"1.0","pagination":{"count":949,…` on the first run, then
     **429 `OVER_RATE_LIMIT`** on the no-store rerun (`x-ratelimit-limit: 10`, remaining 0). That is api.data.gov's
     per-IP `DEMO_KEY` quota on shared Cloudflare egress IPs, not a block. With the real `FEC_API_KEY` the limit
