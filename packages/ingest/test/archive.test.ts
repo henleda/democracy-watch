@@ -62,18 +62,36 @@ describe('archiveBytes', () => {
   });
 });
 
+describe('archiveBytes keeps API keys out of R2 metadata and ops.raw_objects', () => {
+  it('stores the redacted URL in both', async () => {
+    const bytes = uniqueRoll();
+    const db = fakeDb();
+    const url = 'https://api.open.fec.gov/v1/committees/?designation=D&cycle=2026&api_key=SUPERSECRETVALUE';
+    const { sha256 } = await archiveBytes(testDeps(), db, archiveRequest(bytes, { url }));
+    const object = await env.RAW.head(rawKey(sha256));
+    expect(object!.customMetadata?.url).toBe('https://api.open.fec.gov/v1/committees/?designation=D&cycle=2026&api_key=REDACTED');
+    expect(JSON.stringify(db.params)).not.toContain('SUPERSECRETVALUE');
+    expect(JSON.stringify(db.params)).toContain('api_key=REDACTED');
+  });
+});
+
 describe('INGEST_OFFLINE', () => {
-  it('refuses an R2 put outside rebuild-drill/ and allows one inside it', async () => {
+  it('refuses an R2 put or delete outside rebuild-drill/ and allows both inside it', async () => {
     const raw = guardRaw(withEnv({ INGEST_OFFLINE: '1' }));
     const key = `raw/sha256/00/00/${crypto.randomUUID()}`;
     expect(() => raw.put(key, 'x')).toThrow(OfflineWriteError);
     expect(() => raw.put(`index/congress/${crypto.randomUUID()}.jsonl`, 'x')).toThrow(OfflineWriteError);
     expect(() => raw.createMultipartUpload(`stage/${crypto.randomUUID()}`)).toThrow(OfflineWriteError);
+    // Task 25: delete is guarded too, for one key or a list with any key outside rebuild-drill/.
+    expect(() => raw.delete(key)).toThrow(OfflineWriteError);
+    expect(() => raw.delete([`rebuild-drill/${crypto.randomUUID()}`, key])).toThrow(OfflineWriteError);
     expect(await env.RAW.head(key)).toBeNull();
 
     const allowed = `rebuild-drill/${crypto.randomUUID()}`;
     await raw.put(allowed, 'ok');
     expect(await (await raw.get(allowed))!.text()).toBe('ok');
+    await raw.delete([allowed]);
+    expect(await env.RAW.head(allowed)).toBeNull();
   });
 
   it('makes archiveBytes throw for new bytes', async () => {

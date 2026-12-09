@@ -194,6 +194,13 @@ describe('fetchWithRetry', () => {
     expect(unparsable.message).not.toContain('S3');
   });
 
+  it('exports redactUrl from the ledger barrel, for callers that store a URL', async () => {
+    const { redactUrl } = await import('../index');
+    expect(redactUrl('https://api.open.fec.gov/v1/committees/?api_key=S4&cycle=2026')).toBe(
+      'https://api.open.fec.gov/v1/committees/?api_key=REDACTED&cycle=2026'
+    );
+  });
+
   it('leaves a URL without a key alone', () => {
     const url = 'https://clerk.house.gov/evs/2025/roll001.xml?a=b%20c&monkey=1';
     expect(new HttpError(404, url, '', 1).url).toBe(url);

@@ -37,7 +37,7 @@ export interface KindHandler {
   phase: string;
   /** Rate-limit bucket for its host. */
   bucket: string | null;
-  /** Items claimed at once. */
+  /** Items claimed at once (always 1 for an exclusive handler). */
   batch: number;
   /** 720 light, 840 heavy. */
   leaseSeconds: number;
@@ -144,7 +144,9 @@ export async function runLaneTick(c: Client, env: Env, opts: LaneTickOptions): P
       let claimed: WorkItem[] = [];
       for (const h of handlers) {
         if (late && (h.exclusive || NO_LATE_START.has(h.kind))) continue;
-        claimed = await claimKinds(c, [h.kind], workerId, { limit: h.batch, leaseSeconds: h.leaseSeconds });
+        // An exclusive handler (FEC fetch/filter) takes exactly one item, whatever its batch says.
+        const limit = h.exclusive ? 1 : h.batch;
+        claimed = await claimKinds(c, [h.kind], workerId, { limit, leaseSeconds: h.leaseSeconds });
         if (claimed.length > 0) {
           handler = h;
           break;

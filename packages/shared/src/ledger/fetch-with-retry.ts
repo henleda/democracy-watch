@@ -264,11 +264,12 @@ export function backoffMs(attempt: number, baseMs: number, maxMs: number): numbe
 const SECRET_PARAMS = new Set(['api_key', 'apikey', 'key', 'token']);
 
 /**
- * Never log an API key: query strings on these APIs carry them. Replaces the value of every secret parameter,
- * whatever its case or however often it appears, with REDACTED and leaves the rest of the URL byte-for-byte
- * (works on the raw string, so a relative or unparsable URL is redacted too).
+ * Never log or store an API key: query strings on these APIs carry them. Replaces the value of every secret
+ * parameter, whatever its case or however often it appears, with REDACTED and leaves the rest of the URL
+ * byte-for-byte (works on the raw string, so a relative or unparsable URL is redacted too). Exported for callers
+ * that persist a URL (ingest's ops.fetch_log, ops.raw_objects, R2 metadata, error messages that reach last_error).
  */
-function redactUrl(url: string): string {
+export function redactUrl(url: string): string {
   const queryAt = url.indexOf('?');
   if (queryAt < 0) return url;
   const hashAt = url.indexOf('#', queryAt);

@@ -17,7 +17,7 @@ import roll010 from './fixtures/clerk.house.gov/evs/2025/roll010.xml?raw';
 import roll999 from './fixtures/clerk.house.gov/evs/2025/roll999.xml?raw';
 import senate00001 from './fixtures/www.senate.gov/legislative/LIS/roll_call_votes/vote1192/vote_119_2_00001.xml?raw';
 import senate301 from './fixtures/www.senate.gov/legislative/LIS/roll_call_votes/vote1192/vote_119_2_09999.xml?raw';
-import { connect, DB_TESTS, endClient, fakeDb, fixtureServer, itName, testDeps, withEnv } from './helpers';
+import { connect, DB_TESTS, endClient, fakeDb, fixtureServer, itName, recordingLogger, testDeps, withEnv } from './helpers';
 
 const HOUSE_URL = 'https://clerk.house.gov/evs/2025/roll010.xml';
 const SENATE_URL = 'https://www.senate.gov/legislative/LIS/roll_call_votes/vote1192/vote_119_2_09999.xml';
@@ -86,6 +86,33 @@ describe('fetchSource', () => {
     expect(res.bytes).toBeUndefined();
     expect(upstream.inits[0].redirect).toBe('manual');
     expect(upstream.total()).toBe(1);
+  });
+
+  it("fetches with the Senate check with redirect 'manual' by default, so a 301 is missing, never followed", async () => {
+    const upstream = fixtureServer({
+      [SENATE_URL]: (req) =>
+        req.redirect === 'manual'
+          ? new Response(senate301, { status: 301, headers: { location: 'https://www.senate.gov/legislative/roll-call-vote-not-available.htm' } })
+          : new Response('<!DOCTYPE html><html>Roll call vote not available</html>', { status: 200 }),
+    });
+    const res = await fetchSource(
+      testDeps({ fetch: upstream.fetch }),
+      fakeDb(),
+      request({ url: SENATE_URL, check: checks.senate }) // no redirect option
+    );
+    expect(res).toMatchObject({ status: 'missing', httpStatus: 301 });
+    expect(upstream.inits[0].redirect).toBe('manual');
+    expect(upstream.total()).toBe(1);
+  });
+
+  it("refuses redirect: 'follow' with a check that needs 'manual', before any request", async () => {
+    const upstream = fixtureServer({ [SENATE_URL]: () => xml(senate00001) });
+    const db = fakeDb();
+    await expect(
+      fetchSource(testDeps({ fetch: upstream.fetch }), db, request({ url: SENATE_URL, check: checks.senate, redirect: 'follow' }))
+    ).rejects.toBeInstanceOf(TypeError);
+    expect(upstream.total()).toBe(0);
+    expect(db.sql).toEqual([]);
   });
 
   it('accepts a real Senate vote', async () => {
@@ -190,6 +217,61 @@ describe('fetchSource', () => {
   });
 });
 
+describe('fetchSource keeps API keys out of the database and errors', () => {
+  // OpenFEC (Task 20) and the Congress.gov cross-check (Task 12) take api_key in the query string.
+  const KEYED = 'https://api.open.fec.gov/v1/committees/?designation=D&cycle=2026&api_key=SUPERSECRETVALUE';
+  const REDACTED = 'https://api.open.fec.gov/v1/committees/?designation=D&cycle=2026&api_key=REDACTED';
+  const fetchLogRows = (db: ReturnType<typeof fakeDb>) =>
+    db.params.filter((_, i) => db.sql[i].includes('INSERT INTO ops.fetch_log'));
+
+  it('sends the key upstream but writes the redacted URL to ops.fetch_log', async () => {
+    const upstream = fixtureServer({ [KEYED]: () => new Response('{"results":[]}', { status: 200 }) });
+    const db = fakeDb();
+    const res = await fetchSource(testDeps({ fetch: upstream.fetch }), db, request({ url: KEYED, check: checks.json }));
+    expect(res.status).toBe('ok');
+    expect(upstream.counts.get(KEYED)).toBe(1);
+    expect(fetchLogRows(db).map((p) => p[3])).toEqual([REDACTED]);
+    expect(JSON.stringify(db.params)).not.toContain('SUPERSECRETVALUE');
+  });
+
+  it('never puts the key in a ContentCheckError, its log lines or fetch_log', async () => {
+    const upstream = fixtureServer({ [KEYED]: () => new Response('<html>challenge</html>', { status: 200 }) });
+    const db = fakeDb();
+    const log = recordingLogger();
+    const err = await fetchSource(testDeps({ fetch: upstream.fetch, log }), db, request({ url: KEYED, check: checks.json })).catch((e) => e);
+    expect(err).toBeInstanceOf(ContentCheckError);
+    expect(err.url).toBe(REDACTED);
+    expect(err.message).toContain(REDACTED);
+    expect(err.message).not.toContain('SUPERSECRETVALUE');
+    expect(fetchLogRows(db)).toHaveLength(4);
+    expect(JSON.stringify(db.params)).not.toContain('SUPERSECRETVALUE');
+    expect(JSON.stringify(log.lines)).not.toContain('SUPERSECRETVALUE');
+  });
+
+  it('never puts the key in an OfflineError', async () => {
+    const deps = testDeps({ env: withEnv({ INGEST_OFFLINE: '1' }) });
+    const err = await fetchSource(deps, fakeDb(), request({ url: KEYED, check: checks.json })).catch((e) => e);
+    expect(err).toBeInstanceOf(OfflineError);
+    expect(err.message).toContain(REDACTED);
+    expect(err.message).not.toContain('SUPERSECRETVALUE');
+  });
+
+  it("sends a caller's headers (OpenFEC's X-Api-Key), without letting them replace the User-Agent", async () => {
+    const url = 'https://api.open.fec.gov/v1/committees/?designation=D&cycle=2026';
+    const upstream = fixtureServer({ [url]: () => new Response('{"results":[]}', { status: 200 }) });
+    const db = fakeDb();
+    await fetchSource(
+      testDeps({ fetch: upstream.fetch }),
+      db,
+      request({ url, check: checks.json, headers: { 'X-Api-Key': 'SUPERSECRETVALUE', 'User-Agent': 'someone-else' } })
+    );
+    const sent = new Headers(upstream.inits[0].headers);
+    expect(sent.get('x-api-key')).toBe('SUPERSECRETVALUE');
+    expect(sent.get('user-agent')).toBe(USER_AGENT);
+    expect(JSON.stringify(db.params)).not.toContain('SUPERSECRETVALUE');
+  });
+});
+
 describe('content checks', () => {
   const bytes = (s: string) => new TextEncoder().encode(s);
   const res = (body: string | Uint8Array, status = 200) => ({
@@ -284,6 +366,19 @@ describe.skipIf(!DB_TESTS)('fetchSource against Postgres', () => {
         [slow]
       );
       expect(bucket).toEqual({ tokens: 8 });
+    } finally {
+      await endClient(c);
+    }
+  });
+
+  it('stores the redacted URL in ops.fetch_log, never an api_key', async () => {
+    const keyed = 'https://api.open.fec.gov/v1/committees/?designation=D&cycle=2026&api_key=SUPERSECRETVALUE';
+    const upstream = fixtureServer({ [keyed]: () => new Response('{"results":[]}', { status: 200 }) });
+    const c = await connect();
+    try {
+      await fetchSource(testDeps({ fetch: upstream.fetch }), c, request({ url: keyed, check: checks.json, kind, naturalKey: 'k3' }));
+      const { rows } = await c.query(`SELECT url FROM ops.fetch_log WHERE kind = $1 AND natural_key = 'k3'`, [kind]);
+      expect(rows).toEqual([{ url: 'https://api.open.fec.gov/v1/committees/?designation=D&cycle=2026&api_key=REDACTED' }]);
     } finally {
       await endClient(c);
     }

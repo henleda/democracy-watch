@@ -241,6 +241,26 @@ describe.skipIf(!DB_TESTS)('the lane loop against Postgres', () => {
     expect(await statuses(light)).toEqual([{ status: 'succeeded', n: 1 }]);
   });
 
+  it('claims one item for an exclusive handler even when its batch is larger', async () => {
+    const pool = await newPool(4);
+    const exclusive = newKind('exclusive-batch');
+    await enqueue(exclusive, 3);
+    const sizes: number[] = [];
+    const record: KindHandler['process'] = async (items, c, deps) => {
+      sizes.push(items.length);
+      await succeedAll(items, c, deps);
+    };
+    const c = await connect();
+    try {
+      const result = await runLaneTick(c, env, tickOptions(pool, [handler(exclusive, record, { batch: 3, exclusive: true })]));
+      expect(result).toMatchObject({ batches: 1, items: 1 });
+    } finally {
+      await endClient(c);
+    }
+    expect(sizes).toEqual([1]);
+    expect(await statuses(exclusive)).toEqual([{ status: 'pending', n: 2 }, { status: 'succeeded', n: 1 }]);
+  });
+
   it('stops claiming once the wall time is spent', async () => {
     const pool = await newPool(4);
     const kind = newKind('wall');

@@ -1,4 +1,4 @@
-import type { Queryable } from '@democracy-watch/shared/ledger';
+import { redactUrl, type Queryable } from '@democracy-watch/shared/ledger';
 import { sha256Hex } from './fetch';
 import type { Deps } from './lanes';
 
@@ -9,7 +9,7 @@ export function rawKey(sha256: string): string {
   return `raw/sha256/${sha256.slice(0, 2)}/${sha256.slice(2, 4)}/${sha256}`;
 }
 
-/** INGEST_OFFLINE is set and the write isn't under rebuild-drill/. */
+/** INGEST_OFFLINE is set and the write (or delete) isn't under rebuild-drill/. */
 export class OfflineWriteError extends Error {
   constructor(key: string) {
     super(`INGEST_OFFLINE is set: refusing an R2 write to ${key} (only ${OFFLINE_WRITE_PREFIX} is writable)`);
@@ -18,8 +18,8 @@ export class OfflineWriteError extends Error {
 }
 
 /**
- * The RAW bucket as handlers see it (`deps.raw`). With INGEST_OFFLINE set, a write (put or multipart upload)
- * outside rebuild-drill/ throws, so the drill can't touch raw/, index/ or manifest/; reads are unaffected.
+ * The RAW bucket as handlers see it (`deps.raw`). With INGEST_OFFLINE set, a write (put, multipart upload or
+ * delete) outside rebuild-drill/ throws, so the drill can't touch raw/, index/ or manifest/; reads are unaffected.
  */
 export function guardRaw(env: Env): R2Bucket {
   if (!env.INGEST_OFFLINE) return env.RAW;
@@ -33,6 +33,12 @@ export function guardRaw(env: Env): R2Bucket {
         return (key: string, ...rest: unknown[]) => {
           guard(key);
           return (target.put as (...a: unknown[]) => unknown)(key, ...rest);
+        };
+      }
+      if (prop === 'delete') {
+        return (keys: string | string[]) => {
+          for (const key of Array.isArray(keys) ? keys : [keys]) guard(key);
+          return target.delete(keys);
         };
       }
       if (prop === 'createMultipartUpload') {
@@ -75,11 +81,13 @@ export async function archiveBytes(deps: Deps, c: Queryable, req: ArchiveRequest
   const sha256 = await sha256Hex(req.bytes);
   const key = rawKey(sha256);
   const fetchedAt = deps.now().toISOString();
+  // The raw object and its row outlive any key rotation: an api_key in the query string is never stored.
+  const url = redactUrl(req.url);
   if (!(await deps.raw.head(key))) {
     await deps.raw.put(key, req.bytes, {
       httpMetadata: req.contentType ? { contentType: req.contentType } : undefined,
       customMetadata: {
-        url: req.url,
+        url,
         fetched_at: fetchedAt,
         ...(req.etag ? { etag: req.etag } : {}),
         ...(req.lastModified ? { last_modified: req.lastModified } : {}),
@@ -87,7 +95,7 @@ export async function archiveBytes(deps: Deps, c: Queryable, req: ArchiveRequest
     });
   }
   await upsertRawObject(c, {
-    sha256, bytes: req.bytes.byteLength, contentType: req.contentType, url: req.url,
+    sha256, bytes: req.bytes.byteLength, contentType: req.contentType, url,
     etag: req.etag, lastModified: req.lastModified, fetchedAt,
   });
   const { rows } = await c.query<{ current_sha256: string | null; parser_version: number }>(

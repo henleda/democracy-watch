@@ -2,6 +2,7 @@ import {
   backoffMs,
   HttpError,
   penalizeBucket,
+  redactUrl,
   retryAfterMs,
   takeTokens,
   type Queryable,
@@ -37,11 +38,17 @@ export interface CheckedResponse {
  * the resource doesn't exist (a Senate 301). For a 2xx, 'ok' accepts the body and 'retry' marks a transient error
  * dressed as success (the House's 65-byte body), which fetchSource retries and never returns. Any other non-2xx
  * the check doesn't call 'missing' is final.
+ *
+ * A check that can only see its signal with `redirect: 'manual'` (the Senate's 301) says so in `redirect`:
+ * fetchSource then uses 'manual' by default and refuses an explicit 'follow'.
  */
-export type ContentCheck = (res: CheckedResponse) => CheckVerdict;
+export type ContentCheck = ((res: CheckedResponse) => CheckVerdict) & { readonly redirect?: 'manual' };
 
 export interface FetchSourceRequest {
+  /** Sent as is. Stored (ops.fetch_log) and quoted in errors only through redactUrl, so an api_key never is. */
   url: string;
+  /** Extra request headers (OpenFEC's X-Api-Key). Never stored or logged; can't replace the User-Agent. */
+  headers?: Record<string, string>;
   /** ops.rate_limit_buckets key for the host; null takes no token (never for a real upstream). */
   bucket: string | null;
   kind: string;
@@ -49,7 +56,7 @@ export interface FetchSourceRequest {
   /** The run the item belongs to, for ops.fetch_log. */
   runId?: string | null;
   conditional?: { etag?: string | null; lastModified?: string | null };
-  /** Default 'follow'. The Senate needs 'manual' to see its 301. */
+  /** Default 'follow', or the check's own `redirect` (checks.senate: 'manual', to see its 301). */
   redirect?: 'follow' | 'manual';
   /** Inclusive byte range: `Range: bytes=start-end`. */
   range?: { start: number; end: number };
@@ -76,21 +83,26 @@ export interface FetchSourceResult {
 
 /** The body failed its content check on every attempt. Transient: the item is retried later. */
 export class ContentCheckError extends Error {
+  /** The request URL, redacted: fail() copies the message into work_items.last_error. */
+  public readonly url: string;
+
   constructor(
-    public readonly url: string,
+    url: string,
     public readonly httpStatus: number,
     public readonly bytes: number,
     public readonly attempts: number
   ) {
-    super(`content check rejected ${url} (HTTP ${httpStatus}, ${bytes} B) after ${attempts} attempt(s)`);
+    const redacted = redactUrl(url);
+    super(`content check rejected ${redacted} (HTTP ${httpStatus}, ${bytes} B) after ${attempts} attempt(s)`);
     this.name = 'ContentCheckError';
+    this.url = redacted;
   }
 }
 
 /** INGEST_OFFLINE is set: the rebuild drill makes no upstream request. */
 export class OfflineError extends Error {
   constructor(url: string) {
-    super(`INGEST_OFFLINE is set: refusing to fetch ${url}`);
+    super(`INGEST_OFFLINE is set: refusing to fetch ${redactUrl(url)}`);
     this.name = 'OfflineError';
   }
 }
@@ -108,6 +120,10 @@ const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
  */
 export async function fetchSource(deps: Deps, c: Queryable, req: FetchSourceRequest): Promise<FetchSourceResult> {
   if (deps.env.INGEST_OFFLINE) throw new OfflineError(req.url);
+  const redirect = req.redirect ?? req.check.redirect ?? 'follow';
+  if (req.check.redirect === 'manual' && redirect !== 'manual') {
+    throw new TypeError(`fetchSource: this content check needs redirect 'manual' (got '${redirect}')`);
+  }
 
   const maxAttempts = req.retry?.maxAttempts ?? 4;
   const baseBackoffMs = req.retry?.baseBackoffMs ?? 500;
@@ -116,7 +132,8 @@ export async function fetchSource(deps: Deps, c: Queryable, req: FetchSourceRequ
   const timeoutMs = Math.max(ATTEMPT_TIMEOUT_MS, req.retry?.timeoutMs ?? ATTEMPT_TIMEOUT_MS);
   const sleep = req.retry?.sleep ?? defaultSleep;
 
-  const headers = new Headers({ 'user-agent': USER_AGENT });
+  const headers = new Headers(req.headers);
+  headers.set('user-agent', USER_AGENT);
   if (req.conditional?.etag) headers.set('if-none-match', req.conditional.etag);
   if (req.conditional?.lastModified) headers.set('if-modified-since', req.conditional.lastModified);
   if (req.range) headers.set('range', `bytes=${req.range.start}-${req.range.end}`);
@@ -136,7 +153,7 @@ export async function fetchSource(deps: Deps, c: Queryable, req: FetchSourceRequ
       response = await deps.fetch(req.url, {
         method: 'GET',
         headers,
-        redirect: req.redirect ?? 'follow',
+        redirect,
         cache: 'no-store',
         signal: AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, remainingMs()))),
       });
@@ -182,7 +199,7 @@ export async function fetchSource(deps: Deps, c: Queryable, req: FetchSourceRequ
     deps.log.warn('fetch_retryable_status', { kind: req.kind, naturalKey: req.naturalKey, status, attempt, waitMs });
     await sleep(waitMs);
   }
-  throw lastError ?? new Error(`fetchSource: no attempt made for ${req.url}`);
+  throw lastError ?? new Error(`fetchSource: no attempt made for ${redactUrl(req.url)}`);
 }
 
 async function logAttempt(
@@ -196,7 +213,7 @@ async function logAttempt(
   await c.query(
     `INSERT INTO ops.fetch_log (run_id, kind, natural_key, url, status, sha256, bytes, ms)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-    [req.runId ?? null, req.kind, req.naturalKey, req.url, status, sha256, bytes?.byteLength ?? null, ms]
+    [req.runId ?? null, req.kind, req.naturalKey, redactUrl(req.url), status, sha256, bytes?.byteLength ?? null, ms]
   );
 }
 
@@ -228,11 +245,17 @@ export const checks = {
     const text = head(bytes);
     return text.startsWith('<?xml') && text.includes('<rollcall-vote') ? 'ok' : 'retry';
   },
-  /** A missing Senate vote (or menu) is a 301 to an HTML page. Anything else must be XML. */
-  senate: ({ status, bytes }) => {
-    if (status === 301) return 'missing';
-    return head(bytes).startsWith('<?xml') ? 'ok' : 'retry';
-  },
+  /**
+   * A missing Senate vote (or menu) is a 301 to an HTML page. Anything else must be XML. Carries
+   * `redirect: 'manual'`: followed, the 301 would be a 200 HTML page, retried as a challenge instead of 'missing'.
+   */
+  senate: Object.assign(
+    ({ status, bytes }: CheckedResponse): CheckVerdict => {
+      if (status === 301) return 'missing';
+      return head(bytes).startsWith('<?xml') ? 'ok' : 'retry';
+    },
+    { redirect: 'manual' as const }
+  ),
   /** A JSON source must parse; a truncated or HTML body is transient. */
   json: ({ bytes }) => {
     if (bytes.byteLength > JSON_PARSE_MAX_BYTES) {
