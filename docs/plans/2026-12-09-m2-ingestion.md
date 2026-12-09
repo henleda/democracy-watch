@@ -2038,7 +2038,7 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     (13) `IngestAdmin` registers `stats`, `dead`, `redrive`, `reparse`, `analyze` and `assertions` only; `replan`,
     `fec-reload` and `rebuild` are **not registered yet** (they need Task 10's planner, Task 20's scope and Task
     25's index reader). `registerAdminOp` lets those tasks add them, and Tasks 10, 20 and 25 now say so.
-  - **Review fix pass** (2026-12-09 21:00–21:25 UTC, commit 113c5c2 and this note; not pushed). Each fix's test was seen failing first
+  - **Review fix pass** (2026-12-09 21:14–21:25 UTC, commit 113c5c2 and this note; not pushed). Each fix's test was seen failing first
     (10 ingest tests and 1 shared test red, for the reason named), then green:
     (a) **API keys never reach storage.** `redactUrl` is exported from `@democracy-watch/shared/ledger`.
     `fetchSource` writes the redacted URL to `ops.fetch_log.url`, and `ContentCheckError` (`.url` and message) and
@@ -2057,3 +2057,23 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     `{=Tc/dw,dw=CTc/dw}`): exit 0, 17/17 turbo tasks; ingest 59 (offline 39 + 20 skipped), shared 170, the rest
     unchanged; `wrangler types --check` up to date; no `it.*` rows, fetch-log, raw-object, source-file or run rows
     left, no `prod` lane held.
+  - **Second fix pass** (2026-12-09, commit 40418ae and this note; not pushed). A second review approved with minor
+    findings. Red first: 22 new ingest tests failed for the reason named (missing exports, a 5 s timeout and an
+    unused fake sleep for the token wait, a full `deps.env`, no log line, the database reached) and the
+    `@ts-expect-error` on `deps.env.RAW` failed `tsc` as unused; then green. (a) `scheduled()` catches
+    infrastructure errors (connect, reap/claim timeouts, `failUnresolved`), logs `ingest_cron_failed` with
+    `describeError` only (class/SQLSTATE or a fixed label) and rethrows `IngestCronError` with a fixed message, so the
+    cron's outcome still shows the failure. (b) The lane tick refuses to run unless `LANES` is an integer 1..16
+    (`ingest_bad_lanes`, no database touched). (c) Exhausted network failures throw `FetchNetworkError` (class and
+    redacted URL only), so `fail()` never copies a raw message into `last_error`. (d) `fetchSource` takes `maxBytes`
+    (default `MAX_BODY_BYTES`, 64 MiB): a larger `Content-Length` is refused before reading and the stream is
+    cancelled once over; a 200 to a Range request is refused (`RangeNotHonouredError`); neither is retried, and each
+    writes one `fetch_log` row with no byte count. (e) Token waits are bounded by the remaining retry budget (and
+    60 s) and use the injected sleep, so `retry.maxTotalMs` is a ceiling; the 503 Postgres test now stubs only the
+    backoff sleep and waits out the block for real. (f) `Deps.env` is `Omit<Env, 'RAW'>` and the lane loop removes
+    `RAW` at runtime. (g) Small fixes, no red possible: the unknown-op test uses `no-such-op`; the `fec-reload`
+    comment says Task 20; `ReapOptions` moved above `reapExpiredLeases`' docblock; `head()` relies on TextDecoder's
+    BOM stripping (plus two regression guards, a BOM-prefixed roll and an exactly-`maxBytes` body). Whole repo with
+    `CI=true` on a scratch DB set up like CI (`dw_t9_fix2`, dropped afterwards with the `dw_admin`/`dw_app` roles):
+    exit 0, 17/17 turbo tasks; ingest 83 (offline 62 + 21 skipped), shared 170, the rest unchanged;
+    `wrangler types --check` up to date; no test rows left, no `prod` lane held.
