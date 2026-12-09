@@ -1017,16 +1017,19 @@ returns the uncached probe.
   port-1 test did. Tests: 9 (5 without a database). Local runs: 9/9 against `dw-pg-test` with either variable,
   5 passed and 4 skipped offline, and a hard failure under `CI=1` with no database. `wrangler deploy --dry-run`:
   201 KiB, 41.5 KiB gzip. `turbo.json` passes the Hyperdrive variable through to tests (strict env mode).
-- **2026-12-09 (UTC) — Task 18 done.** `edge-health` deployed to
-  `https://democracy-watch-edge-health.railhead-labs-site.workers.dev` (first deploy 03:13Z; the first `wrangler
+- **2026-12-09 (UTC) — Task 18 done.** `edge-health` deployed to its workers.dev URL, on the account's shared
+  `railhead-labs-site` subdomain (moved to `health.democracy.watch` later the same day, see below; first deploy
+  03:13Z; the first `wrangler
   deploy` uploaded, then failed with "Worker does not exist [10007]" on the follow-up call, and a re-run succeeded).
   Added `?cached=1` (the same lookup without `now()`, under its own limiter key) and `connect_ms`/`query_ms`/`cached`
   fields. A test stubs pg and proves that plain `/health/db` always sends the `now()` probe; it fails if the two
   queries are swapped. **Method:** `packages/edge-health/scripts/measure.mjs`. Per series, 50 sequential requests,
   each a fresh `curl` (new TCP and TLS). Live first, then a 15 s gap, then cached. Every one of 200 samples was 200
-  with `ok: true` and `pgvector` 0.8.1 (the RDS value). **Client:** the operator's laptop (city not recorded).
-  Anycast sent every request to the **PHX** colo, which is not near this client: the client-to-PHX TLS handshake
-  had p50 63–66 ms and a minimum of 55 ms. RDS is in us-east-1. Smart Placement is off.
+  with `ok: true` and `pgvector` 0.8.1 (the RDS value). **Client:** the operator's laptop in Santa Fe, NM.
+  Anycast sent every request to the **PHX** colo, about 600 km away in a straight line. Even so, the
+  client-to-PHX TLS handshake (about one round trip) had p50 63–66 ms and a minimum of 55 ms. So this connection's
+  round trip to Cloudflare is high (about 55–65 ms to a colo about 600 km away; whether the route or the access
+  link is to blame wasn't measured), and the client-side numbers are not representative. RDS is in us-east-1. Smart Placement is off.
 
   | Series | Cold (run 1, n=1) | Warm p50 / p95 (n=49, run 1) | Warm p50 / p95 (run 2) |
   |---|---|---|---|
@@ -1052,4 +1055,18 @@ returns the uncached probe.
     the warm figures.
   - **Not measured:** Smart Placement (Worker next to RDS: cheap queries, longer client leg), a second client
     region, and real cache hit rates.
-
+- **2026-12-09 16:30 UTC — edge-health moved to `health.democracy.watch`; workers.dev off.** Daniel doesn't want
+  the shared `railhead-labs-site` workers.dev subdomain in a public URL. So, like the holding Worker (Task 8),
+  `edge-health` now has a custom-domain route (`health.democracy.watch`, an AAAA record Cloudflare manages) and
+  `workers_dev: false`. It was done in two deploys, so a working URL always existed: first the route with
+  workers.dev still on (version `42fcf730`; the new host returned 200 with `ok: true` on the first try), then
+  workers.dev off (version `36dc42e3`). Verified: the old workers.dev URL returns 404 (Cloudflare error 1042),
+  `https://health.democracy.watch/health/db` returns 200 with `no-store` and `noindex`, and `http://` 301s to
+  https (the zone's `always_use_https`). `preview_urls` stays false. **Run 3**, the same script against the new
+  host from Santa Fe, NM: 100/100 samples were 200 with `ok: true`, pgvector 0.8.1, all at PHX, and the TLS
+  handshake p50 was 61–63 ms (min 53). Warm live `server ms` p50 75 / p95 86 (9 + 64); client TTFB after TLS
+  148 / 177. Warm cached p50 12 / p95 18 (9 + 3); TTFB 76 / 117. These are within the run-to-run spread of
+  runs 1 and 2, so this test shows no measurable latency difference from the custom domain (one run, one client,
+  PHX only). The Worker had already served the verification curls, so run 3's first samples may not have been
+  cold. Still, its first live sample was the slowest of its series: 116 ms (15 + 101), TTFB 202. Its first cached
+  sample was a cache miss: 84 ms, 76 of it the query.

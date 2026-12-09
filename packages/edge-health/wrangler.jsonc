@@ -6,9 +6,11 @@
   // pg needs node:net/tls shims; on Workers it connects through cloudflare:sockets.
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
-  // Reached on its workers.dev URL until a real hostname is chosen; preview URLs stay off.
-  "workers_dev": true,
+  // Served only on health.democracy.watch. workers.dev and preview URLs stay off: the account's workers.dev
+  // subdomain is shared with other projects and must not appear in a public URL.
+  "workers_dev": false,
   "preview_urls": false,
+  "routes": [{ "pattern": "health.democracy.watch", "custom_domain": true }],
   "hyperdrive": [
     {
       "binding": "HYPERDRIVE",
