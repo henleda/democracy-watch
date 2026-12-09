@@ -1,6 +1,7 @@
 import * as cdk from 'aws-cdk-lib';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as rds from 'aws-cdk-lib/aws-rds';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
 import { CLOUDFLARE_IPV4_CIDRS } from '../cloudflare-ips';
 
@@ -80,7 +81,24 @@ export class DataStack extends cdk.Stack {
     // reaches the database over the internet. Exposure is bounded by the security group above (Cloudflare ranges plus
     // an optional operator /32), forced TLS, and the generated password.
 
+    // The app login (dw_app, packages/database/src/roles/app-role.sql) that Hyperdrive uses. Generated here so the
+    // plaintext never passes through a terminal or the repo; the role's password is set from it as a SCRAM verifier.
+    // No punctuation so it is safe in a connection URL. Retained: the role outlives a stack delete via the snapshot.
+    // Because the name is fixed, a fresh deploy after a stack delete fails until the old secret is imported or removed.
+    const appSecret = new secretsmanager.Secret(this, 'AppSecret', {
+      secretName: 'democracy-watch/dw_app',
+      description: 'democracy.watch: dw_app login for Cloudflare Hyperdrive',
+      generateSecretString: {
+        secretStringTemplate: JSON.stringify({ username: 'dw_app' }),
+        generateStringKey: 'password',
+        excludePunctuation: true,
+        passwordLength: 40,
+      },
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+
     new cdk.CfnOutput(this, 'Endpoint', { value: db.dbInstanceEndpointAddress });
     new cdk.CfnOutput(this, 'AdminSecretArn', { value: db.secret!.secretArn });
+    new cdk.CfnOutput(this, 'AppSecretArn', { value: appSecret.secretArn });
   }
 }

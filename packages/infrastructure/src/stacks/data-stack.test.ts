@@ -68,4 +68,22 @@ describe('DataStack', () => {
       expect(() => synth(bad), bad).toThrow(/adminCidr/);
     }
   });
+
+  it('generates a retained dw_app secret (URL-safe) for Hyperdrive, separate from the admin secret', () => {
+    const t = synth();
+    t.hasResource('AWS::SecretsManager::Secret', {
+      DeletionPolicy: 'Retain',
+      Properties: Match.objectLike({
+        Name: 'democracy-watch/dw_app',
+        GenerateSecretString: Match.objectLike({
+          SecretStringTemplate: JSON.stringify({ username: 'dw_app' }),
+          GenerateStringKey: 'password',
+          ExcludePunctuation: true,
+          PasswordLength: 40,
+        }),
+      }),
+    });
+    expect(Object.keys(t.findResources('AWS::SecretsManager::Secret'))).toHaveLength(2);
+    t.hasOutput('AppSecretArn', {});
+  });
 });

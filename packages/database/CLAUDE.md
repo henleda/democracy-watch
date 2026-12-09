@@ -16,3 +16,9 @@ PostgreSQL migrations and seeds.
 ```sql
 CREATE INDEX USING hnsw (embedding vector_cosine_ops);
 ```
+
+## App role (dw_app)
+`src/roles/app-role.sql` + `src/apply-app-role.ts` (`pnpm --filter @democracy-watch/database app-role`, with
+DATABASE_URL = the dw_admin connection and DW_APP_SECRET_ID=democracy-watch/dw_app). Idempotent; sets the password
+as a SCRAM verifier so plaintext never reaches the RDS logs. RDS's dw_admin is not a superuser: test role SQL
+locally with a non-superuser admin, or RDS-only failures stay hidden.

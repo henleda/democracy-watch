@@ -8,6 +8,8 @@ from the code (git history keeps them). See docs/plans/2026-11-04-cloudflare-aws
 - `DemocracyWatch-Data` (src/stacks/data-stack.ts): RDS Postgres 17 (db.t4g.micro), public subnets, no NAT,
   `rds.force_ssl=1`, CA pinned to rds-ca-rsa2048-g1, deletion-protected, snapshot on delete. Port 5432 admits only
   Cloudflare's published IPv4 ranges (Hyperdrive's egress) plus an optional operator /32 (`-c adminCidr=x.x.x.x/32`).
+  Secrets: `AdminSecretArn` (dw_admin, migrations) and `democracy-watch/dw_app` (the Hyperdrive login; see
+  packages/database/src/roles/app-role.sql). Never print either; read them into a shell variable.
 - `DemocracyWatch-Cost` (src/stacks/cost-stack.ts): AWS Budget `democracy-watch-monthly`, $100/month, counting only
   costs tagged `project=democracy-watch` (the account is shared). Alerts at 50/80/100% actual and 100% forecast.
   The recipient is read at deploy time from SSM `/democracy-watch/alerts/email`, so no address is in the repo.

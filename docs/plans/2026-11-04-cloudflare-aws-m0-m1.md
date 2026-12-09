@@ -776,13 +776,15 @@ pnpm --filter @democracy-watch/infrastructure exec cdk deploy --no-rollback \
   -c adminCidr=$(curl -s https://checkip.amazonaws.com)/32
 ```
 
-Then migrate over verified TLS:
+Then migrate over verified TLS. **Never type or print a password:** read it from Secrets Manager into a
+variable in the same command (history and transcripts then show only the variable name).
 
 ```bash
 curl -so "$SCRATCH/rds-global-bundle.pem" https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
-# Read the admin password from the secret named in the AdminSecretArn output, then:
-DATABASE_URL="postgres://dw_admin:<pw>@<endpoint>:5432/democracy_watch?sslmode=verify-full&sslrootcert=$SCRATCH/rds-global-bundle.pem" \
+ADMIN_PW=$(aws secretsmanager get-secret-value --secret-id <AdminSecretArn> --query SecretString --output text | jq -r .password)
+DATABASE_URL="postgres://dw_admin:$(jq -rn --arg p "$ADMIN_PW" '$p|@uri')@<endpoint>:5432/democracy_watch?sslmode=verify-full&sslrootcert=$SCRATCH/rds-global-bundle.pem" \
   pnpm --filter @democracy-watch/database migrate
+unset ADMIN_PW
 ```
 
 Expected: 001–014 run, and a second run skips all of them. **Then remove the operator ingress rule**
@@ -790,39 +792,42 @@ Expected: 001–014 run, and a second run skips all of them. **Then remove the o
 
 ### Task 16: App role and Hyperdrive
 
-**Files:**
-- Create: `packages/database/src/roles/app-role.sql`
+**Files:** `packages/database/src/roles/app-role.sql`, `packages/database/src/apply-app-role.ts`
+(`pnpm --filter @democracy-watch/database app-role`), and the `AppSecret` (`democracy-watch/dw_app`) in DataStack.
 
-```sql
--- Idempotent. Run as dw_admin after migrations. Set the password separately: \password dw_app
-DO $$ BEGIN
-  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'dw_app') THEN CREATE ROLE dw_app LOGIN; END IF;
-END $$;
-GRANT CONNECT ON DATABASE democracy_watch TO dw_app;
-DO $$
-DECLARE s text;
-BEGIN
-  FOR s IN SELECT nspname FROM pg_namespace
-           WHERE nspname NOT LIKE 'pg\_%' AND nspname <> 'information_schema' LOOP
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO dw_app', s);
-    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO dw_app', s);
-    EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO dw_app', s);
-    EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE dw_admin IN SCHEMA %I
-                    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dw_app', s);
-  END LOOP;
-END $$;
-```
-
-Then upload the RDS CA and create the Hyperdrive config with full verification:
+- `dw_app` gets data access only: DML on all tables, USAGE+SELECT on sequences (no `setval`), read-only on
+  `public.schema_migrations`, no DDL. Role timeouts are statement 30 s, idle-in-transaction 60 s, lock 10 s.
+  Database-wide default privileges cover tables, sequences *and schemas* that `dw_admin` creates later.
+- **The password never appears in plaintext anywhere but Secrets Manager and Hyperdrive.** CDK generates it.
+  `apply-app-role` sends only a client-side SCRAM-SHA-256 verifier, because `log_statement=ddl` would log a
+  plaintext `ALTER ROLE ... PASSWORD`. Don't write the password into the SQL.
+- On RDS, `dw_admin` is `rds_superuser`, not a superuser, so the SQL must not name SUPERUSER, REPLICATION or
+  BYPASSRLS, even to turn them off. Test it locally with a **non-superuser** `dw_admin`, as RDS has.
 
 ```bash
-npx wrangler cert upload certificate-authority --ca-cert "$SCRATCH/rds-global-bundle.pem" --name rds-global-bundle
-npx wrangler hyperdrive create dw-postgres \
-  --connection-string="postgres://dw_app:<pw>@<endpoint>:5432/democracy_watch" \
-  --sslmode verify-full --ca-certificate-id <id from the upload>
+# operator /32 open (deploy -c adminCidr=...), then:
+DATABASE_URL=<dw_admin verify-full URL, built as in Task 15> DW_APP_SECRET_ID=democracy-watch/dw_app \
+  pnpm --filter @democracy-watch/database app-role
 ```
 
-**Commit** the SQL file. Credentials never go in the repo.
+**CA: Hyperdrive accepts ONE certificate.** Cloudflare refuses multi-cert bundles: both the 114-cert global
+bundle and the 3-root us-east-1 bundle fail. Upload only the root the instance is pinned to (RDS_CA_RSA2048_G1),
+never an intermediate (RDS rotates those).
+
+```bash
+curl -so "$SCRATCH/us-east-1-bundle.pem" https://truststore.pki.rds.amazonaws.com/us-east-1/us-east-1-bundle.pem
+awk '/BEGIN CERT/{n++} n==1' "$SCRATCH/us-east-1-bundle.pem" > "$SCRATCH/rds-us-east-1-rsa2048-g1.pem"
+openssl x509 -in "$SCRATCH/rds-us-east-1-rsa2048-g1.pem" -noout -subject -fingerprint -sha256
+#   CN=Amazon RDS us-east-1 Root CA RSA2048 G1, SHA256 E4:CE:41:D0:…:4B:68
+npx wrangler cert upload certificate-authority --ca-cert "$SCRATCH/rds-us-east-1-rsa2048-g1.pem" --name rds-us-east-1-rsa2048-g1
+APP_PW=$(aws secretsmanager get-secret-value --secret-id democracy-watch/dw_app --query SecretString --output text | jq -r .password)
+npx wrangler hyperdrive create dw-postgres --origin-host <endpoint> --origin-port 5432 --database democracy_watch \
+  --origin-user dw_app --origin-password "$APP_PW" --sslmode verify-full --ca-certificate-id <id> \
+  --origin-connection-limit 20      # max_connections is 79 on db.t4g.micro; leave room for admin and migrations
+unset APP_PW
+```
+
+Then remove the operator /32 (redeploy without `-c adminCidr`).
 
 ### Task 17: `packages/edge-health`, the first Worker on Hyperdrive
 
@@ -837,17 +842,23 @@ These are the same shape as `packages/holding`, plus `"compatibility_flags": ["n
 ```
 
 `GET /health/db` connects with `new Client({ connectionString: env.HYPERDRIVE.connectionString })`, runs
-`SELECT extversion FROM pg_extension WHERE extname = 'vector'`, and returns
+`SELECT extversion, now() AS ts FROM pg_extension WHERE extname = 'vector'`, and returns
 `{ ok, pgvector, ms }`. On failure it returns a 503 with a generic body and logs the error (never echo
 it). Every other path returns 404.
+
+**Keep the `now()`.** Hyperdrive caches SELECTs by default (max_age 60 s, swr 15 s) but never caches a query that
+calls a STABLE/VOLATILE function. Without `now()`, `/health/db` would answer from cache, so the dead-man's
+switch could stay green with RDS down and Task 18 would measure cache hits. Hyperdrive id:
+`79e9674a14ce4d6998d906036d4ae54e` (`dw-postgres`).
 
 Test (runs in CI against the service container): `/health/db` → 200, `ok: true`, `pgvector` non-null.
 This endpoint later becomes the dead-man's switch target. **Commit.**
 
 ### Task 18: Measure, then record
 
-Deploy `edge-health`. Run 50 requests to `/health/db`. Record cold and warm p50/p95 in this file under
-**Results**, along with the date and the client location. These numbers are the input to the M3
+Deploy `edge-health`. Run 50 requests to `/health/db` (uncached, a real RDS round trip) and 50 to a cacheable
+variant (for example `?cached=1`, the same query without `now()`). Record cold and warm p50/p95 for both in this
+file under **Results**, along with the date and the client location. These numbers are the input to the M3
 rendering decision.
 
 ---
@@ -957,3 +968,22 @@ rendering decision.
   allocation tag can't be activated until Billing has seen it ("Tag keys not found: project", up to 24 h).
   Until then the budget reads $0. On 12-09, run `aws ce update-cost-allocation-tags-status
   --cost-allocation-tags-status TagKey=project,Status=Active`.
+- **2026-12-08 — Task 16 done.** The `dw_app` role and Hyperdrive config **`dw-postgres` =
+  `79e9674a14ce4d6998d906036d4ae54e`** (verify-full, CA `rds-us-east-1-rsa2048-g1` =
+  `dc352f6a-fd34-4147-80fe-b7726d076d3b`, origin connection limit 20, caching on). Before production, a 6-agent
+  adversarial review confirmed 3 plan defects. (1) Passwords were pasted into commands: they now come from
+  variables. (2) The global CA bundle would be refused: only the one root is uploaded. (3) A cacheable
+  `/health/db` would make the dead-man's switch blind: it now uses `now()`. Also adopted: no sequence UPDATE,
+  database-wide default privileges (new schemas covered), and a JSON.parse error that can't echo the secret.
+  **Caught before running:** on PG16+, only a true superuser may name SUPERUSER/REPLICATION/BYPASSRLS in ALTER ROLE.
+  A dry run with a superuser admin would have hidden it, so the local dry run mirrored RDS (non-superuser
+  `dw_admin` with CREATEROLE). Local: 50/50 checks, including a schema created afterwards. **Production, as
+  dw_app over verify-full:** 47/47. It reads all 29 tables, has DML, `FOR UPDATE SKIP LOCKED`, nextval, pgvector
+  and pg_trgm, and is refused setval, schema_migrations writes, TRUNCATE, CREATE/ALTER/DROP, and CREATE
+  SCHEMA/ROLE/EXTENSION. The RDS logs (1012 lines) hold the SCRAM verifier and **neither plaintext password**.
+  The single root alone verifies the live server (leaf SAN = endpoint, issuer "Subordinate CA RSA2048 G1.A.7",
+  leaf expires 2027-12-08; RDS sends the intermediate). Creating the Hyperdrive config makes Cloudflare connect
+  to the origin, which proves that Cloudflare's IPs get through the SG and pass verify-full as dw_app. The
+  operator /32 was removed afterwards, and the live SG again matches the 15 code CIDRs. **Side effect fixed:**
+  the nextval probe consumed `public.policy_areas_id_seq` (the table is empty), so it was reset with
+  `setval(…, 1, false)`.
