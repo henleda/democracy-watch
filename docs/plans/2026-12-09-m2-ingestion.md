@@ -1877,3 +1877,33 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     fetch, and the FEC HEAD and GET shared one `x-amz-request-id`. Hence the `no-store` rerun. Production fetches of
     sources that change need `cache: 'no-store'` too. (3) Every response carries `server: cloudflare`, even senate.gov's, which sends `Server: Apache` to a
     residential IP. So a Worker can't use `Server` to detect the origin CDN.
+- **2026-12-09 (20:00–20:15 UTC): Task 3 done locally; CI is pending the controller's push.** Commit ddd596a
+  (migrations 015–017 byte-for-byte as the SQL above, the dw_app migration test with its gate, `vitest ^2.1.8` and
+  a `test` script in `packages/database`, `ci.yml`, `turbo.json`), plus this entry. Verified on `dw-pg-test`
+  (pgvector pg17) in scratch databases set up as CI step 1, dropped afterwards; `democracy_watch` there was not used:
+  - **Red first.** Scratch DB migrated through 014 only, seeded, app-role applied: the suite fails
+    (`column "fec_ids" of relation "members" does not exist`). After 015–017 apply as `dw_admin`: 8/8 pass.
+  - **Each assertion fails against its defect**, then passes once restored: dropping `idx_ingest_runs_one_running`
+    fails the mutex test (no 23505); `GRANT CREATE ON SCHEMA ops TO dw_app` fails "cannot CREATE TABLE in ops";
+    revoking INSERT on `voting.bill_recorded_votes`, UPDATE on `members.member_terms` or DELETE on
+    `ops.raw_objects` fails the CRUD test with `permission denied for table …`; revoking USAGE on
+    `ops.fetch_log_id_seq` fails the nextval and CRUD tests; appending a 17th `CREATE TABLE` to 017 fails the
+    check that the test covers every table 015–017 create (16).
+  - **Turbo strict env.** Before the `turbo.json` change, `CI=1 turbo run test` with the `_INGEST` variable set
+    fails at the gate (`… is not set in CI`), because turbo strips it; after it, 8 pass.
+  - **The CI sequence, fresh DB** (step 1 SQL extracted from `ci.yml`): first migrate runs 17 files as `dw_admin`,
+    the second is 17 skips, seed and app-role succeed. Every relation in `ops`, `members`, `voting` is owned by
+    `dw_admin`; 4 `prod` lanes, 12 vote types, 9 buckets (`fec.gov` 5 / 0.25, `senate.gov` 2 / 1.0, five new hosts).
+  - **Whole repo** with `CI=true`, superuser `DATABASE_URL` on that DB and the `_INGEST` URL as `dw_app`:
+    `pnpm build && pnpm -r exec tsc --noEmit && pnpm test` exits 0, 16/16 turbo tasks: database 8, shared 91
+    (the ledger integration tests included), api 33 + 4 todo, ai 24, ingestion 25, infrastructure 18, web 74,
+    holding 9, edge-health 13. The suite leaves no rows (it runs in one transaction that it rolls back).
+  - **Deviations:** (1) The gate copy keys on `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_INGEST`, the
+    URL this suite connects through, not `DATABASE_URL`. (2) CI step 1 runs `psql` through `docker exec` on the
+    service container (`job.services.postgres.id`), so it doesn't depend on the runner image having a client.
+    (3) Beyond the listed assertions, the suite checks `current_user = 'dw_app'`, that a finished run and another
+    group's running run don't trip the mutex, and the table-coverage check above. (4) `app-role.sql` grants CONNECT
+    on `democracy_watch` by name, so the local runs touched that database's ACL; the grant was revoked (the ACL
+    is now `{=Tc/dw,dw=CTc/dw}`, the explicit form of the default it had) and the `dw_admin`/`dw_app` roles
+    (absent before) dropped at the end. `packages/api` still reads the columns 017 drops,
+    as the commit message says.
