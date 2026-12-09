@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "democracy-watch-edge-health",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  // pg needs node:net/tls shims; on Workers it connects through cloudflare:sockets.
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  // Reached on its workers.dev URL until a real hostname is chosen; preview URLs stay off.
+  "workers_dev": true,
+  "preview_urls": false,
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      // dw-postgres: dw_app@RDS, verify-full against the RDS us-east-1 root (Task 16).
+      "id": "79e9674a14ce4d6998d906036d4ae54e",
+      // Matches the CI service container. Point it elsewhere locally with
+      // CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE.
+      "localConnectionString": "postgres://dw:dw@localhost:5432/democracy_watch"
+    }
+  ],
+  // /health/db is public and every call is a real database round trip (never cached), so a flood would
+  // spend the Hyperdrive free plan's daily query allowance and RDS CPU credits. This caps it per location.
+  "ratelimits": [
+    {
+      "name": "DB_PROBE_LIMITER",
+      "namespace_id": "1701",
+      "simple": { "limit": 100, "period": 10 }
+    }
+  ]
+}

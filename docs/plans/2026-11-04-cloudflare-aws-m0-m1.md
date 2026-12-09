@@ -831,7 +831,8 @@ Then remove the operator /32 (redeploy without `-c adminCidr`).
 
 ### Task 17: `packages/edge-health`, the first Worker on Hyperdrive
 
-**Files:** `packages/edge-health/{package.json,wrangler.jsonc,tsconfig.json,vitest.config.ts,src/index.ts,test/index.test.ts}`
+**Files:** `packages/edge-health/{package.json,wrangler.jsonc,tsconfig.json,vitest.config.ts,worker-configuration.d.ts,src/index.ts,test/index.test.ts}`
+(commit `worker-configuration.d.ts`, as holding does: CI typechecks against it and never runs `wrangler types`)
 
 These are the same shape as `packages/holding`, plus `"compatibility_flags": ["nodejs_compat"]`, a
 `pg` (≥ 8.16.3) dependency, and:
@@ -860,6 +861,14 @@ Deploy `edge-health`. Run 50 requests to `/health/db` (uncached, a real RDS roun
 variant (for example `?cached=1`, the same query without `now()`). Record cold and warm p50/p95 for both in this
 file under **Results**, along with the date and the client location. These numbers are the input to the M3
 rendering decision.
+
+**Script rules (from the Task 17 review).** `/health/db` sits behind one shared rate-limit key, 100 requests per
+10 s per Cloudflare location, and a 429 returns in a few ms without touching the database. So: send requests one
+at a time, wait at least 10 s between the uncached and cached sets (and after any warm-up), and **keep only
+samples with status 200 and `ok: true`**; fail the run on anything else rather than averaging 429s into p50.
+Decide on purpose whether `?cached=1` shares the `health-db` key (a separate key keeps the measurement from
+starving the probe). The handler routes on the pathname only, so `?cached=1` must be added explicitly; today it
+returns the uncached probe.
 
 ---
 
@@ -987,3 +996,24 @@ rendering decision.
   operator /32 was removed afterwards, and the live SG again matches the 15 code CIDRs. **Side effect fixed:**
   the nextval probe consumed `public.policy_areas_id_seq` (the table is empty), so it was reset with
   `setval(…, 1, false)`.
+- **2026-12-08 — Task 17 done.** `packages/edge-health` (`democracy-watch-edge-health`): `GET /health/db` runs
+  the `now()` probe through Hyperdrive `79e9674a…` and returns `{ ok, pgvector, ms }`. Other paths get 404;
+  other methods on `/health/db` get 405. Not deployed (Task 18 deploys). **Deviations from the spec, on
+  purpose:** (1) a Workers Rate Limiting binding, `DB_PROBE_LIMITER` (namespace `1701`, 100/10 s per location,
+  one shared key), because every call is a real RDS round trip and the endpoint is public. Over the limit it
+  returns 429 without touching the database. (2) `workers_dev: true`, `preview_urls: false`: Task 18 measures on
+  the workers.dev URL until a real hostname is chosen. (3) pg's `connectionTimeoutMillis` and `query_timeout`
+  are both 5 s, so a dead database answers 503 instead of hanging (worst case is about 10 s, since the two run
+  one after the other). (4) Failure logs carry only the error class, the SQLSTATE, or a fixed label
+  (`query_timeout`/`connect_timeout`/`terminated`/`socket`/`other`), never the message. **Bug found and fixed
+  while testing:** pg-cloudflare's `end()` closes its own socket, so workerd rejects the pending read with a
+  TypeError that has no code. pg ignores only ECONNRESET/EPIPE while ending, so it emitted `'error'`, which would
+  have logged a false client error on *every successful probe*. Errors after closing starts are now ignored, and
+  a test went red without the fix and green with it. **Review:** 4 lenses, 26 skeptics. Adopted: the offline
+  skip gate (the database tests skip without `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE` or
+  `DATABASE_URL` and throw if CI is set, as `integration-db.ts` does), regenerated types, fixed error labels,
+  and the Task 18 script rules above. Refuted: the limiter can't protect the 100k/day quota (the account-wide
+  Workers request cap binds first anyway), and Hyperdrive's connect can't hang in production the way the local
+  port-1 test did. Tests: 9 (5 without a database). Local runs: 9/9 against `dw-pg-test` with either variable,
+  5 passed and 4 skipped offline, and a hard failure under `CI=1` with no database. `wrangler deploy --dry-run`:
+  201 KiB, 41.5 KiB gzip. `turbo.json` passes the Hyperdrive variable through to tests (strict env mode).
