@@ -51,6 +51,23 @@ export interface KindHandler {
   process(items: WorkItem[], c: Client, deps: Deps): Promise<void>;
 }
 
+/**
+ * Deps for the crons and admin ops that aren't a lane (planner, finalizer, replan): the guarded RAW, the global
+ * fetch, and no fault injection.
+ */
+export function cronDeps(env: Env, log: LedgerLogger, workerId: string): Deps {
+  const { RAW: _unguarded, ...handlerEnv } = env;
+  return {
+    env: handlerEnv,
+    fetch: (input, init) => globalThis.fetch(input, init),
+    raw: guardRaw(env),
+    log,
+    workerId,
+    now: () => new Date(),
+    faultPoint: () => {},
+  };
+}
+
 /** Thrown into fail() for items a handler returned without resolving. */
 export class UnresolvedItemError extends Error {
   constructor(kind: string) {

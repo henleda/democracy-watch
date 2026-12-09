@@ -1,0 +1,163 @@
+import { upsertWork, type Queryable } from '@democracy-watch/shared/ledger';
+import type { Client } from 'pg';
+import { archiveBytes, readArchived, updateSourceFile } from '../archive';
+import { enqueueAssertChunks } from '../assert';
+import { inTransaction } from '../db';
+import { fetchSource, type FetchSourceRequest } from '../fetch';
+import type { Deps } from '../lanes';
+import { describeError } from '../log';
+import { ASSERT_PHASE, type PhaseContext, type Registry } from '../registry';
+import { failRun, markEnqueued, RunFailure, startRun, type Run } from '../runs';
+
+/**
+ * Arm the items of the run's current phase: the phase's enqueue step, its phase.step item (keyed
+ * `{run_id}/{phase}`) and, for the assert phase, the assertion chunks; then record the phase as enqueued, so the
+ * finalizer never judges a phase complete before its items exist. Idempotent: a repeat in the same run arms
+ * nothing new. Run it outside any transaction (an enqueue step may fetch an index).
+ */
+export async function enqueuePhase(c: Client, run: Run, ctx: PhaseContext): Promise<void> {
+  const { registry } = ctx;
+  const phase = registry.phase(run.source_group, run.phase);
+  await phase.enqueue?.(c, run, ctx);
+  if (phase.step) {
+    await upsertWork(
+      c,
+      registry.stepKind,
+      [{ naturalKey: `${run.run_id}/${phase.name}`, version: run.run_id, payload: { group: run.source_group, phase: phase.name } }],
+      { runId: run.run_id, maxAttempts: 5 }
+    );
+  }
+  if (phase.name === ASSERT_PHASE) await enqueueAssertChunks(c, run, registry);
+  await markEnqueued(c, run.run_id, phase.name);
+}
+
+export interface PlanResult {
+  group: string;
+  runId: string;
+  /** False: the group already had a running run, which was left alone. */
+  created: boolean;
+  phase: string;
+  /** Set when the new run's first enqueue threw RunFailure and the run was failed. */
+  failed?: string;
+}
+
+/** The planner ran, but some groups' first enqueue failed with a retryable error (the finalizer retries it). */
+export class PlannerError extends Error {
+  constructor(public readonly groups: string[]) {
+    super(`planner failed for ${groups.length} group(s): ${groups.join(', ')}`);
+    this.name = 'PlannerError';
+  }
+}
+
+export interface PlannerOptions {
+  /** Default: every group of the registry. An unknown group throws UnknownGroupError before anything starts. */
+  groups?: string[];
+}
+
+/**
+ * The planner (the 08:15 cron, and IngestAdmin `replan {group}`): for each group without a running run, start one
+ * in its first phase with the group's config, and run that phase's enqueue (only that phase: later phases are
+ * armed by the finalizer as the run advances). A group with a running run is left alone. A retryable failure of
+ * one group's enqueue doesn't stop the others; the run stays, unmarked, and the finalizer enqueues it again.
+ */
+export async function runPlanner(
+  c: Client,
+  deps: Deps,
+  registry: Registry,
+  options: PlannerOptions = {}
+): Promise<PlanResult[]> {
+  const names = options.groups ?? registry.groupNames();
+  const groups = names.map((name) => registry.group(name)); // validates every name first
+  const results: PlanResult[] = [];
+  const failedGroups: string[] = [];
+  for (const group of groups) {
+    const { run, created } = await startRun(c, group.name, group.phases[0].name, group.config?.(deps.now()) ?? {});
+    const result: PlanResult = { group: group.name, runId: run.run_id, created, phase: run.phase };
+    results.push(result);
+    if (!created) {
+      deps.log.info('ingest_plan_run_already_running', { group: group.name, runId: run.run_id, phase: run.phase });
+      continue;
+    }
+    deps.log.info('ingest_run_started', { group: group.name, runId: run.run_id, phase: run.phase });
+    try {
+      await enqueuePhase(c, run, { deps, registry });
+    } catch (error) {
+      if (error instanceof RunFailure) {
+        await failRun(c, run.run_id, error.message);
+        result.failed = error.message;
+        deps.log.error('ingest_run_failed', { group: group.name, runId: run.run_id, phase: run.phase, reason: 'enqueue' });
+        continue;
+      }
+      failedGroups.push(group.name);
+      deps.log.error('ingest_enqueue_failed', { group: group.name, runId: run.run_id, phase: run.phase, ...describeError(error) });
+    }
+  }
+  if (failedGroups.length > 0) throw new PlannerError(failedGroups);
+  return results;
+}
+
+/** A source index as the enqueue step sees it: the current body, fetched or (on a 304) read back from R2. */
+export type IndexResult =
+  | { status: 'ok' | 'not-modified'; bytes: Uint8Array; sha256: string }
+  | { status: 'missing' };
+
+export interface IndexRequest extends Omit<FetchSourceRequest, 'conditional'> {
+  /** ops.source_files key of the index: source and natural key (naturalKey comes from FetchSourceRequest). */
+  source: string;
+  /** Default 0: an index isn't parsed into rows, only into keys. */
+  parserVersion?: number;
+}
+
+/**
+ * Fetch a source index with a conditional GET from the validators stored with its current body. On a 200 the body
+ * is archived and becomes the source file's current body; on a 304 the stored body is read back from R2, so the
+ * caller can still build the run's manifest from it. Outside any transaction.
+ */
+export async function fetchIndex(deps: Deps, c: Client, req: IndexRequest): Promise<IndexResult> {
+  const { rows: [stored] } = await c.query<{ current_sha256: string | null; etag: string | null; last_modified: string | null }>(
+    `SELECT s.current_sha256, r.etag, r.last_modified
+       FROM ops.source_files s LEFT JOIN ops.raw_objects r ON r.sha256 = s.current_sha256
+      WHERE s.source = $1 AND s.natural_key = $2`,
+    [req.source, req.naturalKey]
+  );
+  const sha = stored?.current_sha256 ?? null;
+  const res = await fetchSource(deps, c, {
+    ...req,
+    conditional: sha ? { etag: stored!.etag, lastModified: stored!.last_modified } : undefined,
+  });
+  if (res.status === 'missing') return { status: 'missing' };
+  if (res.status === 'not-modified') {
+    // Only sent with a stored body's validators, so there is one to read.
+    return { status: 'not-modified', bytes: await readArchived(deps, c, sha!), sha256: sha! };
+  }
+  const bytes = res.bytes!;
+  const etag = res.headers.get('etag');
+  const lastModified = res.headers.get('last-modified');
+  const parserVersion = req.parserVersion ?? 0;
+  const { sha256 } = await archiveBytes(deps, c, {
+    bytes, url: req.url, contentType: res.headers.get('content-type'), etag, lastModified,
+    source: req.source, naturalKey: req.naturalKey, parserVersion,
+  });
+  await inTransaction(c, () =>
+    updateSourceFile(c, { source: req.source, naturalKey: req.naturalKey, sha256, upstreamVersion: etag ?? lastModified, parserVersion })
+  );
+  return { status: 'ok', bytes, sha256 };
+}
+
+/**
+ * The current stored body of a source file (an index item the planner didn't re-arm this run), from R2; null when
+ * nothing has been stored yet.
+ */
+export async function storedBody(
+  deps: Deps,
+  c: Queryable,
+  source: string,
+  naturalKey: string
+): Promise<{ bytes: Uint8Array; sha256: string } | null> {
+  const { rows: [row] } = await c.query<{ current_sha256: string | null }>(
+    'SELECT current_sha256 FROM ops.source_files WHERE source = $1 AND natural_key = $2',
+    [source, naturalKey]
+  );
+  if (!row?.current_sha256) return null;
+  return { bytes: await readArchived(deps, c, row.current_sha256), sha256: row.current_sha256 };
+}

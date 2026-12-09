@@ -1,7 +1,10 @@
 import { errorClass } from '@democracy-watch/shared/ledger';
 import { withClient } from './db';
-import { runLaneTick, type KindHandler } from './lanes';
+import { runFinalizer } from './finalizer';
+import { cronDeps, runLaneTick } from './lanes';
 import { createLogger, describeError } from './log';
+import { runPlanner } from './planner';
+import { registry } from './registry';
 
 export { IngestAdmin } from './admin';
 
@@ -21,8 +24,7 @@ export function parseLanes(value: string | undefined): number | null {
   return lanes >= 1 && lanes <= MAX_LANES ? lanes : null;
 }
 
-/** The kind registry arrives in Task 10 (registry.ts); until then no lane has work. */
-const handlersForLane = (_lane: number): KindHandler[] => [];
+const handlersForLane = (lane: number) => registry.handlersForLane(lane);
 
 const log = createLogger();
 
@@ -56,11 +58,20 @@ export default {
           await withClient(env, ctx, (c) => runLaneTick(c, env, { pool: 'prod', lanes, handlersForLane }));
           return;
         }
-        case CRON.finalizer:
-        case CRON.planner:
-          // The finalizer and the planner arrive in Task 10.
-          log.info('ingest_cron_not_implemented', { cron: controller.cron });
+        case CRON.finalizer: {
+          const deps = cronDeps(env, createLogger({ cron: 'finalizer' }), `finalizer-${crypto.randomUUID()}`);
+          const result = await withClient(env, ctx, (c) => runFinalizer(c, deps, registry));
+          log.info('ingest_finalizer_done', {
+            abandoned: result.abandoned.length, runs: result.runs.length, pruned: result.pruned,
+          });
           return;
+        }
+        case CRON.planner: {
+          const deps = cronDeps(env, createLogger({ cron: 'planner' }), `planner-${crypto.randomUUID()}`);
+          const results = await withClient(env, ctx, (c) => runPlanner(c, deps, registry));
+          log.info('ingest_planner_done', { started: results.filter((r) => r.created).length, groups: results.length });
+          return;
+        }
         default:
           log.error('ingest_unknown_cron', { cron: controller.cron });
       }

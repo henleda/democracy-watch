@@ -7,7 +7,10 @@ import {
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import type { Client } from 'pg';
 import { inTransaction, withClient } from './db';
+import { cronDeps } from './lanes';
 import { createLogger } from './log';
+import { runPlanner } from './planner';
+import { registry } from './registry';
 
 /**
  * The admin channel: `npx wrangler workflows trigger ingest-admin '{"op":"stats"}'`, then
@@ -39,8 +42,7 @@ export class AdminInputError extends Error {
 const ops = new Map<string, AdminOp>();
 
 /**
- * Ops whose dependencies arrive later register themselves: replan (Task 10), fec-reload (Task 20), rebuild
- * (Task 25).
+ * Ops whose dependencies arrive later register themselves: fec-reload (Task 20), rebuild (Task 25).
  */
 export function registerAdminOp(name: string, op: AdminOp): void {
   if (ops.has(name)) throw new Error(`admin op ${name} is already registered`);
@@ -176,6 +178,16 @@ export async function analyzeTables(c: Client, tables: unknown): Promise<{ analy
 }
 
 registerAdminOp('analyze', (c, payload) => analyzeTables(c, payload.tables));
+
+/**
+ * Run the planner for one group now (Task 15 starts M2a with `replan congress`). A group with a running run is
+ * left alone (`created: false`). An unknown group fails with the known groups in the error, before any run starts.
+ */
+registerAdminOp('replan', async (c, payload, { env, log }) => {
+  const group = stringField(payload, 'group');
+  const [result] = await runPlanner(c, cronDeps(env, log, `admin-${crypto.randomUUID()}`), registry, { groups: [group] });
+  return result;
+});
 
 /** Read-only: every count assertion of the group's latest finished run. */
 registerAdminOp('assertions', async (c, payload) => {

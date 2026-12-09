@@ -29,15 +29,15 @@ async function triggerFailing(params: AdminPayload): Promise<{ name: string; mes
 }
 
 describe('IngestAdmin without a database', () => {
-  it('registers the ops whose dependencies exist; replan, fec-reload and rebuild come later', () => {
-    expect(adminOpNames()).toEqual(['analyze', 'assertions', 'dead', 'redrive', 'reparse', 'stats']);
+  it('registers the ops whose dependencies exist; fec-reload and rebuild come later', () => {
+    expect(adminOpNames()).toEqual(['analyze', 'assertions', 'dead', 'redrive', 'reparse', 'replan', 'stats']);
   });
 
   it('fails an unknown op with a clear error naming the known ones', async () => {
-    // An op name no task will ever register (replan arrives in Task 10).
+    // An op name no task will ever register.
     const error = await triggerFailing({ op: 'no-such-op', group: 'congress' });
     expect(error.message).toContain('unknown admin op "no-such-op"');
-    expect(error.message).toContain('known ops: analyze, assertions, dead, redrive, reparse, stats');
+    expect(error.message).toContain('known ops: analyze, assertions, dead, redrive, reparse, replan, stats');
   });
 
   it('analyze sets a 55 s statement timeout inside its transaction and quotes each table', async () => {
@@ -152,6 +152,15 @@ describe.skipIf(!DB_TESTS)('IngestAdmin against Postgres', () => {
     expect(await trigger({ op: 'redrive', kind })).toEqual({ kind, redriven: 1 });
     const { rows } = await admin.query('SELECT status, max_attempts FROM ops.work_items WHERE kind = $1', [kind]);
     expect(rows).toEqual([{ status: 'pending', max_attempts: 6 }]);
+  });
+
+  it('replan of an unknown group fails with the known groups in the error, and starts no run', async () => {
+    const group = itName('group');
+    const error = await triggerFailing({ op: 'replan', group });
+    expect(error.message).toContain(`unknown group "${group}"; known groups: congress`);
+    const { rows } = await admin.query('SELECT count(*)::int AS n FROM ops.ingest_runs WHERE source_group = $1', [group]);
+    expect(rows[0].n).toBe(0);
+    expect((await triggerFailing({ op: 'replan' })).message).toContain('replan needs a non-empty string "group"');
   });
 
   it('redrive without a kind fails with what to send', async () => {
