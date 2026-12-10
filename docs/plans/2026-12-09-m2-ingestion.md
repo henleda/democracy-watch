@@ -2982,4 +2982,92 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     rows, raw objects: all 0).
   - **Not done here:** a well-formedness check on whole documents (fast-xml-parser accepts unclosed tags, so a vote
     file cut short after its `<members>` block would still parse; the in-item count assertion catches a cut inside
-    it). 116/2's real menu was not downloaded, so the January rule is tested on mechanically re-dated real menus.
+    it). *Done with Task 14 (follow-up B, below).* 116/2's real menu was not downloaded, so the January rule is tested on mechanically re-dated real menus.
+- **2026-12-10 (about 06:40–07:15 UTC): Task 14 done locally, not pushed; with the Task 13 verifier's two follow-ups.**
+  Commits a9960d3 (06:55 UTC; the follow-ups), 7a9c4e3 (07:04 UTC; `test/resume.integration.test.ts`) and this
+  entry. Nothing deployed, no cloud resource touched, no migration. Verified on a new scratch database
+  (`dw_t14_resume`, set up as CI does: `dw_admin` owner with CREATEROLE CREATEDB, extensions, migrations 001–018 as
+  `dw_admin` (a second run all skips), seed, app-role with the CI `dw_app` password), dropped afterwards with the
+  `dw_admin`/`dw_app` roles (absent before); `democracy_watch` not used, its ACL still `{=Tc/dw,dw=CTc/dw}`. No test
+  reached the network.
+  - **Follow-up A: a stored index body refused on a 304.** `fetchIndex`'s 304 branch parses the stored body; if the
+    caller's parse now refuses it (a stricter parser, or a body cut short but stored under the whole body's ETag),
+    it logs `ingest_index_stored_refused` (source, natural key, error class) and fetches once more without
+    validators. A fresh body that parses becomes current as on any 200; one refused too throws `RunFailure: {source}
+    {natural key}: the stored body (304) and a full GET were both refused: {reason}`, and the stored body stays
+    current. Tests (`runs`, +2, red first: both threw the bare parse error): a cut menu stored under the old parse,
+    then the strict parse with upstream whole again (one conditional GET answered 304, one GET without validators,
+    the whole body current, the next call a single 304 that parses); and upstream still serving the cut body (the
+    `RunFailure` naming the source, exactly two requests per call on two calls, the cut body still current).
+  - **Follow-up B: well-formed documents only.** `parse/well-formed.ts` runs fast-xml-parser's
+    `XMLValidator.validate` before `parseHouseRoll` and before every `senate-lis.ts` parse (votes and menus); a
+    malformed document is a parse error (`not well-formed XML ({code}, line {n}): {validator message}`, at most 120
+    characters, never document text), so the item dead-letters and a menu fails the run. Tests (red first: all three
+    parsed or failed on another rule): roll 18 (432 rows) cut right after `</vote-data>` (`InvalidTag … Unclosed tag
+    'rollcall-vote'`) and after its 200th recorded vote, a stray `&`; vote 119/2 1 cut after `</members>` and after
+    its 50th member; the real menu cut at an entry boundary. **Behaviour change:** Task 13's cut-menu test
+    (`senate.test.ts`) now fails the run on well-formedness, not on the 1..N rule (whose parser tests are unchanged).
+    **Real data, offline, re-run with the check:** House 1,949 rolls (724, 517, 362, 346), 845,837 rows, 0 problems,
+    0 unmapped questions; Senate 1,650 votes (and the four menus: 352, 339, 659, 300), 164,984 rows, 0 problems, the
+    same totals as Tasks 12 and 13. **CPU of the check** (Node 25 on this Mac, best of 3, every file): House 1.31 ms per
+    roll (worst 3.97 ms; 184 MB in 1,949 files), about a third of the whole parse (3.87 ms per roll with the check);
+    Senate 0.27 ms per vote (worst 0.82 ms; 1,651 files with the 117/1 fixture's source, 48 MB), 28% of 0.98 ms. A
+    batch of 10 House rolls costs about 13 ms more, against the 300 s CPU limit. No `PARSER_VERSION` bump: a
+    well-formed document parses exactly as before, and nothing has been written in production yet (Task 15).
+  - **Task 14** (`resume.integration.test.ts`, 7 tests, about 13 s): the House roll pipeline through real lane ticks
+    as `dw_app`, R2 in Miniflare, an injected Clerk and Congress.gov that count full GETs per roll; private pools,
+    `it.<uuid>` kinds, sources and groups; congress 901 (URL year 3589); the seven real 2025 House fixtures cycled
+    into rolls 1..23 by the mechanical rewrite of Task 12 (congress, action-date year, roll number, bioguides →
+    `Z97nnnn`).
+    1. **Interrupted backfill**, once per batch (`it.each`: `INGEST_FAULT_AFTER` = 1, 2, 3 over batches 10 + 10 + 3).
+       The planner probes, cross-checks and arms 23 rolls with a 23-key manifest. One lane tick runs with the fault
+       set: `ingest_fault_injected` fires once, at batch n; inside the crashed transaction the roll-call upsert wrote
+       n's rows (rowCount 10, 10 or 3) and no votes statement ran; right after the crash the database holds exactly
+       the earlier batches' rolls, each with its votes (no half-written roll). Then the lane loop and the finalizer
+       run without the fault until the run ends: it succeeded with both assertions at 23/23; every roll was handed to
+       the handler once and the crashed batch's twice; attempts are 2 for the crashed batch and 1 for the rest; all
+       23 succeeded, none dead; every other batch's URLs were fetched exactly once and the crashed batch's twice;
+       each stored roll has exactly its document's rows.
+    2. **Lease loss.** Three rolls; worker A (lane 1, the House handler with a 2 s lease) claims them and stalls in
+       its first fetch; once the lease has passed, B (lane 2, the shipped 720 s lease) reaps, waits out the reaper's
+       backoff and commits the real rolls (attempts 2). A then fetches rolls with two votes swapped, writes them in
+       its transaction (2 rows per roll), and its fenced `succeedMany` updates 0 rows; the transaction ends in
+       `ROLLBACK`, never `COMMIT`. Every vote row, every `ops.source_files` sha and every item's state is B's.
+    3. **Replay.** 23 rolls drained, then re-armed by `IngestAdmin reparse` through the Workflow (23 re-armed, all
+       `force`) and drained again: no upstream request; written, not skipped (three roll_calls statements with
+       rowCount 0, 23 votes statements writing 0); `roll_calls` `xmin` and `updated_at` and every vote row's `xmin`
+       unchanged; party totals hold the same values.
+    4. **All or nothing.** Roll 18 (432 rows) alone: a client proxy lets the votes statement run (432 rows written in
+       the transaction) and then fails the call, as a dropped connection would. No roll_calls row, no vote, no party
+       total, no source file; the item `pending` at attempt 1; the retry writes the whole roll.
+    5. **Pruning.** Roll 10 written, then v2 (its first Yea removed, the yea total one less) archived to R2 and forced
+       through with no upstream request: exactly v2's rows, the removed member gone, party totals equal to v2's rows,
+       `yea_total` v2's, the source file v2's sha.
+    - **Each test fails against a deliberately broken variant** (6 scripted mutations of `roll-pipeline.ts` and
+      `house.ts`, each restored from git after its run): `succeedMany` committed before the data transaction (tests
+      1 ×3, 2 and 4 fail); its count ignored (test 2); the roll_calls upsert without `IS DISTINCT FROM` (test 3); the
+      votes upsert without it (tests 2 and 3); roll calls committed before the votes (tests 1 ×3 and 4); no prune
+      (test 5).
+    - **Deterministic:** the suite passed 6 runs in a row, and again in the gate; it leaves no row behind (Z9
+      members, congress 900+ roll calls, `it.%` items, runs, source files, lanes, fetch log, raw objects, map rows,
+      manifests: all 0).
+  - **Tests:** ingest 275 (was 263): `resume.integration` 7, `runs` +2, `house-clerk` +1, `senate-lis` +2; shared 172.
+    Whole repo with `CI=true` (install `--frozen-lockfile`, build, `pnpm -r exec tsc --noEmit`,
+    `pnpm exec turbo run test --force`, superuser `DATABASE_URL`, `dw_app` Hyperdrive string): exit 0, 17/17 tasks,
+    0 cached, before each commit. `wrangler types --check` and `--strict-vars=false --check`: up to date.
+  - **Deviations and interpretations:**
+    - **The fault is set for the crash only.** With `INGEST_FAULT_AFTER` set throughout, the Nth batch of *every*
+      invocation throws, so a later tick whose retried items the jitter splits across two batches crashes again and
+      "attempts = 2" is not deterministic (seen in the first run). The test crashes one tick, then resumes without the
+      variable, as a drill would (set, crash, unset).
+    - **Batch membership comes from what the handler was given**, not from the roll numbers: items armed by one
+      `upsertWork` tie on `run_after` and `created_at`, so which rolls form a batch depends on the plan (Task 10's
+      note (g)). Retry backoff is waited out for real (under 2 s at attempt 1; the drain sleeps until the earliest
+      `run_after`); nothing in the ledger is moved by hand.
+    - Tests 2–5 arm items with `upsertWork` under a started run (no probe); only test 1 goes through the planner.
+    - **Open for Daniel:** party totals are deleted and re-inserted on every roll write, so a replay rewrites those
+      rows (new `xmin`) though their values don't change; roll_calls and votes are untouched as the plan requires.
+      Making the totals an upsert with `IS DISTINCT FROM` plus a prune would make a replay touch nothing; not
+      changed here.
+    - Not tested: follow-up A's full GET answering "missing" (a 301), which returns `missing` to the caller as the
+      first request would.
