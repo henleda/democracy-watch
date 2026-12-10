@@ -12,6 +12,7 @@
  *   116/2 voted on January 1, 2021). Its vote numbers must be exactly 1..N.
  */
 import { XMLParser } from 'fast-xml-parser';
+import { xmlProblem } from './well-formed';
 
 /** voting.votes.position. */
 export type SenatePosition = 'Yea' | 'Nay' | 'Present' | 'Not Voting' | 'Guilty' | 'Not Guilty' | 'Other';
@@ -228,8 +229,11 @@ export function documentRef(doc: unknown, amendment: unknown, voteCongress: numb
 }
 
 function parseXml(bytes: Uint8Array): Node {
+  const xml = new TextDecoder().decode(bytes);
+  const problem = xmlProblem(xml);
+  if (problem !== null) throw new SenateParseError(problem);
   try {
-    return parser.parse(new TextDecoder().decode(bytes)) as Node;
+    return parser.parse(xml) as Node;
   } catch (e) {
     throw new SenateParseError(`not well-formed XML (${e instanceof Error ? e.name : 'error'})`);
   }

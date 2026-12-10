@@ -571,6 +571,98 @@ describe.skipIf(!DB_TESTS)('runs, phases, the planner and the finalizer against 
     expect(await storedBody(d, admin, source, 'senate/119/1')).toBeNull();
   });
 
+  describe('a 304 whose stored body the parse refuses (a stricter parser, or a body cut short under the whole body\'s ETag)', () => {
+    const url = 'https://www.senate.gov/legislative/LIS/roll_call_lists/vote_menu_119_2.xml';
+    const keysOf = (bytes: Uint8Array) =>
+      [...new TextDecoder().decode(bytes).matchAll(/<vote_number>(\d+)<\/vote_number>/g)].map((m) => Number(m[1]));
+    /** The parse before the tightening: any list of votes. */
+    const lenient = (bytes: Uint8Array) => keysOf(bytes);
+    /** After it: a menu that isn't closed is refused. */
+    const strict = (bytes: Uint8Array) => {
+      if (!new TextDecoder().decode(bytes).trimEnd().endsWith('</vote_summary>')) throw new RunFailure('menu is not closed');
+      return keysOf(bytes);
+    };
+    /**
+     * The real menu (unique per test, by a comment after its opening tag) and a copy cut short at an entry boundary,
+     * both served under one ETag: a 304 to that ETag, otherwise the bytes last passed to `serve`.
+     */
+    function menuServer() {
+      const whole = voteMenu.replace('<vote_summary>', `<vote_summary><!-- ${crypto.randomUUID()} -->`);
+      const cut = whole.slice(0, whole.search(/<vote>\s*<vote_number>00150</));
+      const etag = `"${crypto.randomUUID()}"`;
+      let served = whole;
+      const server = fixtureServer({
+        [url]: (req) =>
+          req.headers.get('if-none-match') === etag
+            ? new Response(null, { status: 304, headers: { etag } })
+            : new Response(served, { status: 200, headers: { etag, 'content-type': 'text/xml' } }),
+      });
+      return { ...server, whole, cut, etag, serve: (text: string) => void (served = text) };
+    }
+    const sha = async (text: string) => {
+      const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))]
+        .map((b) => b.toString(16).padStart(2, '0')).join('');
+      shas.push(hex);
+      return hex;
+    };
+    const current = async (source: string) =>
+      (await admin.query('SELECT current_sha256 FROM ops.source_files WHERE source = $1 AND natural_key = $2', [source, 'senate/119/2']))
+        .rows[0]?.current_sha256;
+    const index = (d: Deps, source: string, kind: string, parse: (bytes: Uint8Array) => number[]) =>
+      fetchIndex(d, admin, { url, bucket: null, kind, source, naturalKey: 'senate/119/2', runId: null, check: checks.senate }, parse);
+    /** The validators each request of `server` carried, from request `from` on. */
+    const sent = (server: ReturnType<typeof menuServer>, from: number) =>
+      server.inits.slice(from).map((i) => new Headers(i.headers).get('if-none-match'));
+
+    it('is fetched once more without validators; a whole body that parses becomes current, and later 304s parse', async () => {
+      const source = newSource();
+      const kind = newKind('menu');
+      const server = menuServer();
+      const log = recordingLogger();
+      const d = deps({ fetch: server.fetch, log });
+      // Under the old parse the cut body was accepted and became current, with the whole body's ETag.
+      server.serve(server.cut);
+      expect((await index(d, source, kind, lenient)).status).toBe('ok');
+      expect(await current(source)).toBe(await sha(server.cut));
+
+      server.serve(server.whole);
+      const result = await index(d, source, kind, strict);
+      expect(result).toMatchObject({ status: 'ok', sha256: await sha(server.whole) });
+      expect(result.status === 'ok' && result.parsed.length).toBe(299);
+      // The conditional GET (304), then one GET without validators.
+      expect(sent(server, 1)).toEqual([server.etag, null]);
+      expect(await current(source)).toBe(await sha(server.whole));
+      expect(log.lines.filter((l) => l.event === 'ingest_index_stored_refused')).toEqual([
+        { level: 'warn', event: 'ingest_index_stored_refused', fields: { source, naturalKey: 'senate/119/2', errorClass: 'RunFailure', errorKind: 'other' } },
+      ]);
+
+      // The whole body is current now: its ETag's 304 parses, one request.
+      const again = await index(d, source, kind, strict);
+      expect(again.status).toBe('not-modified');
+      expect(sent(server, 3)).toEqual([server.etag]);
+    });
+
+    it('a fresh body that is refused too fails the run naming the source; the stored body stays current', async () => {
+      const source = newSource();
+      const kind = newKind('menu');
+      const server = menuServer();
+      const d = deps({ fetch: server.fetch });
+      server.serve(server.cut);
+      await index(d, source, kind, lenient);
+      // Upstream really serves the cut body: the parse refuses it stored and fresh.
+      for (const from of [1, 3]) {
+        const error = await index(d, source, kind, strict).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(RunFailure);
+        expect((error as Error).message).toBe(
+          `${source} senate/119/2: the stored body (304) and a full GET were both refused: menu is not closed`
+        );
+        // One conditional GET and one full GET per call, never more.
+        expect(sent(server, from)).toEqual([server.etag, null]);
+        expect(await current(source)).toBe(await sha(server.cut));
+      }
+    });
+  });
+
   it('putManifest sorts and de-duplicates the keys and refuses a key with a newline', async () => {
     const group = newGroup();
     const source = newSource();

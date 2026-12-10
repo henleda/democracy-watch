@@ -87,6 +87,17 @@ describe('the Senate vote parser', () => {
     expect(refused(missingText)).toMatch(/not well-formed XML|no <roll_call_vote> element/);
   });
 
+  it('a vote cut short (a dropped connection) is not well-formed: refused even when every member arrived', () => {
+    // Mechanically: the real 119/2 vote 1 cut right after its members block, and after its 50th member.
+    const afterMembers = nominationText.slice(0, nominationText.indexOf('</members>') + '</members>'.length);
+    let at = 0;
+    for (let i = 0; i < 50; i++) at = nominationText.indexOf('</member>', at) + '</member>'.length;
+    expect(refused(afterMembers)).toMatch(/^not well-formed XML \(InvalidTag, line \d+\): Unclosed tag 'roll_call_vote'\.$/);
+    expect(refused(nominationText.slice(0, at))).toMatch(
+      /^not well-formed XML \(InvalidXml, line \d+\): Invalid '\[ "roll_call_vote", "members"\]' found\.$/
+    );
+  });
+
   it('refuses what it cannot read, never guessing', () => {
     const cases: [string, string][] = [
       [nominationText.replace('<lis_member_id>S354</lis_member_id>', '<lis_member_id>S428</lis_member_id>'), 'members list S428 twice'],
@@ -200,6 +211,12 @@ describe('the Senate vote menu', () => {
     // Missing from the bottom (a body cut short: the menu lists the newest vote first).
     const cut = menuText.replace(/<vote>\s*<vote_number>00010<\/vote_number>[\s\S]*<\/votes>/, '</votes>');
     expect(() => parseSenateMenu(bytes(cut))).toThrow('menu lists 289 votes numbered up to 299: missing 1, 2, 3, 4, 5, 6, 7, 8, 9, 10');
+  });
+
+  it('refuses a menu cut short at an entry boundary (no closing tags) as not well-formed', () => {
+    const cut = menuText.slice(0, menuText.search(/<vote>\s*<vote_number>00150</));
+    expect(() => parseSenateMenu(bytes(cut))).toThrow(SenateParseError);
+    expect(() => parseSenateMenu(bytes(cut))).toThrow(/^not well-formed XML \(InvalidXml, line \d+\): Invalid '\[ "vote_summary", "votes"\]' found\.$/);
   });
 
   it('refuses a duplicate vote number, a date it cannot read, and a document that is not a menu', () => {

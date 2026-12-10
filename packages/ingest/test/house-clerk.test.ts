@@ -132,6 +132,23 @@ describe('a body it cannot parse is a HouseParseError (the item dead-letters), n
     );
   });
 
+  it('a roll cut short (a dropped connection) is not well-formed: refused even when every member row arrived', () => {
+    // Mechanically: the real 432-row roll 18 cut right after its vote data, and after its 200th recorded vote.
+    const afterData = fullText.slice(0, fullText.indexOf('</vote-data>') + '</vote-data>'.length);
+    let at = 0;
+    for (let i = 0; i < 200; i++) at = fullText.indexOf('</recorded-vote>', at) + '</recorded-vote>'.length;
+    const midData = fullText.slice(0, at);
+    expect(() => parseHouseRoll(bytes(afterData))).toThrow(HouseParseError);
+    expect(() => parseHouseRoll(bytes(afterData))).toThrow(/^not well-formed XML \(InvalidTag, line \d+\): Unclosed tag 'rollcall-vote'\.$/);
+    expect(() => parseHouseRoll(bytes(midData))).toThrow(
+      /^not well-formed XML \(InvalidXml, line \d+\): Invalid '\[ "rollcall-vote", "vote-data"\]' found\.$/
+    );
+    // A stray `&` is not XML either.
+    expect(() => parseHouseRoll(bytes(fullText.replace('<vote-question>', '<vote-question>A & B ')))).toThrow(
+      /^not well-formed XML \(InvalidChar, line \d+\)/
+    );
+  });
+
   it('an action date it cannot read: never "today"', () => {
     expect(() => parseHouseRoll(variant('<action-date>14-Jan-2025</action-date>', '<action-date>Jan 14</action-date>'))).toThrow(
       /action-date/

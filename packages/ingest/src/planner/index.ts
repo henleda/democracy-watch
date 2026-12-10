@@ -3,7 +3,7 @@ import type { Client } from 'pg';
 import { archiveBytes, readArchived, updateSourceFile } from '../archive';
 import { enqueueAssertChunks } from '../assert';
 import { inTransaction } from '../db';
-import { fetchSource, type FetchSourceRequest } from '../fetch';
+import { fetchSource, type FetchSourceRequest, type FetchSourceResult } from '../fetch';
 import type { Deps } from '../lanes';
 import { describeError } from '../log';
 import { ASSERT_PHASE, type EnqueueContext, type PhaseContext, type Registry } from '../registry';
@@ -151,7 +151,9 @@ export interface IndexRequest extends Omit<FetchSourceRequest, 'conditional'> {
  * kept for inspection but is nobody's current body), then parsed, and only a body that parsed becomes the source
  * file's current body, whose validators the next conditional GET sends: a truncated but plausible body that the
  * parse refuses can never be replayed by later 304s. On a 304 the stored body is read back from R2 and parsed the
- * same way, so the caller can still build the run's manifest from it. Outside any transaction.
+ * same way, so the caller can still build the run's manifest from it. A stored body the parse now refuses is fetched
+ * once more without validators (logged `ingest_index_stored_refused`); if that body is refused too, a RunFailure
+ * names the source. Outside any transaction.
  */
 export async function fetchIndex<T>(
   deps: Deps,
@@ -171,11 +173,40 @@ export async function fetchIndex<T>(
     conditional: sha ? { etag: stored!.etag, lastModified: stored!.last_modified } : undefined,
   });
   if (res.status === 'missing') return { status: 'missing' };
-  if (res.status === 'not-modified') {
-    // Only sent with a stored body's validators, so there is one to read.
-    const bytes = await readArchived(deps, c, sha!);
+  if (res.status !== 'not-modified') return acceptIndex(deps, c, req, res, parse);
+
+  // Only sent with a stored body's validators, so there is one to read.
+  const bytes = await readArchived(deps, c, sha!);
+  let refused: unknown;
+  try {
     return { status: 'not-modified', bytes, sha256: sha!, parsed: parse(bytes) };
+  } catch (e) {
+    refused = e;
   }
+  // The stored body no longer parses (a stricter parser, or a body cut short but stored under the whole body's
+  // validators): its validators would only bring the same 304 on every run. Ask once for the whole body.
+  deps.log.warn('ingest_index_stored_refused', { source: req.source, naturalKey: req.naturalKey, ...describeError(refused) });
+  const fresh = await fetchSource(deps, c, req);
+  if (fresh.status === 'missing') return { status: 'missing' };
+  try {
+    return await acceptIndex(deps, c, req, fresh, parse);
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e);
+    throw new RunFailure(`${req.source} ${req.naturalKey}: the stored body (304) and a full GET were both refused: ${reason}`);
+  }
+}
+
+/**
+ * A 200 to an index request: archive the body (content-addressed, so a refused body is kept for inspection but is
+ * nobody's current body), parse it, and only then make it the source file's current body.
+ */
+async function acceptIndex<T>(
+  deps: Deps,
+  c: Client,
+  req: IndexRequest,
+  res: FetchSourceResult,
+  parse: (bytes: Uint8Array) => T
+): Promise<IndexResult<T>> {
   const bytes = res.bytes!;
   const etag = res.headers.get('etag');
   const lastModified = res.headers.get('last-modified');

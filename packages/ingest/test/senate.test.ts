@@ -780,10 +780,12 @@ describe.skipIf(!DB_TESTS)('Senate roll calls against Postgres', () => {
     expect(await fullRun(s, server)).toMatchObject({ status: 'succeeded' });
     const good = `"menu-${body.length}"`;
     // Cut short at an entry boundary, as a dropped connection could leave it: the newest seven votes and no closing
-    // tags. The XML parser reads it as a menu of seven votes; the 1..N rule refuses it.
+    // tags. The well-formedness check refuses it (the XML parser alone would read a menu of seven votes).
     body = syntheticMenu(SESSION_VOTES).replace(/<vote>\s*<vote_number>00005<\/vote_number>[\s\S]*$/, '');
     const [failed] = await plan(s, server.fetch);
-    expect(failed.failed).toBe(`vote_menu_${CONGRESS}_1.xml: menu lists 7 votes numbered up to 12: missing 1, 2, 3, 4, 5`);
+    expect(failed.failed).toBe(
+      `vote_menu_${CONGRESS}_1.xml: not well-formed XML (InvalidXml, line 1): Invalid '[ "vote_summary", "votes"]' found.`
+    );
     expect((await getRun(admin, failed.runId))!.status).toBe('failed');
     const { rows: [current] } = await admin.query(
       'SELECT current_sha256 FROM ops.source_files WHERE source = $1 AND natural_key = $2', [s.cfg.menuSource, `senate/${CONGRESS}/1`]

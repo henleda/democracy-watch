@@ -5,6 +5,7 @@
  * session and `0` for a congress or roll number. Vote types are not resolved here (see vote-types.ts).
  */
 import { XMLParser } from 'fast-xml-parser';
+import { xmlProblem } from './well-formed';
 
 /** voting.votes.position. */
 export type Position = 'Yea' | 'Nay' | 'Present' | 'Not Voting' | 'Other';
@@ -188,9 +189,12 @@ function totalsOf(totals: Node | undefined, recorded: number): HouseTotals {
 
 /** Parse one roll. Throws HouseParseError for anything that isn't a complete, readable roll. */
 export function parseHouseRoll(bytes: Uint8Array): HouseRoll {
+  const xml = new TextDecoder().decode(bytes);
+  const problem = xmlProblem(xml);
+  if (problem !== null) throw new HouseParseError(problem);
   let doc: Node;
   try {
-    doc = parser.parse(new TextDecoder().decode(bytes)) as Node;
+    doc = parser.parse(xml) as Node;
   } catch (e) {
     throw new HouseParseError(`not well-formed XML (${e instanceof Error ? e.name : 'error'})`);
   }
