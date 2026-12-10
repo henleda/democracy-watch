@@ -151,11 +151,11 @@ export interface IndexRequest extends Omit<FetchSourceRequest, 'conditional'> {
  * kept for inspection but is nobody's current body), then parsed, and only a body that parsed becomes the source
  * file's current body, whose validators the next conditional GET sends: a truncated but plausible body that the
  * parse refuses can never be replayed by later 304s. On a 304 the stored body is read back from R2 and parsed the
- * same way, so the caller can still build the run's manifest from it. A stored body the parse now refuses is fetched
- * once more without validators (logged `ingest_index_stored_refused`); if the parse refuses that body too (throws a
- * RunFailure), a RunFailure names the source. Anything else on that path (an R2 or Postgres error while the body is
- * archived or made current, or a parse error that isn't a refusal) propagates as itself, as it would on any 200, so
- * a transient failure never ends the run. Outside any transaction.
+ * same way, so the caller can still build the run's manifest from it. A stored body the parse now refuses (throws a
+ * RunFailure) is fetched once more without validators (logged `ingest_index_stored_refused`); if the parse refuses
+ * that body too, a RunFailure names the source. Anything else (a parse error that isn't a refusal, of the stored body
+ * or the fresh one, or an R2 or Postgres error while the fresh body is archived or made current) propagates as
+ * itself, as it would on any 200, so a transient failure never ends the run. Outside any transaction.
  */
 export async function fetchIndex<T>(
   deps: Deps,
@@ -179,10 +179,12 @@ export async function fetchIndex<T>(
 
   // Only sent with a stored body's validators, so there is one to read.
   const bytes = await readArchived(deps, c, sha!);
-  let refused: unknown;
+  let refused: RunFailure;
   try {
     return { status: 'not-modified', bytes, sha256: sha!, parsed: parse(bytes) };
   } catch (e) {
+    // Only the parse's refusal (a RunFailure) is the body's fault; anything else propagates, as on a 200.
+    if (!(e instanceof RunFailure)) throw e;
     refused = e;
   }
   // The stored body no longer parses (a stricter parser, or a body cut short but stored under the whole body's

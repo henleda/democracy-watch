@@ -662,6 +662,27 @@ describe.skipIf(!DB_TESTS)('runs, phases, the planner and the finalizer against 
       }
     });
 
+    it('a parse that throws anything but a RunFailure on the stored body propagates it as itself: no second GET', async () => {
+      const source = newSource();
+      const kind = newKind('menu');
+      const server = menuServer();
+      const log = recordingLogger();
+      const d = deps({ fetch: server.fetch, log });
+      server.serve(server.cut);
+      await index(d, source, kind, lenient);
+      const cutSha = await sha(server.cut); // registered for cleanup before anything can fail
+      await sha(server.whole); // archived if a second GET is (wrongly) made
+      server.serve(server.whole);
+
+      // A bug in the parse, not a refusal of the body: as on a 200, it is not the body's fault.
+      const bug = new TypeError("Cannot read properties of undefined (reading 'length')");
+      const buggy = () => { throw bug; };
+      expect(await index(d, source, kind, buggy).catch((e: unknown) => e)).toBe(bug);
+      expect(sent(server, 1)).toEqual([server.etag]);
+      expect(log.lines.filter((l) => l.event === 'ingest_index_stored_refused')).toEqual([]);
+      expect(await current(source)).toBe(cutSha);
+    });
+
     // Only the parse's refusal is the body's fault. A store that fails while the fresh body is archived or made
     // current is transient: the error propagates as itself, the planner retries the group, and the run stays running.
     it.each([
