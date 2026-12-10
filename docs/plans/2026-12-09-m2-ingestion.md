@@ -2908,3 +2908,78 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
       `RECHECK_DAYS`, `ROLL_FETCH_MIN_MS` and `FETCH_DEADLINE_PASSED`.
     - Not tested here: that the production votes enqueue calls the Senate enqueue after the House's (it needs a
       Congress.gov key and a Clerk; Task 15's live run shows it) and that the handler calls `faultPoint` (Task 14).
+- **2026-12-10 (about 06:10–06:40 UTC): Task 13 review fix pass, done locally, not pushed.** Commits da4ba8e
+  (06:29 UTC; T13-1, T13-3, T13-4, T13-5, T13-6), 6c1a68c (06:32 UTC; T13-2), 4c47873 (06:37 UTC; T13-7) and this
+  entry. Nothing deployed, no cloud resource touched, no migration. Verified on a new scratch database
+  (`dw_t13_fix`, set up as CI does: `dw_admin` owner with CREATEROLE CREATEDB, extensions, migrations 001–018 as
+  `dw_admin` (a second run all skips), seed, app-role with the CI `dw_app` password), dropped afterwards with the
+  `dw_admin`/`dw_app` roles (absent before); `democracy_watch` not used. No test reached the network.
+  - **T13-1. A session running into January.** `parseSenateMenu` dates its entries by walking them in vote-number
+    order: a date earlier in the year than the vote before it is in the next year (once, and only from December into
+    January; any other backward step, or a second one, is a `SenateParseError`, so the run fails rather than guess).
+    The rule compares each vote with the one before it, not with the session's first month: 116/2's vote 1 was in
+    January 2020, so "before the first entry's month" would not catch its January 1, 2021 veto override. Each date
+    is still checked as a real day of `congress_year` first (`31-Feb` keeps its message). Tests: the real 119/2 menu
+    with votes 298 and 299 re-dated `01-Jan`/`02-Jan` gives 2027-01-01 and 2027-01-02 (red before: 2026); a step
+    back into November, and a second wrap, are refused; against Postgres, a 901/1 menu dated December 1–10 then
+    January 1–2 planned on 3590-01-10 re-arms exactly votes 11 and 12 as `p1/recheck-3590-01-10` (red before: all
+    `p1`, the January votes dated a year early and outside the 14 days).
+  - **T13-2. A registered check with no manifest fails the run.** `registerCheck(group, check)` now takes the kind
+    group whose runs the check judges (`checksForGroup`; the House, Senate and legislators checks register under
+    their config's `group`), and `AssertCheck.optional` (a reason) exempts a check. At the assert phase,
+    `enqueueAssertChunks` fails the run when a check registered for its group has no manifest of its source in the
+    run: `run {id} recorded no manifest for registered check(s) {name} (source {source}), …; nothing would assert
+    them` (not for a `noManifests` group). `validate()` refuses a check whose group nothing runs. Tests: a test
+    registry whose votes phase drops the Senate call (a stand-in records the other chamber's manifest) fails naming
+    both Senate checks (red before: the run `succeeded` with nothing asserting the Senate); a generic required check
+    fails and an optional one may be absent (red before); the validate rule (red with it removed); and the
+    production votes enqueue, run offline (synthetic congress 901, upstream injected, a recording fake database,
+    `upsertWork` captured) arms `vote.house` 1–2 and `vote.senate` 1–2 and records the manifests
+    `house.clerk.rolls house/901/1` and `senate.lis.votes senate/901/1` (it passes on the shipped wiring; removing
+    either chamber's call from `registry.ts` fails it, both mutations run and restored).
+  - **T13-3. Menu gaps.** A menu whose vote numbers aren't exactly 1..N fails the run: `vote_menu_{c}_{s}.xml: menu
+    lists 297 votes numbered up to 299: missing 41, 200` (at most 20 listed, then the count). A body cut short
+    loses the oldest votes (the menu lists the newest first), so it is refused the same way. Tests: the parser (two
+    gaps, three, and a cut-off bottom) and `loadMenu` (red before: the gapped menu was accepted). The four real
+    menus (118/1 352, 118/2 339, 119/1 659, 119/2 300) are gap-free 1..N and their dates never step backwards in
+    vote order.
+  - **T13-4. An index body is parsed before it becomes current.** `fetchIndex(deps, c, req, parse)` now takes the
+    caller's parse: on a 200 the body is archived (content-addressed R2 object and `ops.raw_objects` row, kept for
+    inspection), then parsed, and only then does `ops.source_files` point at it (so its validators are what the next
+    conditional GET sends); a refused body leaves the last good one current. A 304 reads the stored body back and
+    parses it the same way; the result carries `parsed`. `loadMenu` passes the menu parse and the session check
+    (RunFailure). Test: after a good run, the menu answers a body cut at an entry boundary with no closing tags
+    (fast-xml-parser reads it as a seven-vote menu; T13-3 refuses it): the run fails, `current_sha256` is still the
+    good body's (red before: it was the cut body's), and the next run's conditional GET carries the good ETag and
+    gets 304. Task 11's and Task 12's code doesn't call `fetchIndex` (the legislators files and the Clerk have their
+    own paths); its only other caller is the `runs` 304 test, which now passes a parse.
+  - **T13-5.** `text()` refuses any element that holds another element (`{what} holds an element, not text`)
+    instead of returning its leading `#text`; the comment says so. Tests: a nested element in `<question>`,
+    `<vote_result>` and a member's `<party>` (red before: all three parsed).
+  - **T13-6.** A `<count>` field that is absent (not empty) is refused (`count has no present`), so the vote
+    dead-letters as a parse error; `<present/>` is still 0. Tests: yeas, present and absent removed (red before:
+    parsed as 0).
+  - **T13-7. One roll pipeline.** `sources/roll-pipeline.ts` holds the item pipeline both chambers duplicated
+    (load: fetch or forced read-back, archive, skip rule 2, parse, the URL/XML match; the member pre-check;
+    savepoint isolation; the batch write with ids read back, votes, prune, party totals, the in-item assertion and
+    `ops.source_files`; the dead-letter loop) plus `rollVersion`, the armed/applied lookup, `runCongresses`,
+    `dataRefusal` and the shared constants, parameterized by a `RollChamber` (keys, URL, content check, parser and
+    its error class, member matching and messages, SQL, whether a dead roll records its vote date, whether the ETag
+    is kept). `house.ts` (493 lines, was 805) and `senate.ts` (406, was 637 before this pass) are thin users; the
+    pipeline is 525 lines, most of it comments. `senate.ts` imports nothing from `house.ts`; `house.ts` re-exports
+    the shared names its callers import. SQL texts, savepoint names, log events and error messages are unchanged.
+    **No test changed in that commit**: all 263 ingest tests pass on it. The offline real-data checks, re-run after
+    it: **House 1,949 rolls (724, 517, 362, 346), 845,837 rows, 0 problems, 0 unmapped questions; Senate 1,650
+    votes, 164,984 rows, 0 problems** (positions Yea 90,072, Nay 68,493, Not Voting 6,401, Present 18; 15 votes not
+    of 100), the same totals as Tasks 12 and 13, now with the stricter Senate parser (T13-1, -3, -5, -6). These
+    checks run the parsers and the in-item invariants over every file; the pipeline's database path is covered by
+    the unchanged house and senate DB tests.
+  - **Tests:** ingest 263 (was 252): `senate-lis` 19 (+4), `senate` 19 (+4), `assert` 9 (+1), `registry` 12 (+2).
+    Whole repo with `CI=true` (install `--frozen-lockfile`, build, `pnpm -r exec tsc --noEmit`,
+    `pnpm exec turbo run test --force`, superuser `DATABASE_URL`, `dw_app` Hyperdrive string): exit 0, 17/17 tasks,
+    0 cached; shared 172. `wrangler types --check` and `--strict-vars=false --check`: up to date. No test rows left
+    before the drop (Z9 members, congress 900+ roll calls, `it.%` items, runs, source files, lanes, fetch log, map
+    rows, raw objects: all 0).
+  - **Not done here:** a well-formedness check on whole documents (fast-xml-parser accepts unclosed tags, so a vote
+    file cut short after its `<members>` block would still parse; the in-item count assertion catches a cut inside
+    it). 116/2's real menu was not downloaded, so the January rule is tested on mechanically re-dated real menus.
