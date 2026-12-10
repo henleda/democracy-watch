@@ -339,6 +339,30 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
     expect(await queryOne('SELECT status FROM ops.work_items WHERE id = $1', [first.id])).toEqual({ status: 'dead' });
   });
 
+  it('defer with refundAttempt leaves attempts where they were before the claim, even on the last attempt', async () => {
+    const kind = newKind('defer-refund');
+    await enqueue(db, kind, 'membership', {}, { maxAttempts: 2 });
+    // Five dependency waits in a row on a budget of 2: none counts, so none dead-letters.
+    for (let i = 0; i < 5; i++) {
+      await query('UPDATE ops.work_items SET run_after = NOW() WHERE kind = $1', [kind]);
+      const [item] = await claim(db, kind, 'worker-A');
+      expect(item.attempts).toBe(1);
+      expect(await defer(db, item.id, 'worker-A', 'waiting for x', 60, { refundAttempt: true })).toBe('pending');
+    }
+    expect(await queryOne('SELECT status, attempts, last_error FROM ops.work_items WHERE kind = $1', [kind]))
+      .toEqual({ status: 'pending', attempts: 0, last_error: 'waiting for x' });
+    // Fenced like the counting defer.
+    await query('UPDATE ops.work_items SET run_after = NOW() WHERE kind = $1', [kind]);
+    const [item] = await claim(db, kind, 'worker-A');
+    expect(await defer(db, item.id, 'someone-else', 'r', 60, { refundAttempt: true })).toBe('lost');
+    // The attempts it does count still dead-letter as before: the claim above is attempt 1, this one attempt 2.
+    expect(await defer(db, item.id, 'worker-A', 'still missing', 60)).toBe('pending');
+    await query('UPDATE ops.work_items SET run_after = NOW() WHERE kind = $1', [kind]);
+    const [last] = await claim(db, kind, 'worker-A');
+    expect(last.attempts).toBe(2);
+    expect(await defer(db, last.id, 'worker-A', 'still missing', 60)).toBe('dead');
+  });
+
   it('a reap limited to some kinds leaves every other kind\'s expired claims alone', async () => {
     // Concurrent suites share CI's one database (turbo runs packages in parallel): each reaps only its own kinds.
     const mine = newKind('reap-mine');

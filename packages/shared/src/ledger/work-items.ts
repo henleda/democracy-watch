@@ -520,12 +520,20 @@ export async function failPermanent(
   return 'dead';
 }
 
+export interface DeferOptions extends LogOptions {
+  /** Give the claim's attempt back, so this wait doesn't count against max_attempts. Default false. */
+  refundAttempt?: boolean;
+}
+
 /**
  * Not now: a dependency isn't loaded yet (e.g. a vote names a bioguide the members phase hasn't written). Back to
  * pending with run_after = NOW() + delaySeconds, and `reason` as last_error.
  *
- * The claim's attempt still counts, and a deferral on the last attempt dead-letters: a dependency that never
- * arrives ends in the dead list instead of looping forever. Fenced like fail().
+ * By default the claim's attempt still counts, and a deferral on the last attempt dead-letters: a dependency that
+ * never arrives ends in the dead list instead of looping forever. With `refundAttempt` the claim's attempt is given
+ * back (attempts as before the claim) and the item never dead-letters here: for a wait that says nothing about the
+ * item itself (another item hasn't finished yet). The caller then owns the bound on the wait, and stops refunding
+ * once its own budget is spent. Fenced like fail().
  */
 export async function defer(
   db: Queryable,
@@ -533,14 +541,17 @@ export async function defer(
   workerId: string,
   reason: string,
   delaySeconds: number,
-  options: LogOptions = {}
+  options: DeferOptions = {}
 ): Promise<'pending' | 'dead' | 'lost'> {
   const log = options.log ?? silentLogger;
+  const refund = options.refundAttempt ?? false;
+  // In SET, every right-hand `attempts` is the value before this UPDATE (the claim's count).
   const [row] = await rowsOf<{ status: 'pending' | 'dead'; kind: string; attempts: number }>(
     db,
     `
     UPDATE ops.work_items
-    SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
+    SET status = CASE WHEN NOT $5 AND attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
+        attempts = CASE WHEN $5 THEN GREATEST(attempts - 1, 0) ELSE attempts END,
         run_after = NOW() + make_interval(secs => $4::double precision),
         last_error = $3,
         claimed_by = NULL,
@@ -552,7 +563,7 @@ export async function defer(
       AND claimed_by = $2
     RETURNING status, kind, attempts
     `,
-    [id, workerId, reason.slice(0, 4000), delaySeconds]
+    [id, workerId, reason.slice(0, 4000), delaySeconds, refund]
   );
   if (!row) {
     log.warn('work_item_defer_lost', { id, workerId });
@@ -561,7 +572,7 @@ export async function defer(
   if (row.status === 'dead') {
     log.error('work_item_dead_lettered', { id, kind: row.kind, attempts: row.attempts, route: 'defer' });
   } else {
-    log.info('work_item_deferred', { id, kind: row.kind, attempts: row.attempts, delaySeconds });
+    log.info('work_item_deferred', { id, kind: row.kind, attempts: row.attempts, delaySeconds, refunded: refund });
   }
   return row.status;
 }

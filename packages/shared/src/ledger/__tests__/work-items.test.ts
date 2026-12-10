@@ -478,20 +478,33 @@ describe('defer', () => {
     expect(sql).toMatch(/run_after = NOW\(\) \+ make_interval\(secs => \$4::double precision\)/);
     expect(sql).toMatch(/AND status = 'claimed'/);
     expect(sql).toMatch(/AND claimed_by = \$2/);
-    expect(params).toEqual(['id-1', 'w1', 'unknown bioguide Z900001', 21_600]);
+    expect(params).toEqual(['id-1', 'w1', 'unknown bioguide Z900001', 21_600, false]);
   });
 
   it("dead-letters once the claim's attempt exhausted the budget, so a dependency that never loads ends", async () => {
     mockQuery.mockResolvedValue([{ status: 'dead', kind: 'k', attempts: 10 }]);
     await expect(defer(db, 'id-1', 'w1', 'still missing', 60)).resolves.toBe('dead');
     expect(mockQuery.mock.calls[0][0]).toMatch(
-      /status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END/
+      /status = CASE WHEN NOT \$5 AND attempts >= max_attempts THEN 'dead' ELSE 'pending' END/
     );
   });
 
   it('reports "lost" when the lease is gone', async () => {
     mockQuery.mockResolvedValue([]);
     await expect(defer(db, 'id-1', 'stale', 'r', 60)).resolves.toBe('lost');
+  });
+
+  it('refundAttempt gives the claim\'s attempt back and never dead-letters; the default still counts it', async () => {
+    mockQuery.mockResolvedValue([{ status: 'pending', kind: 'k', attempts: 0 }]);
+    await expect(defer(db, 'id-1', 'w1', 'waiting for x', 60, { refundAttempt: true })).resolves.toBe('pending');
+    await defer(db, 'id-1', 'w1', 'waiting for x', 60);
+    const [[refunded, refundedParams], [counted, countedParams]] = mockQuery.mock.calls;
+    expect(refundedParams).toEqual(['id-1', 'w1', 'waiting for x', 60, true]);
+    expect(countedParams).toEqual(['id-1', 'w1', 'waiting for x', 60, false]);
+    for (const sql of [refunded, counted]) {
+      expect(sql).toMatch(/attempts = CASE WHEN \$5 THEN GREATEST\(attempts - 1, 0\) ELSE attempts END/);
+      expect(sql).toMatch(/status = CASE WHEN NOT \$5 AND attempts >= max_attempts THEN 'dead' ELSE 'pending' END/);
+    }
   });
 });
 
