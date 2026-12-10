@@ -311,10 +311,11 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
   }
 
   const plan = (s: Setup, fetchImpl: typeof fetch) => runPlanner(admin, deps({ fetch: fetchImpl }), s.registry, { groups: [s.cfg.group] });
-  async function tick(s: Setup) {
+  /** One lane tick; `wrap` can stand a proxy in for the lane's client. */
+  async function tick(s: Setup, wrap: (c: Client) => Client = (c) => c) {
     const c = await connect();
     try {
-      return await runLaneTick(c, env, {
+      return await runLaneTick(wrap(c), env, {
         pool: s.pool, lanes: 1, reapKinds: [s.cfg.kind, s.registry.assertKind],
         handlersForLane: () => [s.registry.handler(s.cfg.kind), s.registry.handler(s.registry.assertKind)],
         fetch: () => Promise.reject(new Error('an item must not fetch: its body is pinned in R2')),
@@ -981,6 +982,37 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     expect(dead.last_error).toMatch(error);
     if (/bioguide/.test(error.source)) expect(dead.last_error!.endsWith(`bioguide ${culprit.id.bioguide}`)).toBe(true);
     expect(await memberCount()).toBe(0); // the transaction rolled back
+  });
+
+  it('a post-write count that does not match the file dead-letters the membership file at once', async () => {
+    const s = await setup();
+    const served = servedV1();
+    await track(served);
+    await plan(s, upstream(served).fetch);
+    // The three others succeed first.
+    await admin.query(`UPDATE ops.work_items SET run_after = NOW() + interval '1 day' WHERE kind = $1 AND natural_key = $2`, [s.cfg.kind, LEGIS_FILES.membership]);
+    await drain(s);
+    // The assignments count after the write comes back one short (injected: a client whose count query lies).
+    const lying = (c: Client) =>
+      new Proxy(c, {
+        get(target, prop, receiver) {
+          if (prop !== 'query') return Reflect.get(target, prop, receiver);
+          return async (...args: Parameters<Client['query']>) => {
+            const result = await (target.query as (...a: unknown[]) => Promise<{ rows: { n?: number }[] }>)(...args);
+            if (typeof args[0] === 'string' && args[0].includes('count(*)::int AS n FROM members.committee_memberships')) {
+              return { ...result, rows: [{ n: result.rows[0].n! - 1 }] };
+            }
+            return result;
+          };
+        },
+      });
+    await admin.query('UPDATE ops.work_items SET run_after = NOW() WHERE kind = $1', [s.cfg.kind]);
+    expect(await tick(s, lying)).toMatchObject({ items: 1 });
+    expect(await item(s, LEGIS_FILES.membership)).toMatchObject({
+      status: 'dead', attempts: 1,
+      last_error: `LegisDataError: committee-membership-current.json: congress ${CONGRESS} has 50 assignments, the file 51`,
+    });
+    expect(await assignmentCount()).toBe(0); // rolled back
   });
 
   it('a bioguide in both the current and the historical file fails the run before any item is armed', async () => {
