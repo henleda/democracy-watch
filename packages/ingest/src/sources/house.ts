@@ -34,8 +34,10 @@ export const CONGRESS_API_BASE_URL = 'https://api.congress.gov/v3/';
 /**
  * Bump when the mapping changes. The planner then re-arms every roll whose applied parser version differs, forced
  * from its archived bytes (no upstream request; Architecture › Skip rules, rule 3).
+ * 2: the parser returns `voteDesc` (migration 018's `voting.roll_calls.vote_desc`, which the link's special-rule
+ * refinement reads) and validates times, integers and U+0000 strictly, so rolls written by parser 1 are rewritten.
  */
-export const PARSER_VERSION = 1;
+export const PARSER_VERSION = 2;
 /** Attempts per roll (transient fetch failures). An unknown member dead-letters at once (see processBatch). */
 export const HOUSE_MAX_ATTEMPTS = 10;
 /** Rolls voted this many days before the run's date are re-armed on every run (version `…/recheck-{date}`). */
@@ -364,7 +366,8 @@ async function armSession(
   );
   // A dead roll was never written, so roll_calls has no date for it; deadLetter recorded the XML's (result.vote_date).
   // A recent one is re-armed with the others, so a roll that died on an unknown member recovers once the members
-  // phase loads them. An older dead roll stays dead until IngestAdmin redrive.
+  // phase loads them. The Sunday re-check re-arms every roll of the current session, dead ones included; a dead roll
+  // outside the current session and older than RECHECK_DAYS stays dead until IngestAdmin redrive.
   const { rows: recentDead } = await c.query<{ natural_key: string }>(
     `SELECT natural_key FROM ops.work_items
       WHERE kind = $1 AND natural_key = ANY($2::text[]) AND status = 'dead'

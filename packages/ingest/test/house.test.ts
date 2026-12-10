@@ -13,6 +13,7 @@ import { getRun, RunFailure } from '../src/runs';
 import {
   CONGRESS_API_BASE_URL,
   FETCH_DEADLINE_PASSED,
+  PARSER_VERSION,
   crossCheckCount,
   houseChecks,
   houseEnqueue,
@@ -312,6 +313,8 @@ const REAL = [speakerText, suspensionText, quorumText, ayeNoText, amendmentText,
 const BIOGUIDES = [...new Set([...REAL, censureText].flatMap((t) => [...t.matchAll(/name-id="([A-Z]\d{6})"/g)].map((m) => m[1])))].sort();
 const Z = new Map(BIOGUIDES.map((b, i) => [b, `Z95${String(i + 1).padStart(4, '0')}`]));
 const SESSION_ROLLS = 12;
+/** The item version a roll is armed with under the shipped parser. */
+const P = `p${PARSER_VERSION}`;
 
 function synthetic(text: string, roll: number): string {
   return text
@@ -560,10 +563,10 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
     const { calls, wrap } = recorder();
     const [planned] = await plan(s, server.fetch);
 
-    // The probe found 12, Congress.gov agreed, and every roll is armed at p1 with 10 attempts.
+    // The probe found 12, Congress.gov agreed, and every roll is armed at p{PARSER_VERSION} with 10 attempts.
     expect(server.apiCalls()).toBe(1);
     expect((await items(s)).map((i) => [i.natural_key, i.status, i.version, i.max_attempts])).toEqual(
-      Array.from({ length: SESSION_ROLLS }, (_, i) => [`house/${CONGRESS}/1/${i + 1}`, 'pending', 'p1', 10])
+      Array.from({ length: SESSION_ROLLS }, (_, i) => [`house/${CONGRESS}/1/${i + 1}`, 'pending', P, 10])
     );
     const { rows: manifests } = await admin.query(
       'SELECT source, scope, expected_count::int AS n FROM ops.source_manifests WHERE run_id = $1', [planned.runId]
@@ -620,7 +623,7 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
       'SELECT current_sha256, parser_version, upstream_version FROM ops.source_files WHERE source = $1 AND natural_key = $2',
       [s.cfg.source, `house/${CONGRESS}/1/2`]
     );
-    expect(sf).toEqual({ current_sha256: stored[1].src_sha256, parser_version: 1, upstream_version: null });
+    expect(sf).toEqual({ current_sha256: stored[1].src_sha256, parser_version: PARSER_VERSION, upstream_version: null });
   });
 
   it('a roll naming an unknown bioguide dead-letters at once (the members phase has run), naming it; the rest are written', async () => {
@@ -644,10 +647,11 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
       status: 'failed', phase: 'votes', error: `dead items in phase votes: ${s.cfg.kind} house/${CONGRESS}/1/4`,
     });
 
-    // Weeks later (3589-05-03, a Wednesday) the roll is no longer recent: the next run leaves it dead (an older dead
-    // roll needs IngestAdmin redrive) and fails naming it again.
+    // Weeks later (3589-05-03, a Wednesday) the roll is no longer recent and it isn't a Sunday: the next run leaves it
+    // dead and fails naming it again. (A Sunday re-arms the whole current session, dead rolls included; a dead roll
+    // outside the current session and older than 14 days needs IngestAdmin redrive.)
     expect((await fullRun(s, server)).error).toBe(`dead items in phase votes: ${s.cfg.kind} house/${CONGRESS}/1/4`);
-    expect(await itemOf(s, 4)).toMatchObject({ status: 'dead', version: 'p1' });
+    expect(await itemOf(s, 4)).toMatchObject({ status: 'dead', version: P });
 
     // Within 14 days of the vote (3589-01-30, a Monday), once the member is loaded, the nightly re-check re-arms it
     // with a new version and it is written.
@@ -656,7 +660,7 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
     expect(recent.getUTCDay()).toBe(1);
     const recovered = await fullRun(s, server, recent);
     expect([recovered.status, recovered.error]).toEqual(['succeeded', null]);
-    expect(await itemOf(s, 4)).toMatchObject({ status: 'succeeded', version: `p1/recheck-${YEAR}-01-30`, attempts: 1 });
+    expect(await itemOf(s, 4)).toMatchObject({ status: 'succeeded', version: `${P}/recheck-${YEAR}-01-30`, attempts: 1 });
     expect((await rollRow(4))!.votes).toBe(parseHouseRoll(new TextEncoder().encode(synthetic(fixtureOf(4), 4))).recordedVotes);
   });
 
@@ -897,7 +901,7 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
     expect(due).toEqual([5, 11]);
     for (const i of await items(s)) {
       const roll = Number(i.natural_key.split('/')[3]);
-      expect(i.version, i.natural_key).toBe(due.includes(roll) ? `p1/recheck-${YEAR}-04-04` : 'p1');
+      expect(i.version, i.natural_key).toBe(due.includes(roll) ? `${P}/recheck-${YEAR}-04-04` : P);
       if (due.includes(roll)) expect(i.result).toEqual({ skipped: 'unchanged' });
     }
     expect(fetched()).toEqual(Array.from({ length: SESSION_ROLLS }, (_, i) => (due.includes(i + 1) ? 2 : 1)));
@@ -906,11 +910,12 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
     const sunday = new Date(`${YEAR}-03-05T09:00:00Z`);
     expect(sunday.getUTCDay()).toBe(0);
     expect(await fullRun(s, server, sunday)).toMatchObject({ status: 'succeeded' });
-    expect((await items(s)).every((i) => i.version === `p1/recheck-${YEAR}-03-05`)).toBe(true);
+    expect((await items(s)).every((i) => i.version === `${P}/recheck-${YEAR}-03-05`)).toBe(true);
     expect(fetched()).toEqual(Array.from({ length: SESSION_ROLLS }, (_, i) => (due.includes(i + 1) ? 3 : 2)));
 
-    // A parser bump: every roll re-armed forced from R2 and rewritten under p2, with no upstream request.
-    const bumped = { ...s, cfg: { ...s.cfg, parserVersion: 2 } };
+    // A parser bump: every roll re-armed forced from R2 and rewritten under the next version, with no upstream request.
+    const next = PARSER_VERSION + 1;
+    const bumped = { ...s, cfg: { ...s.cfg, parserVersion: next } };
     const bumpRegistry = new Registry({ stepKind: s.registry.stepKind, assertKind: s.registry.assertKind });
     bumpRegistry.defineGroup({ ...s.registry.group(s.cfg.group), phases: [
       { name: 'votes', enqueue: houseEnqueue(bumped.cfg) },
@@ -922,10 +927,55 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
     expect(await fullRun({ ...bumped, registry: bumpRegistry }, server)).toMatchObject({ status: 'succeeded' });
     expect(fetched()).toEqual(before);
     for (const i of await items(s)) {
-      expect(i).toMatchObject({ status: 'succeeded', version: 'p2', payload: { force: true } });
+      expect(i).toMatchObject({ status: 'succeeded', version: `p${next}`, payload: { force: true } });
     }
     const { rows } = await admin.query('SELECT DISTINCT parser_version FROM ops.source_files WHERE source = $1', [s.cfg.source]);
+    expect(rows).toEqual([{ parser_version: next }]);
+  });
+
+  it('rolls written by parser 1 (no vote_desc) are rewritten under the shipped parser from R2: vote_desc filled, the rule re-linked', async () => {
+    expect(PARSER_VERSION).toBe(2);
+    // Parser 1 as it was before migration 018: no description.
+    const s = await setup({ parserVersion: 1, parse: (bytes) => ({ ...parseHouseRoll(bytes), voteDesc: null }) });
+    const server = upstream();
+    expect(await fullRun(s, server)).toMatchObject({ status: 'succeeded' });
+    const descs = async () =>
+      (
+        await admin.query<{ roll: number; vote_desc: string | null; vote_type_code: string | null }>(
+          `SELECT roll_call_number AS roll, vote_desc, vote_type_code FROM voting.roll_calls
+            WHERE chamber = 'house' AND congress = $1 ORDER BY roll_call_number`,
+          [CONGRESS]
+        )
+      ).rows;
+    const ayeNo = REAL.indexOf(ayeNoText) + 1; // H RES 53, a special rule
+    expect((await descs()).every((r) => r.vote_desc === null)).toBe(true);
+    expect((await descs()).find((r) => r.roll === ayeNo)!.vote_type_code).toBe('passage'); // no description, no refinement
+    expect((await items(s)).every((i) => i.version === 'p1')).toBe(true);
+    const fetched = () => Array.from({ length: SESSION_ROLLS }, (_, i) => server.fullFetches(i + 1));
+    const before = fetched();
+
+    // The shipped parser on the same items and source: every roll re-armed forced from its archived bytes.
+    const { parserVersion: _p, parse: _parse, ...shippedCfg } = s.cfg;
+    const shippedRegistry = new Registry({ stepKind: s.registry.stepKind, assertKind: s.registry.assertKind });
+    shippedRegistry.defineGroup({ ...s.registry.group(s.cfg.group), phases: [
+      { name: 'votes', enqueue: houseEnqueue(shippedCfg) },
+      { name: 'link', step: async (c) => void (await linkVoteTypes(c)) },
+      { name: 'assert' },
+    ] });
+    registerHouse(shippedRegistry, shippedCfg);
+    expect(await fullRun({ ...s, cfg: shippedCfg, registry: shippedRegistry }, server)).toMatchObject({ status: 'succeeded' });
+    expect(fetched()).toEqual(before); // no upstream request
+    for (const i of await items(s)) expect(i).toMatchObject({ status: 'succeeded', version: 'p2', payload: { force: true } });
+    const { rows } = await admin.query('SELECT DISTINCT parser_version FROM ops.source_files WHERE source = $1', [s.cfg.source]);
     expect(rows).toEqual([{ parser_version: 2 }]);
+    for (const r of await descs()) {
+      const parsed = parseHouseRoll(new TextEncoder().encode(synthetic(fixtureOf(r.roll), r.roll)));
+      expect(r.vote_desc, `roll ${r.roll}`).toBe(parsed.voteDesc);
+      expect(r.vote_type_code, `roll ${r.roll}`).toBe(CODES.get(fixtureOf(r.roll)));
+    }
+    expect((await descs()).find((r) => r.roll === ayeNo)).toMatchObject({
+      vote_desc: expect.stringMatching(/^Providing for consideration of the bill \(H\.R\. 471\)/), vote_type_code: 'procedural',
+    });
   });
 
   it('a roll with an impossible time of day (24:30) dead-letters before the batch statement; the batch is written without it', async () => {
