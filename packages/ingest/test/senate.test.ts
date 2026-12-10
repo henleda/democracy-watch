@@ -638,6 +638,35 @@ describe.skipIf(!DB_TESTS)('Senate roll calls against Postgres', () => {
     expect(rowBefore.xmin).not.toBe((await rollRow(1))!.xmin);
   });
 
+  it('v2 of a vote without a party\'s members drops that party\'s totals row; the unchanged parties\' rows are untouched (xmin)', async () => {
+    const s = await setup();
+    const server = upstream();
+    expect(await fullRun(s, server)).toMatchObject({ status: 'succeeded' });
+    const totals = async () =>
+      (
+        await admin.query<{ party: string; yea: number; nay: number; xmin: string }>(
+          `SELECT t.party, t.yea, t.nay, t.xmin::text
+             FROM voting.roll_call_party_totals t JOIN voting.roll_calls r ON r.id = t.roll_call_id
+            WHERE r.chamber = 'senate' AND r.congress = $1 AND r.roll_call_number = 1 ORDER BY t.party`,
+          [CONGRESS]
+        )
+      ).rows;
+    const before = await totals();
+    expect(before.map((t) => [t.party, t.yea, t.nay])).toEqual([['D', 6, 33], ['I', 1, 1], ['R', 43, 1]]);
+
+    // v2: vote 1 without its two Independents (King, a Yea; Sanders, a Nay), and the count one yea and one nay fewer.
+    const v2 = synthetic(fixtureOf(1), 1)
+      .replace(/\s*<member>\s*<member_full>King \(I-ME\)[\s\S]*?<\/member>/, '')
+      .replace(/\s*<member>\s*<member_full>Sanders \(I-VT\)[\s\S]*?<\/member>/, '')
+      .replace('<yeas>50</yeas>', '<yeas>49</yeas>')
+      .replace('<nays>35</nays>', '<nays>34</nays>');
+    await reparse(s, server, 1, v2);
+    expect(await itemOf(s, 1)).toMatchObject({ status: 'succeeded' });
+    expect((await votesOf(1)).map((v) => v.party)).not.toContain('I');
+    // No I row is left behind, and the D and R rows, whose values didn't change, are the same row versions.
+    expect(await totals()).toEqual(before.filter((t) => t.party !== 'I'));
+  });
+
   it('a reparse that changes the question drops the old vote type until the link phase maps the new one', async () => {
     const s = await setup();
     const server = upstream();

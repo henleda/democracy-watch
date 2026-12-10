@@ -307,7 +307,13 @@ const partyTotalsSql = `
          count(*) FILTER (WHERE position IN ('Yea', 'Guilty')), count(*) FILTER (WHERE position IN ('Nay', 'Not Guilty')),
          count(*) FILTER (WHERE position = 'Present'), count(*) FILTER (WHERE position = 'Not Voting'),
          count(*) FILTER (WHERE position NOT IN ('Yea', 'Nay', 'Present', 'Not Voting', 'Guilty', 'Not Guilty'))
-    FROM voting.votes WHERE roll_call_id = $1 GROUP BY roll_call_id, party_at_vote`;
+    FROM voting.votes WHERE roll_call_id = $1 GROUP BY roll_call_id, party_at_vote
+  ON CONFLICT (roll_call_id, party) DO UPDATE
+    SET yea = EXCLUDED.yea, nay = EXCLUDED.nay, present = EXCLUDED.present, not_voting = EXCLUDED.not_voting,
+        other = EXCLUDED.other
+    WHERE (voting.roll_call_party_totals.yea, voting.roll_call_party_totals.nay, voting.roll_call_party_totals.present,
+           voting.roll_call_party_totals.not_voting, voting.roll_call_party_totals.other)
+          IS DISTINCT FROM (EXCLUDED.yea, EXCLUDED.nay, EXCLUDED.present, EXCLUDED.not_voting, EXCLUDED.other)`;
 
 interface SenateMembers {
   unknown: Set<string>;

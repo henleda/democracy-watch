@@ -250,6 +250,16 @@ describe.skipIf(!DB_TESTS)('resume, fencing and replay against Postgres', () => 
         [CONGRESS]
       )
     ).rows;
+  /** Every party-totals row of session 901/1 with its xmin (a rewrite of the same values is still a new row version). */
+  const partyTotalXmins = async () =>
+    (
+      await admin.query<{ roll: number; party: string; xmin: string }>(
+        `SELECT r.roll_call_number AS roll, t.party, t.xmin::text
+           FROM voting.roll_call_party_totals t JOIN voting.roll_calls r ON r.id = t.roll_call_id
+          WHERE r.chamber = 'house' AND r.congress = $1 AND r.session = 1 ORDER BY 1, 2`,
+        [CONGRESS]
+      )
+    ).rows;
   /** Party totals as the parser's rows give them (the expected value of voting.roll_call_party_totals). */
   function expectedTotals(roll: number, text: string) {
     const by = new Map<string, { roll: number; party: string; yea: number; nay: number; present: number; not_voting: number; other: number }>();
@@ -504,6 +514,8 @@ describe.skipIf(!DB_TESTS)('resume, fencing and replay against Postgres', () => 
     const rollsBefore = await rollCalls();
     const votesBefore = await voteRows();
     const totalsBefore = await partyTotals();
+    const totalXminsBefore = await partyTotalXmins();
+    expect(totalXminsBefore.length).toBe(totalsBefore.length);
     const requests = server.total();
 
     const output = await trigger({ op: 'reparse', kind: cfg.kind, source: cfg.source });
@@ -523,10 +535,11 @@ describe.skipIf(!DB_TESTS)('resume, fencing and replay against Postgres', () => 
       all.map((r) => ({ unmatched: 0, written: 0 }))
     );
 
-    // Zero rows changed: roll_calls' xmin and updated_at, every vote row's xmin; party totals hold the same values.
+    // Zero rows changed: roll_calls' xmin and updated_at, every vote row's xmin, every party-totals row's xmin.
     expect(await rollCalls()).toEqual(rollsBefore);
     expect(await voteRows()).toEqual(votesBefore);
     expect(await partyTotals()).toEqual(totalsBefore);
+    expect(await partyTotalXmins()).toEqual(totalXminsBefore);
   });
 
   it('all or nothing: a 432-row roll whose votes statement fails after the roll-call upsert leaves neither row behind', async () => {

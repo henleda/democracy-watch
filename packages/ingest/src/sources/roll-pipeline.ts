@@ -237,7 +237,11 @@ export interface RollChamber<Id, Doc extends RollDoc, Members> {
   upsertVotesSql: string;
   /** $1 roll_call_id, $2 the member ids the roll lists. */
   pruneVotesSql: string;
-  /** $1 roll_call_id. */
+  /**
+   * $1 roll_call_id: the roll's party totals from its stored vote rows, as an upsert that leaves a row whose counts
+   * didn't change untouched (IS DISTINCT FROM), so a replay rewrites nothing. pruneTotalsSql then drops the parties
+   * no stored row has any more.
+   */
   partyTotalsSql: string;
   /** The in-item assertion: the document's member elements, and how its message names them and its sum. */
   elements: (doc: Doc) => number;
@@ -247,6 +251,12 @@ export interface RollChamber<Id, Doc extends RollDoc, Members> {
 
 const parserVersionOf = (cfg: RollConfig<unknown>, chamber: { parserVersion: number }): number =>
   cfg.parserVersion ?? chamber.parserVersion;
+
+/** $1 roll_call_id: the party totals of parties none of the roll's stored vote rows has any more. */
+const pruneTotalsSql = `
+  DELETE FROM voting.roll_call_party_totals t
+   WHERE t.roll_call_id = $1
+     AND NOT EXISTS (SELECT 1 FROM voting.votes v WHERE v.roll_call_id = $1 AND v.party_at_vote = t.party)`;
 
 /** RETURNING gives nothing for an unchanged row, so the ids are read back by natural key (a batch can mix congresses). */
 const rollIdsSql = (chamber: string) => `
@@ -315,8 +325,8 @@ class RollPipeline<Id, Doc extends RollDoc, Members> {
         throw ch.dataError(l, problem ?? ch.unmatchedFallback(l, unmatched));
       }
       await c.query(ch.pruneVotesSql, [rollCallId, ids]);
-      await c.query('DELETE FROM voting.roll_call_party_totals WHERE roll_call_id = $1', [rollCallId]);
       await c.query(ch.partyTotalsSql, [rollCallId]);
+      await c.query(pruneTotalsSql, [rollCallId]);
       // The in-item assertion: stored rows = the document's member elements = its totals. Never a fixed number.
       const { rows: [{ n }] } = await c.query<{ n: number }>(
         'SELECT count(*)::int AS n FROM voting.votes WHERE roll_call_id = $1',

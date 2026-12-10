@@ -415,7 +415,13 @@ const partyTotalsSql = `
          count(*) FILTER (WHERE position = 'Yea'), count(*) FILTER (WHERE position = 'Nay'),
          count(*) FILTER (WHERE position = 'Present'), count(*) FILTER (WHERE position = 'Not Voting'),
          count(*) FILTER (WHERE position NOT IN ('Yea', 'Nay', 'Present', 'Not Voting'))
-    FROM voting.votes WHERE roll_call_id = $1 GROUP BY roll_call_id, party_at_vote`;
+    FROM voting.votes WHERE roll_call_id = $1 GROUP BY roll_call_id, party_at_vote
+  ON CONFLICT (roll_call_id, party) DO UPDATE
+    SET yea = EXCLUDED.yea, nay = EXCLUDED.nay, present = EXCLUDED.present, not_voting = EXCLUDED.not_voting,
+        other = EXCLUDED.other
+    WHERE (voting.roll_call_party_totals.yea, voting.roll_call_party_totals.nay, voting.roll_call_party_totals.present,
+           voting.roll_call_party_totals.not_voting, voting.roll_call_party_totals.other)
+          IS DISTINCT FROM (EXCLUDED.yea, EXCLUDED.nay, EXCLUDED.present, EXCLUDED.not_voting, EXCLUDED.other)`;
 
 /** The bioguides among these that aren't in members.members (one query, before BEGIN). */
 async function unknownMembers(c: Client, bioguides: string[]): Promise<Set<string>> {
