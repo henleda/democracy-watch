@@ -44,7 +44,8 @@ infrastructure this plan builds on, and `packages/edge-health` is the template f
 
 - **Congresses:** the 118th and 119th, and the 120th joins automatically on 2027-01-03. Going back further is a
   configuration change later (BILLSTATUS goes back to the 108th).
-- **Members:** everyone with a term ending on or after 2023-01-03, from `congress-legislators` (current +
+- **Members:** everyone with a term ending after 2023-01-03, the start of the earliest configured congress
+  (everyone who served in the 118th or later; Daniel, 2026-12-09), from `congress-legislators` (current +
   historical). It is also the ID crosswalk (bioguide, LIS, FEC, ICPSR). Members-elect of the 120th appear when
   that dataset commits them; votes that reference someone not yet loaded are deferred, never dropped.
 - **FEC:** cycles 2024 and 2026. Files `cn`, `cm`, `ccl`, `weball`, `webl`, `webk`, `pas2`, the independent
@@ -1097,8 +1098,9 @@ with two FEC ids, one House-to-Senate switcher; 10 historical members, 3 with te
 
 - **Kind** `legis.file`, bucket `unitedstates.github.io`, 4 items keyed by file name, version = ETag.
 - `legislators-historical.json` (13.5 MB) is scanned with a **streaming top-level array splitter** (tracks
-  depth and string/escape state; emits each element's text for `JSON.parse`). Keep only people with any term
-  ending on or after 2023-01-03. Test it on a fixture where an element contains `]`, `{` and escaped quotes in
+  depth and string/escape state; emits each element's text for `JSON.parse`). Keep only people with a term ending
+  strictly after the start of the earliest configured congress (2023-01-03 while the 118th is the first: everyone
+  who served in the 118th or later; Daniel, 2026-12-09). Test it on a fixture where an element contains `]`, `{` and escaped quotes in
   strings.
 - **Writes** (one transaction per file):
   - `members.members` upsert on `bioguide_id`: names, `fec_ids`, `lis_member_id`, `icpsr_id`, `wikidata_id`,
@@ -1108,13 +1110,16 @@ with two FEC ids, one House-to-Senate switcher; 10 historical members, 3 with te
   - `members.member_terms`: replace that member's terms (DELETE by member, then UNNEST INSERT) in the same
     transaction. Chamber `rep` → `house`, `sen` → `senate`.
   - Committees (code = `thomas_id`; subcommittees as `{parent}{sub thomas_id}` with `parent_committee_id`) and
-    current-congress memberships (`side`, `rank`, `title`), replaced per file.
-  - The `committee-membership-current.json` item defers (60 s) until the `legislators-current.json` and
-    `committees-current.json` items have succeeded at their current versions (`max_attempts` 20 for this kind,
-    since each defer counts an attempt). An unknown bioguide or committee code → defer, never a partial write.
+    current-congress memberships (`side`, `rank`, `title`), replaced per file. The memberships are filed under the
+    congress `legislators-current.json` reflects: the newest configured congress in which some current term has
+    started, from the body the run fetched (Daniel, 2026-12-09; not the calendar date).
+  - The `committee-membership-current.json` item defers (60 s) until the other three items have succeeded at
+    their current versions. These waits give their attempt back for 6 h after the run started, then count
+    (`max_attempts` 20 for this kind). An unknown bioguide or committee code → defer, never a partial write.
+    A body the database refuses (SQLSTATE class 22 or 23) dead-letters on its first attempt.
 - Members that drop out of both files are **never deleted** (votes reference them); they keep their last state.
-- **Manifest/assertions:** the bioguide key set of everyone kept (556 for the 119th today), committee and
-  subcommittee counts, assignment count.
+- **Manifest/assertions:** the bioguide key set of everyone kept by the rule above (640 on the 2026-12-09 files:
+  539 current + 101 historical), committee and subcommittee counts, assignment count.
 - **Unit tests** on the fixtures for every mapping above, and that a member with no `fec` id gets `{}`.
 - **Carried from Task 10 review:** `sessionScopeEmptyIsOk` (`assert.ts`) only treats scopes ending
   `/{congress}/{session}` as possibly empty. govinfo BILLSTATUS scopes such as `120/hr` must also be empty-OK until
@@ -2317,7 +2322,10 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     556: counted on the real files of 2026-12-09 (539 current), `>=` 2023-01-03 keeps 714 (175 historical),
     `>` 2023-01-03 keeps 640 (101; everyone who served in the 118th), and only "a term ending after 2025-01-03"
     (119th service) keeps 556 (17), the plan's figure. The rule and the number disagree; Daniel chooses among the
-    three (corrected in the review fix pass below; an earlier version of this entry offered `>` as the fix). (3) An unknown bioguide or code
+    three (corrected in the review fix pass below; an earlier version of this entry offered `>` as the fix).
+    **Decided by Daniel on 2026-12-09: `>`**, everyone who served in the 118th Congress or later, 640 people on the
+    2026-12-09 files (539 current + 101 historical), with the cutoff taken from the earliest configured congress;
+    implemented in the third fix pass below. (3) An unknown bioguide or code
     defers 6 h (Architecture's default), not 60 s: the dependencies have succeeded by then, so only a later
     `legislators-current.json` can fix it. (4) Committees are upserted and never deleted (a delete would cascade
     the history of earlier congresses' assignments); assignments are replaced per congress by upsert plus prune
@@ -2418,3 +2426,125 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
       - hold them back until `legislators-current.json` shows 120th-Congress terms.
 
       The keep-rule question (714 / 640 / 556) is still open.
+
+      (Both decided on 2026-12-09: see Daniel's decisions and the third fix pass below.)
+  - **Daniel's decisions and third fix pass (2026-12-10, about 03:40–04:06 UTC; 2026-12-09 evening local).**
+    Commits bfd3efa (03:47:58 UTC, the parse split), ecc977a (03:48:51, the ledger), e665e4f (04:01:21, the rules,
+    waits and refusals), a587b99 (04:02:53, the count-mismatch test) and this entry. Nothing pushed or deployed, no
+    cloud resource touched. Verified on a scratch database (`dw_t11_fix3`, set up as CI does: `dw_admin` owner with
+    CREATEROLE CREATEDB, extensions, migrations as `dw_admin`, seed, app-role with the CI `dw_app` password), dropped
+    afterwards with the `dw_admin`/`dw_app` roles (absent before); `democracy_watch` not used.
+    - **Decided by Daniel on 2026-12-09:**
+      - **A. Members kept:** a historical member is kept iff a term of theirs ends strictly **after** the start of
+        the earliest configured congress: 2023-01-03 for the 118th, so everyone who served in the 118th or later.
+        640 people on the 2026-12-09 files (539 current + 101 historical).
+      - **B. Committee-membership rollover:** the membership bytes are filed under the congress
+        `legislators-current.json` reflects: the newest configured congress in which some current term has started.
+    - **A, as built.** `historicalCutoff(congresses)` = `congressStart(min)` (new in `calendar.ts`:
+      `{houseYear(c, 1)}-01-03`), taken from the run's pinned congresses, so it follows the configured range. The
+      `KEEP_TERMS_ENDING_FROM` literal is gone. The historical item carries the cutoff in its payload
+      (`keepTermsEndingAfter`) and its version (`p1/kept-after-2023-01-03:{ETag}`).
+      - When the cutoff changes, the item is re-armed **forced**: the same bytes then keep different people, and
+        skip rule 2 can't see that.
+      - A force that hasn't run yet is carried into the next re-arm. Without that, a forced item re-armed again
+        by a new ETag on the same bytes would skip. This also closes the same gap for an `IngestAdmin reparse`
+        overtaken by a new version.
+    - **B, as built.** `rosterCongress(current rows, congresses)` runs on the current body the run fetched. The
+      membership item's version names its congress (`p1/congress-119:{ETag}`), so identical bytes are filed again
+      when the current file moves to the next congress.
+      - This replaces both the newest-pinned-congress choice and the second pass's per-body pinning; the pinning
+        conflicted with B.
+      - `congressWritten` is **kept**, because it still serves a purpose. `ops.source_files` records the bytes last
+        applied, not their congress. Unchanged bytes are armed for a new congress in two cases: the current file
+        moves on, or a body comes back after a newer one died. In both the bytes look unchanged but the armed
+        congress has no rows yet, so skipping would leave the manifest unmet. The mutation "no `congressWritten`"
+        fails the rollover test and the died-then-back test.
+      - `ops.source_files.upstream_version` is still the bare ETag.
+      - **Residual cases (upstream updates both files together in practice):**
+        - Early roster. A 120th roster published while the current file still shows only 119th terms is filed
+          under the 119th, and replaces the 119th's assignments (they are pruned per congress). When the current
+          file then shows 120th terms, the same bytes are filed under the 120th as well, but the 119th keeps that
+          roster: nothing rewrites an earlier congress from a later file.
+        - Early terms. If the current file shows 120th terms before the membership file changes, the 119th
+          rosters are filed under the 120th until it does.
+    - **Minor 1, waits.** The ledger's `defer` takes `{ refundAttempt: true }`, which sets attempts back to their
+      pre-claim value and never dead-letters; the default is unchanged (shared tests +2).
+      - The membership file refunds its dependency waits while its arming run (`item.run_id`) started less than
+        `DEPENDENCY_WAIT_BUDGET_SECONDS` (6 h) ago.
+      - After that, waits count again, with `(the 6 h wait budget is spent: waits now count)` appended to the
+        reason. `LEGIS_MAX_ATTEMPTS` stays 20, so an outage longer than about 6 h 20 min still dead-letters the
+        file and fails the run.
+      - An item with no run row counts at once. An admin reparse re-arms items long after their run started, so
+        its waits count from the start (about 20 minutes); it re-arms all four files together, so that is enough.
+    - **Minor 2, refusals.** SQLSTATE classes 22 and 23 from the write transaction, and post-write count mismatches,
+      now dead-letter the item on attempt 1 as `LegisDataError`. Before, they were retried.
+      - The message names the table being written, the SQLSTATE, the constraint, the server's message and detail,
+        and the bioguide where it can be traced. A bioguide is traced when it appears in the failing row, when the
+        row's member id appears (ids are read inside the transaction before the terms insert), or when a missing
+        `state_code` key is given.
+      - Examples from the tests (bioguides synthetic):
+        - `LegisDataError: legislators-current.json: writing members.members: SQLSTATE 23503, constraint
+          members_state_code_fkey: … (Key (state_code)=(ZZ) is not present in table "states".); bioguide Z900011`;
+        - `… writing members.member_terms: SQLSTATE 23514, constraint member_terms_district_check: …; bioguide …`;
+        - `… SQLSTATE 23505, constraint member_terms_member_id_chamber_start_date_key: …; bioguide …`;
+        - `… writing members.members: SQLSTATE 22001: value too long for type character varying(50)`;
+        - `… committee-membership-current.json: congress 901 has 50 assignments, the file 51`.
+      - The committee and assignment writes are wrapped the same way but name no bioguide.
+      - The message goes to `last_error` only; logs carry the class.
+    - **Minor 3, the split.** `mapPerson`, `parseLegislators`, `parseCommittees`, `parseMemberships` and their types
+      moved to `src/sources/legislators-parse.ts`, which now also holds `historicalCutoff` and `rosterCongress`. A
+      script checked that every line removed from `legislators.ts` appears verbatim in the new file; only `listed`
+      gained `export`. The tests passed unchanged apart from their imports.
+    - **Fixtures.** The historical fixture gains Ben Sasse (S001197, left 2023-01-08) and Kyrsten Sinema (S001191,
+      left 2025-01-03, with `party_affiliations`). Both are taken from the real file of 2026-12-09 and re-serialised
+      as upstream does (`json.dumps(indent=2, ensure_ascii=True)`, which reproduces the real file byte for byte).
+      - That makes 12 people, 4 of them kept. Shelby (2023-01-03 exactly) and D000482 are the dropped boundary
+        cases.
+      - The fixture crosses both boundaries. Sasse is kept under the 118th cutoff and dropped under a 119th one;
+        Sinema is dropped under the 119th cutoff because her term ends exactly on it.
+      - The DB `party_affiliations` check moved from Shelby to Sinema.
+      - The DB tests shift every date in the two legislators files by 1,564 years (2 per congress). That mechanical
+        rewrite lets the synthetic congresses 900–902 stand for the 118th–120th.
+    - **Red first.**
+      - Calendar and parse: `congressStart is not a function`, `historicalCutoff is not a function`.
+      - Ledger: the unit SQL tests and the real-Postgres refund test (`expected 2 to be 1`).
+      - Then the enqueue was built with the old rules switched in, and the new DB tests failed for their own
+        reasons. Rollover step (2): changed 119th bytes went to 902 (`congress: 902`, `p1/congress-902:…`). Cutoff
+        extension: run `failed` in `assert`.
+      - With force on but carry-forward off, the interrupted-force run still failed in `assert`.
+      - The three wait tests: `attempts` 1, not 0.
+      - The four refusal tests: `status` `pending`, not `dead`.
+      - The count-mismatch test, run against a mutation that threw a plain `Error`: `pending`,
+        `Error: congress 901 has 50 …`.
+    - **Mutations** (scripted, each restored after its run). Ten were caught:
+      - keeping with `>=`;
+      - the cutoff from the newest congress;
+      - roster by any congress;
+      - waits never refunded;
+      - waits always refunded;
+      - refusals not classified;
+      - no culprits;
+      - no `congressWritten`;
+      - membership or historical version without its qualifier (two mutations).
+
+      "Count mismatch thrown as a plain `Error`" survived, so the `Client`-proxy test (a587b99) was added; it fails
+      against that mutation. A mismatch in the terms count is not separately tested; it takes the same path.
+    - **Real files, end to end.** The real files of 2026-12-09 (fetched once with the project UA; ETags
+      `"6b107050-…"`) went through planner, lane and finalizer in the scratch DB, with congresses [118, 119]. This
+      used a temporary, uncommitted test; its rows were deleted.
+      - The run succeeded.
+      - **640 members kept (539 active, 101 historical)**, 3,329 terms, 49 committees, 181 subcommittees.
+      - 3,915 assignments filed under the 119th; payload `congress: 119`; historical `kept-after-2023-01-03`.
+      - All four assertions passed (640, 49, 181, 3,915). 4 members have `fec_ids = '{}'`.
+      - A second run with [118, 119, 120] (as on 2027-01-03, with no 120th terms published) also succeeded. All
+        four conditional GETs got 304. Nothing was re-armed and the roster stayed on the 119th.
+    - **Tests:** `legislators` 27 (was 19), `calendar` +1; ingest 158 (was 149), offline 96 run and 62 skipped;
+      shared 172 (was 170).
+      - **Whole repo** with `CI=true` (install `--frozen-lockfile`, build, `pnpm -r exec tsc --noEmit`,
+        `pnpm exec turbo run test --force`, superuser `DATABASE_URL`, `dw_app` Hyperdrive string): exit 0, 17/17
+        tasks, 0 cached.
+      - `wrangler types --check` and `--strict-vars=false --check`: up to date.
+      - No test rows were left before the drop (members, committees, assignments, work items, runs, source files,
+        fetch log, raw objects, `it.%` lanes: all 0).
+    - **Not changed:** Ground truth's "119th members 556 (539 current + 17 departed)" is a count of the 119th, not
+      the kept set, so it stays.
