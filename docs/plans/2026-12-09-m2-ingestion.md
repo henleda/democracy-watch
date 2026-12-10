@@ -2804,3 +2804,107 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     rewrites every roll as `p2` with no upstream request, `vote_desc` filled and H RES 53 re-linked `procedural`
     (red with `PARSER_VERSION` 1). Integration tests use `p${PARSER_VERSION}`; ingest 222 (+1). Whole repo with
     `CI=true` on a fresh CI-style scratch database: exit 0, 17/17 tasks, 0 cached.
+- **2026-12-10 (about 05:15–06:15 UTC): Task 13 done locally, not pushed.** Commit 993f5ec (`parse/senate-lis.ts`,
+  `sources/senate.ts`, the production wiring, the map addition, fixtures, tests) and this entry. Nothing deployed,
+  no cloud resource touched, no migration needed. Verified on a scratch database (`dw_t13_senate`, set up as CI does:
+  `dw_admin` owner with CREATEROLE CREATEDB, extensions, migrations 001–018 as `dw_admin` (a second run all skips),
+  seed, app-role with the CI `dw_app` password), dropped afterwards with the `dw_admin`/`dw_app` roles (absent
+  before); `democracy_watch` not used. No test reached the network (upstream injected through `deps.fetch`).
+  - **What runs.** The congress group's votes phase enqueue runs the House enqueue, then the Senate's: per pinned
+    congress and planned session it reads `vote_menu_{c}_{s}.xml` through `fetchIndex` (bucket `senate.gov`,
+    conditional GET with the stored ETag and Last-Modified; a 304 reads the stored body back from R2; source
+    `senate.lis.menu`), arms one `vote.senate` item per listed vote (`p1`, max attempts 10) and records the manifest
+    `senate.lis.votes` `senate/{c}/{s}` with the menu's sha256. A menu 301 is "zero so far" while `emptyIsOk` allows
+    (warning `senate_menu_zero_so_far`, empty manifest) and a RunFailure after; a menu that can't be parsed (a
+    duplicate vote number, an unreadable date) or lists another session is a RunFailure. Items (batch 10, lease
+    720 s, bucket `senate.gov`) follow the House's shape: fetch with `checks.senate` (so `redirect: 'manual'`; a 301
+    for a listed vote is `SenateVoteMissingError`, transient), 2 MB cap (`ResponseTooLargeError` final), archive,
+    skip rule 2, parse outside any transaction, XML congress/session/number must match the key (else dead), the batch
+    fetch deadline from `deps.fetchDeadline`, a pre-check by `lis_member_id`, then one transaction per batch: the
+    roll_calls UNNEST upsert with IS DISTINCT FROM (a savepoint per vote after a class 22/23 refusal), ids read back by
+    natural key, one votes statement per vote joined on `members.members.lis_member_id`, prune, party totals,
+    the in-item assertion (stored rows = `<member>` elements = `<count>` sum; never 100), `ops.source_files` (with
+    the ETag as `upstream_version`), fenced `succeedMany`. The assert phase checks `senate.lis.votes` and
+    `senate.lis.unmapped_vote_types`; the rebuild index lists source `senate.lis`. Members map by
+    `members.members.lis_member_id`, which Task 11 writes from congress-legislators `id.lis`.
+  - **Every Senate vote of the 118th and 119th, offline (as T12-9).** Downloaded once into the scratchpad (not
+    committed) with the project UA at no more than 1 request/s and `redirect` not followed: the four menus and 352,
+    339, 659 and 300 votes (1,650 files, 2026-12-10 05:30–06:02 UTC), plus 117/1 vote 59 for the impeachment fixture.
+    A script ran the real parser and every in-item check over them against the four menus and the 2026-12-09
+    legislators files (Daniel's keep rule, a term ending after 2023-01-03). **0 of 1,650 would dead-letter**: every
+    file parses, matches its URL, carries the menu's date (so `congress_year` dates every menu entry correctly), and
+    has rows = `<member>` elements = `<count>` sum (164,984 rows; 14 votes with 99 members and one with 98); the
+    menus are gap-free 1..N; every `lis_member_id` is held by exactly one kept member; all 22 distinct `<question>`
+    values are in the map; every vote has a time. Positions: Yea 90,072, Nay 68,493, Not Voting 6,401, Present 18.
+    `document_ref` types: pn 928, hr 268, s 157, sjres 122, sconres 48, hjres 47, sres 27, hconres 26, treatydoc 2,
+    none 25. Majority requirement: 1/2 1,382 (cloture on a nomination included), 3/5 262, 2/3 6. The 15 votes a Vice
+    President broke carry `<tie_breaker>` and count only the members, so the assertion holds.
+    - **Parser fix from the real data:** the first pass refused 56 of 118/1's votes: an amendment vote names
+      `<document_type>S.Amdt.</document_type>` with an empty number (245 votes in all). Its `document_ref` is now the
+      measure the amendment amends, `<amendment_to_document_number>` (`H.R. 4366` → `118/hr/4366`), as the House's
+      legis-num names the bill on an amendment vote. An S.Amdt. naming no amended measure is still a parse error.
+    - **senate.gov answered 27 of the 1,677 bulk requests 403** (`Server: AkamaiGHost`, a 467–469-byte "Access
+      Denied" HTML page with an edgesuite reference), all for 119/1 votes 86–99, first in a burst and then on retries
+      minutes apart; each was 200 on a later try (votes 86 and 90 after about five). Task 1 saw no 403 from
+      Cloudflare egress. Production already treats it as transient: `fetchSource` throws `HttpError` (403 isn't in
+      its retry set), the item `fail()`s and is retried with backoff within its 10 attempts; on a menu the enqueue
+      throws a plain error and the finalizer retries it. Worth watching in Task 15 (`fetch_log` status 403).
+    - Today's live `vote_menu_119_2.xml` lists 300 votes; the committed fixture (captured 2026-12-09) keeps 299.
+  - **Fixtures** (under `test/fixtures/www.senate.gov/legislative/LIS/`, downloaded with the project UA, unmodified):
+    the existing menu `vote_menu_119_2.xml` (its votes 124, 125, 221 and 225 are `<en_bloc>` entries with nested
+    `<matter>` questions) and votes 119/2 1 (nomination, PN12-1), 119/2 297 (cloture on a nomination, 1/2), 119/2 225
+    (the en-bloc confirmation, 87 KB), 118/1 244 (99 members), 118/1 283 (an amendment, S.Amdt. to H.R. 4366, 3/5),
+    118/1 30 (a tie the Vice President broke) and **117/1 59** (the February 2021 trial, `Guilty or Not Guilty`,
+    57 Guilty / 43 Not Guilty, 2/3; none exists in the 118th or 119th, so the 117th's, not a synthetic one). The DB
+    tests rewrite them mechanically to congress 901 session 1 (year 3589), votes 1–12 and `lis_member_id`s `Z9{id}`
+    (members `Z96nnnn`), and the menu to 901/1 with only its entries 1..12 kept (its January 2026 dates become
+    3589-01-05 to 01-14).
+  - **Tests:** ingest 252 (was 222): `senate-lis` 15 (parser and menu: each fixture's mapping, Guilty/Not Guilty,
+    99 members, the amended measure, the tie, the en-bloc entry, the 301 body, 16 refusals, a one-entry menu and a
+    one-member vote, the 12-hour clock), `senate` 15 (4 offline: URLs, checks, the menu 301 inside and after the
+    window, a wrong or unreadable menu; 11 against Postgres: the full run in batches of 10 and 2 with each fixture's
+    stored fields and vote type, the 99-member vote passing with 99 rows and party totals counting Guilty as yea; a
+    304 on the menu still yielding 12 keys while a vote deleted from the database fails the run naming it; a 301 for
+    a listed vote retried and never stored, a vote holding another vote dead, a 3 MB vote dead after one fetch; an
+    unknown `lis_member_id` dead at once and recovered by the nightly re-check once loaded; an `lis_member_id` two
+    members hold; the in-item assertion; v2 with a member removed and a forced positions-only reparse (`xmin`); a
+    question change dropping the code until the link; nightly, Sunday and parser-bump re-checks; the savepoint
+    isolation; the fetch deadline), `registry` (production wiring: `vote.senate`, its checks, source `senate.lis`).
+    - **Red first:** the registry tests failed against the parent's `registry.ts` (3 failed) and passed with the
+      wiring; the impeachment test failed until the map gained `Guilty or Not Guilty`; the U+0000 case first used
+      `&#0;`, which fast-xml-parser leaves undecoded, and now uses a raw NUL as the House test does. The parser and
+      source tests were written alongside the code, so they were proven by **30 scripted mutations**, each restored
+      after its run and each caught: Guilty/Not Guilty unmapped; an empty count not 0; S.Amdt. not resolved; 12 AM
+      as 12; duplicate member or menu vote allowed; the menu year not `congress_year`; the conviction mapping
+      removed; the document congress ignored; `isArray` off (one-entry menu); votes joined by bioguide; a 301 dead;
+      no prune; no ambiguity check; no in-item assertion; no menu-date recency; no Sunday re-check; Guilty not yea
+      in party totals; a 304 read as no menu; no savepoint isolation; no fetch deadline; no URL/XML match; no
+      empty-is-OK window; the code kept on a question change; no upstream version; majority not written; unknown
+      `lis_member_id`s not pre-checked; forced items fetching; skip rule 2 off; a menu of another session accepted.
+    - **Whole repo** with `CI=true` (install `--frozen-lockfile`, build, `pnpm -r exec tsc --noEmit`,
+      `pnpm exec turbo run test --force`, superuser `DATABASE_URL`, `dw_app` Hyperdrive string): exit 0, 17/17
+      tasks, 0 cached; shared 172. `wrangler types --check` and `--strict-vars=false --check`: up to date. No test rows
+      left before the drop (Z9 members, congress 900+ roll calls, `it.%` items, runs, source files, lanes, fetch log,
+      raw objects, map rows: all 0).
+  - **Deviations and interpretations:**
+    - **Amendment votes' `document_ref`** is the amended measure (above), not `<document>`, which names only
+      `S.Amdt.`. `amendment_ref` stays unwritten, as for the House.
+    - **An `lis_member_id` two members hold** dead-letters the vote naming it (`lis_member_ids held by more than one
+      member …`), like an unknown one: `members.members.lis_member_id` has no unique constraint, and a join would
+      write two rows for one senator. Not in the plan; no real case today.
+    - **Recency comes from the menu's dates**, which cover never-written and dead votes, so a dead vote records no
+      `result.vote_date` as the House's does. Otherwise the House's policy: `p{N}/recheck-{date}` for votes dated
+      within 14 days, the whole session on Sundays in its year, a forced re-arm from R2 on a `PARSER_VERSION` bump.
+    - **Party totals** count Guilty as yea and Not Guilty as nay (the XML's `<count>` does the same); the House's
+      totals statement is unchanged. Positions other than the six known (none in the real data) are `Other`, kept in
+      `position_raw`.
+    - **Not written:** `vote_type` and `vote_desc` (the Senate has no equivalents in use); `vote_result` is
+      `<vote_result>` (at most 42 characters seen; over 50 is a parse error).
+    - **Map:** `Guilty or Not Guilty` → `conviction` added (the 117th fixture; no 118th–119th vote file asks it). The
+      vote files' `<question>` never carries the menus' parenthetical forms (`On the Motion (Motion to Close the
+      Doors)` is `On the Motion` in the file), so those 12 map entries are unused but harmless. Task 12's note that
+      "each Senate menu question equals its vote file's `<question>`" holds only without those parentheticals.
+    - `runCongresses` and `dataRefusal` are now exported from `sources/house.ts` and shared, as are `rollVersion`,
+      `RECHECK_DAYS`, `ROLL_FETCH_MIN_MS` and `FETCH_DEADLINE_PASSED`.
+    - Not tested here: that the production votes enqueue calls the Senate enqueue after the House's (it needs a
+      Congress.gov key and a Clerk; Task 15's live run shows it) and that the handler calls `faultPoint` (Task 14).
