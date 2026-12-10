@@ -153,11 +153,29 @@ describe('congress-legislators mapping (the fixtures: real files, trimmed)', () 
     sworn[0].terms.push({ ...sworn[0].terms.at(-1), start: '2027-01-03', end: '2033-01-03' });
     const sworn120 = parseLegislators(bytes(JSON.stringify(sworn, null, 2)), LEGIS_FILES.current);
     expect(rosterCongress(sworn120, [118, 119, 120])).toBe(120);
-    // ... but not before the 120th is configured (members-elect listed early): still the 119th.
-    expect(rosterCongress(sworn120, [118, 119])).toBe(119);
+    // ... but not before the 120th is configured (members-elect listed early): refused, not the 119th (next test).
+    expect(() => rosterCongress(sworn120, [118, 119])).toThrow(/unconfigured congress 120/);
     // (4) The membership bytes play no part: an early 120th roster while this file shows 119th terms is the 119th's.
     // A file with no term in any configured congress can't be filed anywhere.
     expect(() => rosterCongress(current, [901])).toThrow(/no term that started in a configured congress \(901\)/);
+  });
+
+  it('the roster congress: a file already showing a congress past the configured ones is refused, never filed under the newest', () => {
+    // The file shows 120th terms (one senator's term starting 2027-01-03, the start of 119 + 1), but only the 118th
+    // and the 119th are configured: the file is ahead of the configuration, and its rosters are not the 119th's.
+    const sworn = JSON.parse(currentText) as { terms: Record<string, unknown>[] }[];
+    sworn[0].terms.push({ ...sworn[0].terms.at(-1), start: '2027-01-03', end: '2033-01-03' });
+    const sworn120 = parseLegislators(bytes(JSON.stringify(sworn, null, 2)), LEGIS_FILES.current);
+    expect(() => rosterCongress(sworn120, [118, 119])).toThrow(LegisParseError);
+    expect(() => rosterCongress(sworn120, [118, 119])).toThrow(/file reflects an unconfigured congress 120/);
+    // A term starting later in the 120th (a special election in 2028) is just as far ahead.
+    sworn[0].terms.at(-1)!.start = '2028-06-01';
+    const late = parseLegislators(bytes(JSON.stringify(sworn, null, 2)), LEGIS_FILES.current);
+    expect(() => rosterCongress(late, [118, 119])).toThrow(/unconfigured congress 120/);
+    // One day before the 120th starts is still the 119th.
+    sworn[0].terms.at(-1)!.start = '2027-01-02';
+    const eve = parseLegislators(bytes(JSON.stringify(sworn, null, 2)), LEGIS_FILES.current);
+    expect(rosterCongress(eve, [118, 119])).toBe(119);
   });
 
   it('committees: code = thomas_id; subcommittees {parent}{sub thomas_id} under their parent', () => {
@@ -827,6 +845,110 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     expect(await item(s, LEGIS_FILES.membership)).toMatchObject({
       status: 'succeeded', payload: { congress: CONGRESS + 1 }, result: { congress: CONGRESS + 1, assignments: 51 },
     });
+  });
+
+  /**
+   * The membership body with one assignment moved to a committee its member isn't on (mechanically), so it lists a
+   * key the original body doesn't: a stale roster is then missing a manifest key, not just off by a count.
+   */
+  const movedAssignment = (body: string) => {
+    const m = JSON.parse(body) as Record<string, { bioguide: string; rank: number }[]>;
+    for (const to of Object.keys(m)) {
+      for (const from of Object.keys(m)) {
+        if (from === to) continue;
+        const entry = m[from].find((e) => !m[to].some((t) => t.bioguide === e.bioguide));
+        if (!entry) continue;
+        m[from] = m[from].filter((e) => e !== entry);
+        m[to].push({ ...entry, rank: m[to].length + 1 });
+        return { body: JSON.stringify(m, null, 2), key: `${to}/${entry.bioguide}` };
+      }
+    }
+    throw new Error('movedAssignment: no assignment to move');
+  };
+
+  it('the roster congress moving back: the membership file is rewritten to the older congress, never skipped as unchanged', async () => {
+    // After January 3 (900–902 configured). A on 901; legislators-current.json shows 902's terms and B is written to
+    // 902; then it shows only 901's terms again (upstream reverted). B is now 901's: 901 must hold B, not keep A.
+    const s = await setup(() => [CONGRESS - 1, CONGRESS, CONGRESS + 1]);
+    const served = servedV1();
+    const original = served[LEGIS_FILES.current].body;
+    await track(served);
+    const assignmentKeys = async (congress: number) =>
+      (await admin.query<{ k: string }>(
+        `SELECT c.code || '/' || m.bioguide_id AS k FROM members.committee_memberships cm
+           JOIN members.committees c ON c.id = cm.committee_id JOIN members.members m ON m.id = cm.member_id
+          WHERE cm.congress = $1 ORDER BY 1`,
+        [congress]
+      )).rows.map((r) => r.k);
+    expect((await fullRun(s, upstream(served).fetch)).status).toBe('succeeded'); // A on 901
+    const a901 = await assignmentKeys(CONGRESS);
+    expect(a901).toHaveLength(51);
+
+    const b = movedAssignment(files[LEGIS_FILES.membership]);
+    served[LEGIS_FILES.current] = { body: sworn902(original), etag: 'W/"v2-current"' };
+    served[LEGIS_FILES.membership] = { body: b.body, etag: 'W/"v2-membership"' };
+    await track(served);
+    expect((await fullRun(s, upstream(served).fetch)).status).toBe('succeeded'); // B on 902
+    expect(await assignmentKeys(CONGRESS + 1)).toContain(b.key);
+
+    served[LEGIS_FILES.current] = { body: original, etag: 'W/"v3-current"' }; // back to 901's terms; B unchanged (304)
+    await track(served);
+    const third = await fullRun(s, upstream(served).fetch);
+    expect(third).toMatchObject({ status: 'succeeded', phase: 'done' });
+    expect(await item(s, LEGIS_FILES.membership)).toMatchObject({
+      run_id: third.run_id, version: versionOf(LEGIS_FILES.membership, 'W/"v2-membership"', { congress: CONGRESS }),
+      result: { congress: CONGRESS, assignments: 51 },
+    });
+    const b901 = await assignmentKeys(CONGRESS);
+    expect(b901).toContain(b.key);
+    expect(b901).toEqual(await assignmentKeys(CONGRESS + 1));
+  });
+
+  it('a dead dependency dead-letters the membership file at once, naming it; a new version of it re-arms both', async () => {
+    const s = await setup();
+    const served = servedV1();
+    await track(served);
+    const [planned] = await plan(s, upstream(served).fetch);
+    // legislators-current.json died (here: marked dead); the other two are still to run.
+    await admin.query(`UPDATE ops.work_items SET status = 'dead' WHERE kind = $1 AND natural_key = $2`, [s.cfg.kind, LEGIS_FILES.current]);
+    await admin.query(
+      `UPDATE ops.work_items SET run_after = NOW() + interval '1 hour' WHERE kind = $1 AND natural_key <> $2`,
+      [s.cfg.kind, LEGIS_FILES.membership]
+    );
+    expect(await tick(s)).toMatchObject({ items: 1 });
+    const membership = await item(s, LEGIS_FILES.membership);
+    expect(membership).toMatchObject({ status: 'dead', attempts: 1 });
+    expect(membership.last_error).toBe(
+      'LegisDependencyError: committee-membership-current.json: a dependency is dead: legislators-current.json ' +
+        '(re-armed with it: a new version or a redrive)'
+    );
+    expect(await assignmentCount()).toBe(0);
+
+    // The run fails. Upstream publishes a new legislators-current.json: the next run re-arms it, and the membership
+    // file with it (its own version is unchanged), so both are written.
+    await failRun(admin, planned.runId, 'test: dead items');
+    await admin.query('UPDATE ops.work_items SET run_after = NOW() WHERE kind = $1', [s.cfg.kind]); // no longer held
+    served[LEGIS_FILES.current] = { body: served[LEGIS_FILES.current].body, etag: 'W/"v2-current"' };
+    const next = await fullRun(s, upstream(served).fetch);
+    expect(next).toMatchObject({ status: 'succeeded', phase: 'done' });
+    expect(await item(s, LEGIS_FILES.membership)).toMatchObject({ status: 'succeeded', run_id: next.run_id, attempts: 1 });
+    expect(await assignmentCount()).toBe(51);
+  });
+
+  it('dependency waits count once the run that armed the item is no longer running, however recent it is', async () => {
+    const s = await setup();
+    const served = servedV1();
+    await track(served);
+    const [planned] = await plan(s, upstream(served).fetch);
+    await admin.query(
+      `UPDATE ops.work_items SET run_after = NOW() + interval '1 day' WHERE kind = $1 AND natural_key <> $2`,
+      [s.cfg.kind, LEGIS_FILES.membership]
+    );
+    await failRun(admin, planned.runId, 'test: the run was failed');
+    expect(await tick(s)).toMatchObject({ items: 1 });
+    const counted = await item(s, LEGIS_FILES.membership);
+    expect(counted).toMatchObject({ status: 'pending', attempts: 1 });
+    expect(counted.last_error).toMatch(/^waiting for .* to succeed \(the run that armed it is no longer running: waits now count\)$/);
   });
 
   it('the historical cutoff follows the configured congresses: extending them back re-arms the file and writes the people it now keeps', async () => {

@@ -313,6 +313,24 @@ function mustForce(file: LegisFile, armed: Armed | null, payload: LegisPayload):
 }
 
 /**
+ * A membership item that dead-lettered only because a dependency was dead goes back to pending (fresh attempts, this
+ * run) once none of its dependencies is dead: a new version re-armed it above, or it was redriven. Its own version
+ * didn't change, so upsertWork alone would leave it dead and fail every run until the membership bytes change.
+ */
+async function rearmAfterDeadDependency(c: Client, cfg: LegisConfig, runId: string): Promise<void> {
+  await c.query(
+    `UPDATE ops.work_items m
+        SET status = 'pending', attempts = 0, run_after = NOW(), last_error = NULL, run_id = $3, updated_at = NOW()
+      WHERE m.kind = $1 AND m.natural_key = $2 AND m.status = 'dead'
+        AND m.last_error LIKE '%' || $4 || '%'
+        AND NOT EXISTS (SELECT 1 FROM ops.work_items d
+                         WHERE d.kind = $1 AND d.natural_key = ANY($5::text[]) AND d.status = 'dead')`,
+    [cfg.kind, LEGIS_FILES.membership, runId, DEAD_DEPENDENCY,
+      [LEGIS_FILES.current, LEGIS_FILES.committees, LEGIS_FILES.historical]]
+  );
+}
+
+/**
  * The members phase's enqueue: fetch the four files, check them together (every body maps; no bioguide in both
  * legislators files), arm one item per file, then record the run's manifests from the bodies the items are armed
  * with. Each item's payload is its body's sha256, plus the historical cutoff (the start of the run's earliest
@@ -341,6 +359,7 @@ export function legisEnqueue(cfg: LegisConfig): NonNullable<PhaseDef['enqueue']>
       return { naturalKey: file, version, payload: { ...payload } }; // a plain record for upsertWork
     });
     await ctx.upsertWork(cfg.kind, items, { maxAttempts: LEGIS_MAX_ATTEMPTS });
+    await rearmAfterDeadDependency(c, cfg, run.run_id);
 
     const { rows } = await c.query<{ natural_key: LegisFile; payload: LegisPayload }>(
       'SELECT natural_key, payload FROM ops.work_items WHERE kind = $1 AND natural_key = ANY($2::text[])',
@@ -387,6 +406,20 @@ export class LegisDataError extends Error {
     this.name = 'LegisDataError';
   }
 }
+
+/**
+ * A file the membership file depends on is dead: waiting on it is pointless, so the membership file dead-letters at
+ * once, naming it. The members enqueue re-arms it once none of its dependencies is dead (rearmAfterDeadDependency).
+ */
+export class LegisDependencyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LegisDependencyError';
+  }
+}
+
+/** The text a dead-dependency dead-letter carries in last_error, which the enqueue looks for. */
+const DEAD_DEPENDENCY = 'a dependency is dead:';
 
 /** The fields pg gives a server error. */
 interface PgServerError {
@@ -580,17 +613,23 @@ async function writeMemberships(c: Client, deps: Deps, rows: MembershipRow[], co
 }
 
 /**
- * The files the membership file waits for, among those that haven't succeeded at their current version. The
- * historical file too: at the rollover, members who just left move there while the membership file still lists them.
+ * The files the membership file depends on that haven't succeeded at their current version: `dead` ones (they will
+ * not succeed without a new version or a redrive, so waiting on them is pointless) and the rest (`waiting`: pending,
+ * claimed or not armed yet). The historical file too: at the rollover, members who just left move there while the
+ * membership file still lists them.
  */
-async function unmetDependencies(c: Client, kind: string): Promise<string[]> {
-  const { rows } = await c.query<{ f: string }>(
-    `SELECT f FROM UNNEST($2::text[]) f
-      WHERE NOT EXISTS (SELECT 1 FROM ops.work_items w WHERE w.kind = $1 AND w.natural_key = f AND w.status = 'succeeded')
+async function unmetDependencies(c: Client, kind: string): Promise<{ dead: string[]; waiting: string[] }> {
+  const { rows } = await c.query<{ f: string; status: string | null }>(
+    `SELECT f, w.status FROM UNNEST($2::text[]) f
+       LEFT JOIN ops.work_items w ON w.kind = $1 AND w.natural_key = f
+      WHERE w.status IS DISTINCT FROM 'succeeded'
       ORDER BY f`,
     [kind, [LEGIS_FILES.current, LEGIS_FILES.committees, LEGIS_FILES.historical]]
   );
-  return rows.map((r) => r.f);
+  return {
+    dead: rows.filter((r) => r.status === 'dead').map((r) => r.f),
+    waiting: rows.filter((r) => r.status !== 'dead').map((r) => r.f),
+  };
 }
 
 /** Bioguides and committee codes the assignments name that aren't loaded (queried before BEGIN). */
@@ -613,25 +652,6 @@ async function isUnchanged(c: Client, cfg: LegisConfig, file: string, sha256: st
   return !!row && row.current_sha256 === sha256 && row.parser_version === parserVersionOf(cfg);
 }
 
-/**
- * The membership file's bytes are applied to one congress, so its skip key includes that congress. ops.source_files
- * records the bytes last applied, not the congress they went to, and the same bytes are armed for a new congress in
- * two cases: legislators-current.json starts showing the next congress's terms while the membership bytes are
- * unchanged (the item is re-armed: its version names the congress), and a body comes back after a different one was
- * armed for a newer congress and never written (dead). In both the bytes are "unchanged" but the armed congress has
- * no rows yet, and skipping would leave the run's `{congress}/…` manifest unmet. A congress counts as written once it
- * holds any assignment: the congress only moves forward with legislators-current.json, so those rows came from these
- * bytes. A file listing no assignments is never skipped; writing it again changes nothing.
- */
-async function congressWritten(c: Client, congress: unknown): Promise<boolean> {
-  if (typeof congress !== 'number' || !Number.isInteger(congress)) return false; // dead-lettered below
-  const { rows: [row] } = await c.query<{ written: boolean }>(
-    'SELECT EXISTS (SELECT 1 FROM members.committee_memberships WHERE congress = $1) AS written',
-    [congress]
-  );
-  return row.written;
-}
-
 async function processFile(cfg: LegisConfig, item: WorkItem, c: Client, deps: Deps): Promise<void> {
   const file = item.natural_key as LegisFile;
   const payload = item.payload as Partial<LegisPayload>;
@@ -642,23 +662,33 @@ async function processFile(cfg: LegisConfig, item: WorkItem, c: Client, deps: De
   const sha256 = payload.sha256;
 
   if (file === LEGIS_FILES.membership) {
-    const waiting = await unmetDependencies(c, cfg.kind);
+    const { dead, waiting } = await unmetDependencies(c, cfg.kind);
+    if (dead.length > 0) {
+      return void (await permanent(
+        `${file}: ${DEAD_DEPENDENCY} ${dead.join(', ')} (re-armed with it: a new version or a redrive)`,
+        LegisDependencyError
+      ));
+    }
     if (waiting.length > 0) {
-      const refund = await withinWaitBudget(c, item.run_id);
+      const budget = await waitBudget(c, item.run_id);
       const reason = `waiting for ${waiting.join(', ')} to succeed` +
-        (refund ? '' : ` (the ${DEPENDENCY_WAIT_BUDGET_SECONDS / 3600} h wait budget is spent: waits now count)`);
-      await defer(c, item.id, deps.workerId, reason, DEPENDENCY_DEFER_SECONDS, { log: deps.log, refundAttempt: refund });
+        (budget === 'within' ? ''
+          : budget === 'spent' ? ` (the ${DEPENDENCY_WAIT_BUDGET_SECONDS / 3600} h wait budget is spent: waits now count)`
+            : ' (the run that armed it is no longer running: waits now count)');
+      await defer(c, item.id, deps.workerId, reason, DEPENDENCY_DEFER_SECONDS, {
+        log: deps.log, refundAttempt: budget === 'within',
+      });
       return;
     }
   }
 
-  // Skip rule 2: these bytes are already applied with this parser (the membership file: to this congress), unless
-  // the item was forced (reparse, rebuild).
-  if (
-    !payload.force &&
-    (await isUnchanged(c, cfg, file, sha256)) &&
-    (file !== LEGIS_FILES.membership || (await congressWritten(c, payload.congress)))
-  ) {
+  // Skip rule 2: these bytes are already applied with this parser, unless the item was forced (reparse, rebuild).
+  // Never for the membership file: ops.source_files records the bytes last applied, not the congress they went to,
+  // and the roster congress can move either way (legislators-current.json moves on, or back; a body returns after a
+  // newer one died), so "unchanged bytes" says nothing about the armed congress's rows. Its write is an idempotent
+  // upsert (IS DISTINCT FROM) plus a prune, a few thousand rows, so rewriting it costs little and changes nothing
+  // when the rows are already right.
+  if (file !== LEGIS_FILES.membership && !payload.force && (await isUnchanged(c, cfg, file, sha256))) {
     await inTransaction(c, async () => {
       if ((await succeedMany(c, [item.id], deps.workerId, { skipped: 'unchanged' })) !== 1) {
         throw new Error(`lost the lease on ${item.kind} ${file}`);
@@ -720,14 +750,20 @@ async function processFile(cfg: LegisConfig, item: WorkItem, c: Client, deps: De
   }
 }
 
-/** Whether the run that armed the item started less than DEPENDENCY_WAIT_BUDGET_SECONDS ago (outside a transaction). */
-async function withinWaitBudget(c: Client, runId: string | null): Promise<boolean> {
-  if (runId === null) return false;
-  const { rows: [row] } = await c.query<{ within: boolean }>(
-    'SELECT NOW() < started_at + make_interval(secs => $2) AS within FROM ops.ingest_runs WHERE run_id = $1',
+/**
+ * Whether the membership file's dependency waits still give their attempt back: only while the run that armed it is
+ * still running and started less than DEPENDENCY_WAIT_BUDGET_SECONDS ago (outside a transaction). An item with no
+ * run, or whose run has finished or failed, counts its waits at once.
+ */
+async function waitBudget(c: Client, runId: string | null): Promise<'within' | 'spent' | 'not-running'> {
+  if (runId === null) return 'not-running';
+  const { rows: [row] } = await c.query<{ running: boolean; within: boolean }>(
+    `SELECT status = 'running' AS running, NOW() < started_at + make_interval(secs => $2) AS within
+       FROM ops.ingest_runs WHERE run_id = $1`,
     [runId, DEPENDENCY_WAIT_BUDGET_SECONDS]
   );
-  return row?.within ?? false;
+  if (!row || !row.running) return 'not-running';
+  return row.within ? 'within' : 'spent';
 }
 
 /** legis.file: one transaction per file; a batch is processed with the membership file last. */

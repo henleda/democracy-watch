@@ -226,10 +226,23 @@ export function parseLegislators(
  * configured congress in which some current member's term has started. Before 2027-01-03 only the 118th and 119th
  * are configured, so the 119th; afterwards the 120th once the file shows terms starting on or after 2027-01-03,
  * and the 119th until then (late edits to the 119th's rosters stay on it). The membership bytes play no part.
+ * A file showing a term that starts on or after the start of (newest configured congress + 1) reflects a congress
+ * the run doesn't plan (members-elect listed early, or a clock behind the source): refused, never filed under the
+ * newest configured congress, whose rosters these are not.
  */
 export function rosterCongress(current: readonly MemberRow[], congresses: readonly number[]): number {
   let latestStart = '';
   for (const m of current) for (const t of m.terms) if (t.start > latestStart) latestStart = t.start;
+  if (congresses.length > 0) {
+    const next = Math.max(...congresses) + 1;
+    if (latestStart >= congressStart(next)) {
+      let ahead = next;
+      while (latestStart >= congressStart(ahead + 1)) ahead++;
+      throw new LegisParseError(
+        `${LEGIS_FILES.current}: file reflects an unconfigured congress ${ahead} (a term starts ${latestStart})`
+      );
+    }
+  }
   const started = congresses.filter((c) => congressStart(c) <= latestStart);
   if (started.length === 0) {
     throw new LegisParseError(
