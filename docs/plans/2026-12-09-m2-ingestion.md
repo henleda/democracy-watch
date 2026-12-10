@@ -3068,10 +3068,11 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     - **Open for Daniel:** party totals are deleted and re-inserted on every roll write, so a replay rewrites those
       rows (new `xmin`) though their values don't change; roll_calls and votes are untouched as the plan requires.
       Making the totals an upsert with `IS DISTINCT FROM` plus a prune would make a replay touch nothing; not
-      changed here.
+      changed here. *Done in the final tidy-up (4bc6b87, below).*
     - Not tested: follow-up A's full GET answering "missing" (a 301), which returns `missing` to the caller as the
       first request would.
-  - **Review fix pass (2026-12-10, about 07:20–07:40 UTC; the commit that carries this note).** Same kind of
+  - **Review fix pass (2026-12-10, about 07:08–07:20 UTC; commits fb26e5a at 07:18:13 UTC, the fix with this
+    note, and 2bb5ac6 at 07:20:17 UTC, the leftover-check follow-up).** Same kind of
     scratch database (`dw_t14_fix`, set up as CI does; dropped afterwards with `dw_admin`/`dw_app`, absent before).
     - **Follow-up A wrapped more than the parse (fixed).** The second `acceptIndex` sat in a catch-all that turned
       *any* error into `RunFailure: … both refused: {message}`. That included an R2 put or `ops.raw_objects` insert
@@ -3095,7 +3096,7 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
       created, one `senate.test.ts` test (*v2 of a vote with one member removed …*) hit vitest's 5 s timeout
       (5024 ms; it normally takes about 230 ms). It passed in every one of the 6 later runs, and it is not on
       the changed path.
-    - **Leftover check (a follow-up commit).** After those runs the scratch database still held 10
+    - **Leftover check (2bb5ac6).** After those runs the scratch database still held 10
       `ops.raw_objects` rows. The new pg-case test archives the whole menu but did not register its sha for
       cleanup: one row per run, confirmed by removing the line once (1 row after a single `runs` run). The test
       now registers it. The 8 runs of `runs.test.ts` account for 8 rows. The other 2 most likely came from the
@@ -3103,3 +3104,39 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
       scratch database, `runs`, `senate`, `house` and `resume.integration`, then the whole ingest suite
       (277/277), shared (172) and database (8), leave 0 raw objects, `it.%` items, runs, source files and
       lanes, and 0 Z9 members.
+  - **Final tidy-up (2026-12-10, about 07:28–07:45 UTC; commits 4bc6b87, 2e03cf8 and d18fb15 at 07:41:38 UTC,
+    and this note; not pushed).** Nothing deployed, no cloud resource touched, no migration. A new scratch database
+    (`dw_t14_tidy`, set up as CI does: `dw_admin` owner with CREATEROLE CREATEDB, extensions, migrations 001–018 as
+    `dw_admin` (a second run all skips), seed, app-role with the CI `dw_app` password), dropped afterwards with the
+    `dw_admin`/`dw_app` roles (absent before); `democracy_watch` not used.
+    - **Party totals on replay (4bc6b87).** `partyTotalsSql` (House and Senate, each with its own classification as
+      before) is now an upsert from the stored vote rows, `ON CONFLICT (roll_call_id, party) DO UPDATE … WHERE …
+      IS DISTINCT FROM …`, followed by one shared prune in `roll-pipeline.ts` (`DELETE` of the roll's totals rows
+      whose party no stored vote row has), replacing the delete-all and re-insert. It stays an `INSERT … SELECT …
+      GROUP BY` over `voting.votes` rather than an `UNNEST` of parameters: the totals are derived from the stored
+      rows, as before, so they agree with the votes by construction and the Senate's Guilty/Not Guilty counting
+      stays in SQL. Tests, red first: the Task 14 replay test now also asserts every party-totals row's `xmin` is
+      unchanged (failed on the old SQL: 46 rows, new versions); a new `senate.test.ts` test removes both
+      Independents (King, a Yea; Sanders, a Nay) from vote 1 and forces it through: no `I` row is left and the D
+      and R rows keep their `xmin` (failed on the old SQL on the D/R `xmin`; with the upsert but no prune it failed
+      on the stale `I` row, 3 rows against 2).
+    - **`fetchIndex` 304 path (2e03cf8).** Only a `RunFailure` from `parse(bytes)` on the stored body counts as
+      "stored body refused" (`ingest_index_stored_refused`, then the one full GET); any other error propagates
+      unchanged, as on the fresh path. Test (`runs`, +1, red first: two requests were made, the conditional GET and
+      a full GET): a parse that throws a `TypeError` on the stored body; the very error propagates, one request
+      (the 304), no `ingest_index_stored_refused`, the stored body still current.
+    - **Timeouts (d18fb15).** The ingest vitest config sets `testTimeout` and `hookTimeout` to 20 s (tests that
+      set their own, 30 s, keep it). A throwaway 6 s test passed with the config and timed out at 5010 ms without
+      it; it was not committed.
+    - **Leftovers.** The first red run of the new `runs` test left 2 `ops.raw_objects` rows (the stored and the
+      re-fetched menu): it failed before the line that registers their shas for cleanup. The test now registers
+      both before anything can fail; the red run repeated left 0. (The same mechanism, a red run failing before
+      its shas are registered, may also explain the 2 unexplained rows of the leftover check above.) After all the
+      runs below: 0 Z9 members, congress 900+ roll calls, votes, party totals, work items, runs, source files,
+      raw objects, manifests, fetch-log rows and non-`prod` lanes.
+    - **Tests:** ingest 279 (was 277: `senate` +1, `runs` +1), shared 172, database 8. Whole repo with `CI=true`
+      (install `--frozen-lockfile`, build, `pnpm -r exec tsc --noEmit`, `pnpm exec turbo run test --force`,
+      superuser `DATABASE_URL`, `dw_app` Hyperdrive string): exit 0, 17/17 tasks, 0 cached, on the final tree
+      before the commits. `wrangler types --check` and `--strict-vars=false --check`: up to date. The ingest suite
+      then passed 3 more times (279/279 each, about 33–36 s; 3 earlier runs on the tree before the cleanup fix to
+      the new test also passed).
