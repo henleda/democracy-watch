@@ -7,7 +7,7 @@ import { inTransaction } from '../src/db';
 import { checks } from '../src/fetch';
 import { runFinalizer } from '../src/finalizer';
 import { runLaneTick, type Deps, type KindHandler } from '../src/lanes';
-import { enqueuePhase, fetchIndex, runPlanner, storedBody } from '../src/planner';
+import { enqueuePhase, fetchIndex, PlannerError, runPlanner, storedBody } from '../src/planner';
 import { Registry, UnknownGroupError, type GroupDef } from '../src/registry';
 import { abandonStaleRuns, advancePhase, failRun, getRun, manifestKey, putManifest, RunFailure, startRun, type Run } from '../src/runs';
 import voteMenu from './fixtures/www.senate.gov/legislative/LIS/roll_call_lists/vote_menu_119_2.xml?raw';
@@ -660,6 +660,72 @@ describe.skipIf(!DB_TESTS)('runs, phases, the planner and the finalizer against 
         expect(sent(server, from)).toEqual([server.etag, null]);
         expect(await current(source)).toBe(await sha(server.cut));
       }
+    });
+
+    // Only the parse's refusal is the body's fault. A store that fails while the fresh body is archived or made
+    // current is transient: the error propagates as itself, the planner retries the group, and the run stays running.
+    it.each([
+      ['the R2 put of the fresh body', 'r2'],
+      ['the source_files update that makes it current', 'pg'],
+    ] as const)('a transient failure in %s is not a refusal: the run stays running', async (_label, point) => {
+      const source = newSource();
+      const kind = newKind('menu');
+      const group = newGroup();
+      const server = menuServer();
+      server.serve(server.cut);
+      await index(deps({ fetch: server.fetch }), source, kind, lenient);
+      server.serve(server.whole);
+
+      const transient = new Error(point === 'r2' ? 'put: We encountered an internal error. Please try again.' : 'Connection terminated unexpectedly');
+      const raw = guardRaw(env);
+      const failingRaw = new Proxy(raw, {
+        get(target, prop) {
+          if (prop !== 'put' || point !== 'r2') return forward(target, prop);
+          return async () => { throw transient; };
+        },
+      });
+      const client = point === 'pg'
+        ? new Proxy(admin, {
+          get(target, prop) {
+            if (prop !== 'query') return forward(target, prop);
+            return async (...args: unknown[]) => {
+              if (typeof args[0] === 'string' && /INSERT INTO ops\.source_files/.test(args[0])) throw transient;
+              return (target.query as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          },
+        })
+        : admin;
+      const registry = newRegistry();
+      let thrown: unknown;
+      registry.defineGroup({
+        name: group,
+        phases: [{
+          name: 'menus',
+          enqueue: async (c, run, { deps: d }) => {
+            try {
+              await fetchIndex(d, c, { url, bucket: null, kind, source, naturalKey: 'senate/119/2', runId: run.run_id, check: checks.senate }, strict);
+            } catch (e) {
+              thrown = e;
+              throw e;
+            }
+          },
+        }],
+      });
+      const log = recordingLogger();
+      const d = deps({ fetch: server.fetch, raw: failingRaw, log });
+
+      await expect(runPlanner(client, d, registry, { groups: [group] })).rejects.toThrow(PlannerError);
+      expect(thrown).toBe(transient);
+      const [{ run_id: runId }] = (await admin.query('SELECT run_id FROM ops.ingest_runs WHERE source_group = $1', [group])).rows;
+      const run = await runOf(runId);
+      expect(run.status).toBe('running');
+      expect(run.error).toBeNull();
+      expect(log.lines.filter((l) => l.event === 'ingest_run_failed')).toEqual([]);
+      expect(log.lines.filter((l) => l.event === 'ingest_enqueue_failed')).toEqual([
+        { level: 'error', event: 'ingest_enqueue_failed', fields: { group, runId, phase: 'menus', errorClass: 'Error', errorKind: expect.any(String) } },
+      ]);
+      expect(sent(server, 1)).toEqual([server.etag, null]);
+      expect(await current(source)).toBe(await sha(server.cut));
     });
   });
 

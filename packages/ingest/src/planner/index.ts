@@ -152,8 +152,10 @@ export interface IndexRequest extends Omit<FetchSourceRequest, 'conditional'> {
  * file's current body, whose validators the next conditional GET sends: a truncated but plausible body that the
  * parse refuses can never be replayed by later 304s. On a 304 the stored body is read back from R2 and parsed the
  * same way, so the caller can still build the run's manifest from it. A stored body the parse now refuses is fetched
- * once more without validators (logged `ingest_index_stored_refused`); if that body is refused too, a RunFailure
- * names the source. Outside any transaction.
+ * once more without validators (logged `ingest_index_stored_refused`); if the parse refuses that body too (throws a
+ * RunFailure), a RunFailure names the source. Anything else on that path (an R2 or Postgres error while the body is
+ * archived or made current, or a parse error that isn't a refusal) propagates as itself, as it would on any 200, so
+ * a transient failure never ends the run. Outside any transaction.
  */
 export async function fetchIndex<T>(
   deps: Deps,
@@ -188,24 +190,23 @@ export async function fetchIndex<T>(
   deps.log.warn('ingest_index_stored_refused', { source: req.source, naturalKey: req.naturalKey, ...describeError(refused) });
   const fresh = await fetchSource(deps, c, req);
   if (fresh.status === 'missing') return { status: 'missing' };
-  try {
-    return await acceptIndex(deps, c, req, fresh, parse);
-  } catch (e) {
-    const reason = e instanceof Error ? e.message : String(e);
-    throw new RunFailure(`${req.source} ${req.naturalKey}: the stored body (304) and a full GET were both refused: ${reason}`);
-  }
+  return acceptIndex(deps, c, req, fresh, parse, (refusal) =>
+    new RunFailure(`${req.source} ${req.naturalKey}: the stored body (304) and a full GET were both refused: ${refusal.message}`)
+  );
 }
 
 /**
  * A 200 to an index request: archive the body (content-addressed, so a refused body is kept for inspection but is
- * nobody's current body), parse it, and only then make it the source file's current body.
+ * nobody's current body), parse it, and only then make it the source file's current body. `refused` rewrites the
+ * parse's refusal (a RunFailure) and nothing else: an error from the archive or the update is never the body's fault.
  */
 async function acceptIndex<T>(
   deps: Deps,
   c: Client,
   req: IndexRequest,
   res: FetchSourceResult,
-  parse: (bytes: Uint8Array) => T
+  parse: (bytes: Uint8Array) => T,
+  refused: (refusal: RunFailure) => RunFailure = (refusal) => refusal
 ): Promise<IndexResult<T>> {
   const bytes = res.bytes!;
   const etag = res.headers.get('etag');
@@ -216,7 +217,12 @@ async function acceptIndex<T>(
     source: req.source, naturalKey: req.naturalKey, parserVersion,
   });
   // Before the current pointer moves: a body the caller refuses leaves the last good one current.
-  const parsed = parse(bytes);
+  let parsed: T;
+  try {
+    parsed = parse(bytes);
+  } catch (e) {
+    throw e instanceof RunFailure ? refused(e) : e;
+  }
   await inTransaction(c, () =>
     updateSourceFile(c, { source: req.source, naturalKey: req.naturalKey, sha256, upstreamVersion: etag ?? lastModified, parserVersion })
   );

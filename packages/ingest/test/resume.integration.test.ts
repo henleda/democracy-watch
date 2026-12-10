@@ -81,6 +81,8 @@ function swapped(text: string): string {
 /**
  * The Clerk for session 901/1 and Congress.gov's count: rolls 1..`last` (`body` may answer otherwise), the 65-byte
  * body after them; a Range GET (the probe) gets 206 and the slice. Counts the full GETs (the items') per roll.
+ * The planner's Range-GET probes hit the same roll URLs and are left out of `full` on purpose: they are the plan's
+ * requests, not an item's, so "fetched exactly once" is about the items (`total` still counts every request).
  */
 function upstream(last: number, body: (roll: number) => string = rollText) {
   const prefix = `https://clerk.house.gov/evs/${YEAR}/roll`;

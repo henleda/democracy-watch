@@ -2984,7 +2984,7 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     file cut short after its `<members>` block would still parse; the in-item count assertion catches a cut inside
     it). *Done with Task 14 (follow-up B, below).* 116/2's real menu was not downloaded, so the January rule is tested on mechanically re-dated real menus.
 - **2026-12-10 (about 06:40–07:15 UTC): Task 14 done locally, not pushed; with the Task 13 verifier's two follow-ups.**
-  Commits a9960d3 (06:55 UTC; the follow-ups), 7a9c4e3 (07:04 UTC; `test/resume.integration.test.ts`) and this
+  Commits a9960d3 (06:52 UTC; the follow-ups), 7a9c4e3 (07:04 UTC; `test/resume.integration.test.ts`) and this
   entry. Nothing deployed, no cloud resource touched, no migration. Verified on a new scratch database
   (`dw_t14_resume`, set up as CI does: `dw_admin` owner with CREATEROLE CREATEDB, extensions, migrations 001–018 as
   `dw_admin` (a second run all skips), seed, app-role with the CI `dw_app` password), dropped afterwards with the
@@ -3071,3 +3071,27 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
       changed here.
     - Not tested: follow-up A's full GET answering "missing" (a 301), which returns `missing` to the caller as the
       first request would.
+  - **Review fix pass (2026-12-10, about 07:20–07:40 UTC; the commit that carries this note).** Same kind of
+    scratch database (`dw_t14_fix`, set up as CI does; dropped afterwards with `dw_admin`/`dw_app`, absent before).
+    - **Follow-up A wrapped more than the parse (fixed).** The second `acceptIndex` sat in a catch-all that turned
+      *any* error into `RunFailure: … both refused: {message}`. That included an R2 put or `ops.raw_objects` insert
+      while the fresh body was archived, or the `ops.source_files` update that makes it current. So a transient
+      R2 5xx or dropped connection failed the congress run for good, with a misleading reason and the raw error
+      text in `ops.ingest_runs.error`. Now `acceptIndex` takes a `refused` rewrite that applies only to the parse's
+      own `RunFailure`. Archive and update errors (and a parse error that isn't a `RunFailure`) propagate as
+      themselves, exactly as on a 200, so the planner logs `ingest_enqueue_failed` (class only) and retries the
+      group. Test (`runs`, +2, `it.each`, red first: both runs ended `failed`, the pg one with `… both refused:
+      Connection terminated unexpectedly`): a cut menu stored, then the strict parse with upstream whole, where
+      the fresh body's R2 put, or the `INSERT INTO ops.source_files`, throws. `runPlanner` rejects with
+      `PlannerError`, the enqueue saw the very error thrown, the run is still `running` with no error, there is
+      no `ingest_run_failed` and one `ingest_enqueue_failed`, there were exactly two requests (304, then the full
+      GET), and the cut body is still current. The two earlier follow-up A tests are unchanged and pass.
+    - Results time corrected: a9960d3 was committed at 06:52 UTC, not 06:55.
+    - `upstream()` in `resume.integration.test.ts` now says that the probes' Range GETs are left out of the
+      per-roll count on purpose ("fetched exactly once" is about the items' full GETs). No behaviour change.
+    - **Tests:** ingest 277 (was 275), shared 172. The whole repo with `CI=true` (the same gate as above) exited
+      0: 17/17 tasks, 0 cached. `wrangler types --check` and `--strict-vars=false --check` report up to date.
+      The ingest suite then passed twice more (277/277). On the first targeted run after the database was
+      created, one `senate.test.ts` test (*v2 of a vote with one member removed …*) hit vitest's 5 s timeout
+      (5024 ms; it normally takes about 230 ms). It passed in every one of the 6 later runs, and it is not on
+      the changed path.
