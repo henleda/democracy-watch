@@ -2,35 +2,36 @@
  * Senate roll calls from LIS. The index is each session's vote menu
  * (`https://www.senate.gov/legislative/LIS/roll_call_lists/vote_menu_{c}_{s}.xml`): the votes phase's enqueue fetches
  * it with a conditional GET (a 304 reads the stored body back from R2), records the manifest `senate/{c}/{s}/{n}` of
- * its vote numbers and arms one `vote.senate` item per vote. An item fetches its vote with `redirect: 'manual'` (a
- * missing vote is a 301 to an HTML page), archives it, skips it if unchanged (rule 2), parses it outside any
- * transaction, and writes a batch of votes in one transaction exactly as the House does (sources/house.ts): roll_calls
- * upserted, ids read back by natural key, each vote's member rows upserted in one statement (members matched by
- * `lis_member_id`), unlisted members pruned, party totals replaced, the in-item count assertion, ops.source_files,
- * succeedMany.
+ * its vote numbers and arms one `vote.senate` item per vote. An item is the shared roll pipeline
+ * (sources/roll-pipeline.ts, as the House's) with the Senate's parser and SQL: it fetches its vote with
+ * `redirect: 'manual'` (a missing vote is a 301 to an HTML page), archives it, skips it if unchanged (rule 2), parses it
+ * outside any transaction, and writes a batch of votes in one transaction: roll_calls upserted, ids read back by
+ * natural key, each vote's member rows upserted in one statement (members matched by `lis_member_id`), unlisted
+ * members pruned, party totals replaced, the in-item count assertion, ops.source_files, succeedMany.
  */
-import { defer, fail, failPermanent, succeedMany, type UpsertWorkItem, type WorkItem } from '@democracy-watch/shared/ledger';
+import type { UpsertWorkItem } from '@democracy-watch/shared/ledger';
 import type { Client } from 'pg';
-import { archiveBytes, readArchived, updateSourceFile } from '../archive';
 import { sessionScopeEmptyIsOk } from '../assert';
 import { emptyIsOk, sessionsToPlan } from '../calendar';
-import { inTransaction } from '../db';
-import { checks, fetchSource, RangeNotHonouredError, ResponseTooLargeError } from '../fetch';
+import { checks } from '../fetch';
 import type { Deps, KindHandler } from '../lanes';
 import { parseSenateMenu, parseSenateVote, SenateParseError, type SenateMenu, type SenateVote } from '../parse/senate-lis';
 import { fetchIndex } from '../planner';
 import type { AssertCheck, PhaseDef, Registry } from '../registry';
 import { putManifest, RunFailure } from '../runs';
+import { listed } from './legislators-parse';
 import {
-  dataRefusal,
-  FETCH_DEADLINE_PASSED,
+  armState,
   RECHECK_DAYS,
-  ROLL_FETCH_MIN_MS,
+  rollHandler,
+  RollDataError,
   rollVersion,
   runCongresses,
-  type ArmedItem,
-} from './house';
-import { listed } from './legislators-parse';
+  type Loaded,
+  type RollChamber,
+  type RollConfig,
+  type RollPayload,
+} from './roll-pipeline';
 
 export const LIS_BASE_URL = 'https://www.senate.gov/legislative/LIS/';
 
@@ -41,35 +42,21 @@ export const LIS_BASE_URL = 'https://www.senate.gov/legislative/LIS/';
 export const PARSER_VERSION = 1;
 /** Attempts per vote (transient fetch failures, a 301 for a listed vote). An unknown member dead-letters at once. */
 export const SENATE_MAX_ATTEMPTS = 10;
-/** Votes per batch. */
-export const SENATE_BATCH = 10;
-/** One vote's fetch, retries included (as the House's per-roll budget). */
-const VOTE_FETCH_BUDGET_MS = 60_000;
-/** The item lease. */
-const SENATE_LEASE_SECONDS = 720;
-/** What a batch keeps of its item lease for its writes after its last fetch. */
-const WRITE_RESERVE_MS = 120_000;
+/** Votes per batch (the roll pipeline's). */
+export { ROLL_BATCH as SENATE_BATCH } from './roll-pipeline';
 /** A vote is about 30 KB; a body past this is not a vote (and is never buffered further). */
 export const VOTE_MAX_BYTES = 2 * 1024 * 1024;
 /** A menu is about 190 KB for 300 votes; a body past this is not a menu. */
 export const MENU_MAX_BYTES = 8 * 1024 * 1024;
 
-export interface SenateConfig {
-  /** 'vote.senate'; tests use `it.<uuid>`. */
-  kind: string;
-  /** ops.source_files.source of the vote files ('senate.lis'); the manifests use `{source}.votes`. */
-  source: string;
+/**
+ * `kind` 'vote.senate' (tests use `it.<uuid>`); `source` 'senate.lis', the vote files' ops.source_files.source (the
+ * manifests use `{source}.votes`); `bucket` 'senate.gov' (tests pass null); `group` and `phase` 'congress', 'votes';
+ * `parserVersion` PARSER_VERSION and `parse` parseSenateVote unless a test says otherwise.
+ */
+export interface SenateConfig extends RollConfig<SenateVote> {
   /** ops.source_files.source of the vote menus (the index, read back from R2 on a 304). */
   menuSource: string;
-  /** Rate-limit bucket ('senate.gov'); tests pass null. */
-  bucket: string | null;
-  /** The group and phase whose enqueue arms the items: 'congress', 'votes'. */
-  group: string;
-  phase: string;
-  /** The parser version the items are armed and written with; PARSER_VERSION unless a test bumps it. */
-  parserVersion?: number;
-  /** Default parseSenateVote; a test can alter what the parser returns. */
-  parse?: (bytes: Uint8Array) => SenateVote;
 }
 
 export const SENATE: SenateConfig = {
@@ -84,10 +71,7 @@ export const SENATE: SenateConfig = {
 const parserVersionOf = (cfg: SenateConfig): number => cfg.parserVersion ?? PARSER_VERSION;
 
 /** What a vote.senate item is armed with. `force` and `sha256` are also what IngestAdmin reparse merges in. */
-export interface SenatePayload {
-  force?: boolean;
-  sha256?: string;
-}
+export type SenatePayload = RollPayload;
 
 export interface VoteId {
   congress: number;
@@ -198,18 +182,7 @@ async function armSession(
   weekly: boolean
 ): Promise<void> {
   if (keys.length === 0) return;
-  const naturalKeys = keys.map((k) => k.key);
-  const { rows: armedRows } = await c.query<{ natural_key: string } & ArmedItem>(
-    'SELECT natural_key, version, status, payload FROM ops.work_items WHERE kind = $1 AND natural_key = ANY($2::text[])',
-    [cfg.kind, naturalKeys]
-  );
-  const { rows: appliedRows } = await c.query<{ natural_key: string; current_sha256: string; parser_version: number }>(
-    `SELECT natural_key, current_sha256, parser_version FROM ops.source_files
-      WHERE source = $1 AND natural_key = ANY($2::text[]) AND current_sha256 IS NOT NULL`,
-    [cfg.source, naturalKeys]
-  );
-  const armed = new Map(armedRows.map((r) => [r.natural_key, r]));
-  const applied = new Map(appliedRows.map((r) => [r.natural_key, { sha256: r.current_sha256, parserVersion: r.parser_version }]));
+  const { armed, applied } = await armState(c, cfg, keys.map((k) => k.key));
   const since = new Date(Date.parse(`${today}T00:00:00Z`) - RECHECK_DAYS * 86_400_000).toISOString().slice(0, 10);
   const items: UpsertWorkItem[] = keys.map(({ key, voteDate }) => {
     const { version, payload } = rollVersion(
@@ -249,30 +222,17 @@ export function senateEnqueue(cfg: SenateConfig): NonNullable<PhaseDef['enqueue'
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The item (lanes 1–4)
+// The item (lanes 1–4): the shared roll pipeline (sources/roll-pipeline.ts) with the Senate's parser, members and SQL
 
-/** A vote fetched (or read back), parsed and matched to its item. */
-interface Loaded {
-  item: WorkItem;
-  id: VoteId;
-  url: string;
-  sha256: string;
-  /** The ETag (or Last-Modified) it was served with; null when read back from R2. */
-  upstreamVersion: string | null;
-  vote: SenateVote;
-}
+type SenateLoaded = Loaded<VoteId, SenateVote>;
 
 /**
- * One vote the database can't take as it is: it names a member who isn't loaded (or an lis_member_id two members
- * hold), the database refused its data (SQLSTATE class 22 or 23), or the in-item count assertion failed. The item
- * dead-letters at once; the batch is rolled back and re-run without it.
+ * One vote the database can't take as it is (see RollDataError): it names a member who isn't loaded (or an
+ * lis_member_id two members hold), the database refused its data, or the in-item count assertion failed.
  */
-export class SenateDataError extends Error {
-  constructor(
-    public readonly loaded: Loaded,
-    message: string
-  ) {
-    super(message);
+export class SenateDataError extends RollDataError {
+  constructor(loaded: SenateLoaded, message: string) {
+    super(loaded, message);
     this.name = 'SenateDataError';
   }
 }
@@ -315,12 +275,6 @@ const upsertRollCallsSql = `
          EXCLUDED.nay_total, EXCLUDED.present_total, EXCLUDED.not_voting_total, EXCLUDED.document_ref,
          EXCLUDED.majority_requirement, EXCLUDED.source_url)`;
 
-/** RETURNING gives nothing for an unchanged row, so the ids are read back by natural key (a batch can mix congresses). */
-const voteIdsSql = `
-  SELECT id, congress, session, roll_call_number FROM voting.roll_calls
-   WHERE chamber = 'senate'
-     AND (congress, session, roll_call_number) IN (SELECT * FROM UNNEST($1::int[], $2::int[], $3::int[]))`;
-
 /** One vote's member rows in one statement, and how many of its lis_member_ids aren't loaded. */
 export const upsertSenateVotesSql = `
   WITH v AS (
@@ -355,11 +309,16 @@ const partyTotalsSql = `
          count(*) FILTER (WHERE position NOT IN ('Yea', 'Nay', 'Present', 'Not Voting', 'Guilty', 'Not Guilty'))
     FROM voting.votes WHERE roll_call_id = $1 GROUP BY roll_call_id, party_at_vote`;
 
+interface SenateMembers {
+  unknown: Set<string>;
+  ambiguous: Set<string>;
+}
+
 /**
  * The lis_member_ids among these that no member holds, and those more than one member holds (members.members has no
  * unique constraint on it; one XML member must be one row). One query, before BEGIN.
  */
-async function unmatchedMembers(c: Client, lis: string[]): Promise<{ unknown: Set<string>; ambiguous: Set<string> }> {
+async function unmatchedMembers(c: Client, lis: string[]): Promise<SenateMembers> {
   const { rows } = await c.query<{ l: string; n: number }>(
     `SELECT l, count(m.id)::int AS n FROM UNNEST($1::text[]) l LEFT JOIN members.members m ON m.lis_member_id = l
       GROUP BY l HAVING count(m.id) <> 1`,
@@ -372,8 +331,8 @@ async function unmatchedMembers(c: Client, lis: string[]): Promise<{ unknown: Se
 }
 
 /** Why a vote can't be written for its members, or null. */
-function memberProblem(l: Loaded, m: { unknown: Set<string>; ambiguous: Set<string> }, suffix = ''): string | null {
-  const lis = [...new Set(l.vote.votes.map((v) => v.lis))];
+function memberProblem(l: SenateLoaded, m: SenateMembers, suffix: string): string | null {
+  const lis = [...new Set(l.doc.votes.map((v) => v.lis))];
   const unknown = lis.filter((x) => m.unknown.has(x)).sort();
   const ambiguous = lis.filter((x) => m.ambiguous.has(x)).sort();
   const parts = [
@@ -383,255 +342,61 @@ function memberProblem(l: Loaded, m: { unknown: Set<string>; ambiguous: Set<stri
   return parts.length ? `${voteKey(l.id)}: ${parts.join('; ')}${suffix}` : null;
 }
 
-function refusal(l: Loaded, pg: { code: string; message: string; constraint?: string }): SenateDataError {
-  return new SenateDataError(
-    l, `vote ${voteKey(l.id)}: SQLSTATE ${pg.code}${pg.constraint ? `, constraint ${pg.constraint}` : ''}: ${pg.message}`
-  );
-}
-
-/** One vote's statements after its roll_calls row; SenateDataError for anything that is this vote's fault. */
-async function writeVote(c: Client, cfg: SenateConfig, l: Loaded, rollCallId: string): Promise<void> {
-  const { vote } = l;
-  try {
-    const lis = vote.votes.map((v) => v.lis);
-    const { rows: [{ unmatched }] } = await c.query<{ unmatched: number; written: number }>(upsertSenateVotesSql, [
-      rollCallId, lis, vote.votes.map((v) => v.position), vote.votes.map((v) => v.positionRaw),
-      vote.votes.map((v) => v.party), vote.voteDate,
-    ]);
-    if (unmatched > 0) {
-      // A race with the pre-check (a member deleted since): name them. The transaction is rolled back after this.
-      const problem = memberProblem(l, await unmatchedMembers(c, lis), ' at write time');
-      throw new SenateDataError(l, problem ?? `${voteKey(l.id)}: ${unmatched} lis_member_ids unmatched at write time`);
-    }
-    await c.query(pruneVotesSql, [rollCallId, lis]);
-    await c.query('DELETE FROM voting.roll_call_party_totals WHERE roll_call_id = $1', [rollCallId]);
-    await c.query(partyTotalsSql, [rollCallId]);
-    // The in-item assertion: stored rows = <member> elements = the <count> block's sum. Never 100: a vote can have 99.
-    const { rows: [{ n }] } = await c.query<{ n: number }>(
-      'SELECT count(*)::int AS n FROM voting.votes WHERE roll_call_id = $1',
-      [rollCallId]
-    );
-    if (n !== vote.members || n !== vote.totals.sum) {
-      throw new SenateDataError(
-        l, `vote ${voteKey(l.id)}: ${n} votes stored, ${vote.members} member elements, count sum ${vote.totals.sum}`
-      );
-    }
-    await updateSourceFile(c, {
-      source: cfg.source, naturalKey: voteKey(l.id), sha256: l.sha256, upstreamVersion: l.upstreamVersion,
-      parserVersion: parserVersionOf(cfg),
-    });
-  } catch (e) {
-    if (e instanceof SenateDataError) throw e;
-    const pg = dataRefusal(e);
-    if (pg) throw refusal(l, pg);
-    throw e;
-  }
-}
-
-async function upsertRollCalls(c: Client, votes: Loaded[]): Promise<void> {
-  const col = <T>(f: (l: Loaded) => T) => votes.map(f);
-  await c.query(upsertRollCallsSql, [
-    col((l) => l.id.congress), col((l) => l.id.session), col((l) => l.id.vote), col((l) => l.vote.voteDate),
-    col((l) => l.vote.voteTime), col((l) => l.vote.voteQuestion), col((l) => l.vote.voteResult),
-    col((l) => l.vote.totals.yea), col((l) => l.vote.totals.nay), col((l) => l.vote.totals.present),
-    col((l) => l.vote.totals.absent), col((l) => l.vote.documentRef), col((l) => l.vote.majorityRequirement),
-    col((l) => l.url), col((l) => l.sha256),
-  ]);
-}
-
 /**
- * The batch's roll_calls in one statement; a class 22/23 refusal is rolled back to a savepoint and the votes are
- * written one by one, each in its own savepoint, so the refusal is pinned on one vote (as the House does).
+ * The Senate's part of the roll pipeline: fetched with checks.senate (redirect 'manual', so a missing vote is its 301,
+ * a transient SenateVoteMissingError), its ETag kept; members by lis_member_id (an unknown one, or one two members
+ * hold, dead-letters the vote); the XML's congress, session and number must be the key's.
  */
-async function upsertRollCallsIsolating(c: Client, deps: Deps, batch: Loaded[]): Promise<void> {
-  await c.query('SAVEPOINT senate_roll_calls');
-  try {
-    await upsertRollCalls(c, batch);
-    await c.query('RELEASE SAVEPOINT senate_roll_calls');
-    return;
-  } catch (e) {
-    const pg = dataRefusal(e);
-    if (!pg) throw e;
-    await c.query('ROLLBACK TO SAVEPOINT senate_roll_calls');
-    deps.log.warn('senate_batch_refused', { votes: batch.length, sqlstate: pg.code });
-  }
-  for (const l of batch) {
-    await c.query('SAVEPOINT senate_roll_call');
-    try {
-      await upsertRollCalls(c, [l]);
-    } catch (e) {
-      const pg = dataRefusal(e);
-      if (pg) throw refusal(l, pg);
-      throw e;
-    }
-    await c.query('RELEASE SAVEPOINT senate_roll_call');
-  }
-}
-
-/** The batch's writes, inside its transaction: roll_calls, ids, then each vote; succeedMany fenced. */
-async function writeBatch(c: Client, deps: Deps, cfg: SenateConfig, batch: Loaded[]): Promise<void> {
-  const col = <T>(f: (l: Loaded) => T) => batch.map(f);
-  await upsertRollCallsIsolating(c, deps, batch);
-  deps.faultPoint();
-  const { rows } = await c.query<{ id: string; congress: number; session: number; roll_call_number: number }>(voteIdsSql, [
-    col((l) => l.id.congress), col((l) => l.id.session), col((l) => l.id.vote),
-  ]);
-  const ids = new Map(rows.map((r) => [voteKey({ congress: r.congress, session: r.session as 1 | 2, vote: r.roll_call_number }), r.id]));
-  for (const l of batch) {
-    const id = ids.get(voteKey(l.id));
-    if (!id) throw new Error(`senate: roll_calls has no row for ${voteKey(l.id)} after the upsert`);
-    await writeVote(c, cfg, l, id);
-  }
-  const done = await succeedMany(c, col((l) => l.item.id), deps.workerId);
-  if (done !== batch.length) throw new Error(`lost the lease on ${batch.length - done} of ${batch.length} ${cfg.kind} items`);
-}
-
-/**
- * Fetch (or, forced, read back from R2), archive, skip-if-unchanged, parse and match one item; null when the item was
- * failed, deferred or dead-lettered here, or (pushed onto `skipped`) its bytes are already applied. As the House's
- * load: a vote that would be fetched with less than ROLL_FETCH_MIN_MS before `deadline` is deferred, its attempt
- * given back.
- */
-async function load(
-  cfg: SenateConfig,
-  item: WorkItem,
-  c: Client,
-  deps: Deps,
-  skipped: WorkItem[],
-  deadline: number
-): Promise<Loaded | null> {
-  const permanent = (message: string) =>
-    failPermanent(c, item.id, deps.workerId, new SenateParseError(message), { log: deps.log });
-  const id = parseVoteKey(item.natural_key);
-  if (!id) {
-    await permanent(`not a Senate vote key: ${item.natural_key}`);
-    return null;
-  }
-  const url = voteUrl(id);
-  const payload = item.payload as SenatePayload;
-
-  const forced = payload.force === true && typeof payload.sha256 === 'string';
-  const left = deadline - deps.now().getTime();
-  if (!forced && left < ROLL_FETCH_MIN_MS) {
-    await defer(c, item.id, deps.workerId, FETCH_DEADLINE_PASSED, 0, { log: deps.log, refundAttempt: true });
-    return null;
-  }
-
-  let bytes: Uint8Array;
-  let sha256: string;
-  let upstreamVersion: string | null = null;
-  try {
-    if (forced) {
-      bytes = await readArchived(deps, c, payload.sha256!);
-      sha256 = payload.sha256!;
-    } else {
-      // checks.senate makes fetchSource use redirect 'manual', so a missing vote is its 301, never the HTML page.
-      const res = await fetchSource(deps, c, {
-        url, bucket: cfg.bucket, kind: cfg.kind, naturalKey: item.natural_key, runId: item.run_id, check: checks.senate,
-        maxBytes: VOTE_MAX_BYTES, retry: { maxTotalMs: Math.min(VOTE_FETCH_BUDGET_MS, left) },
-      });
-      if (res.status === 'missing') throw new SenateVoteMissingError(url);
-      if (res.status !== 'ok') throw new Error(`senate: ${url} answered HTTP ${res.httpStatus}`);
-      const etag = res.headers.get('etag');
-      const lastModified = res.headers.get('last-modified');
-      upstreamVersion = etag ?? lastModified;
-      const archived = await archiveBytes(deps, c, {
-        bytes: res.bytes!, url, contentType: res.headers.get('content-type'), etag, lastModified,
-        source: cfg.source, naturalKey: item.natural_key, parserVersion: parserVersionOf(cfg),
-      });
-      // Skip rule 2: these bytes are already applied with this parser.
-      if (archived.unchanged) {
-        skipped.push(item);
-        return null;
-      }
-      bytes = res.bytes!;
-      sha256 = archived.sha256;
-    }
-  } catch (e) {
-    // Final: a body past VOTE_MAX_BYTES comes back the same on every retry.
-    if (e instanceof ResponseTooLargeError || e instanceof RangeNotHonouredError) {
-      await failPermanent(c, item.id, deps.workerId, e, { log: deps.log });
-      return null;
-    }
-    // Transient (a 301 for a listed vote, a challenge page on every attempt, the network, R2): this item alone is
-    // retried later. fail() logs it (work_item_failed, with the error's class).
-    await fail(c, item.id, deps.workerId, e, { log: deps.log });
-    return null;
-  }
-
-  let vote: SenateVote;
-  try {
-    vote = (cfg.parse ?? parseSenateVote)(bytes);
-  } catch (e) {
-    if (!(e instanceof SenateParseError)) throw e;
-    await permanent(`${item.natural_key}: ${e.message}`);
-    return null;
-  }
-  // The XML says which vote this is; the URL's congress, session and number must agree.
-  if (vote.congress !== id.congress || vote.session !== id.session || vote.voteNumber !== id.vote) {
-    await permanent(
-      `${url} holds congress ${vote.congress} session ${vote.session} vote ${vote.voteNumber}, not ${voteKey(id)}`
-    );
-    return null;
-  }
-  return { item, id, url, sha256, upstreamVersion, vote };
-}
-
-async function processBatch(cfg: SenateConfig, items: WorkItem[], c: Client, deps: Deps): Promise<void> {
-  // Fetching stops in time for the writes to end inside both the lane's wall budget and the items' lease.
-  const deadline = Math.min(
-    deps.fetchDeadline ?? Number.POSITIVE_INFINITY,
-    deps.now().getTime() + SENATE_LEASE_SECONDS * 1000 - WRITE_RESERVE_MS
-  );
-  const skipped: WorkItem[] = [];
-  const loaded: Loaded[] = [];
-  for (const item of items) {
-    const l = await load(cfg, item, c, deps, skipped, deadline);
-    if (l) loaded.push(l);
-  }
-  if (skipped.length > 0) {
-    await inTransaction(c, async () => {
-      const done = await succeedMany(c, skipped.map((i) => i.id), deps.workerId, { skipped: 'unchanged' });
-      if (done !== skipped.length) throw new Error(`lost the lease on ${skipped.length - done} skipped ${cfg.kind} items`);
-    });
-  }
-
-  // A vote naming a member who isn't loaded dead-letters at once (the members phase of this run has succeeded), and
-  // so does one naming an lis_member_id two members hold. The run fails naming it; the nightly re-check re-arms it
-  // while the menu dates it recent, the Sunday re-check while it is in the current session. The rest proceed.
-  const problems = await unmatchedMembers(c, loaded.flatMap((l) => l.vote.votes.map((v) => v.lis)));
-  let batch: Loaded[] = [];
-  for (const l of loaded) {
-    const problem = memberProblem(l, problems);
-    if (problem === null) batch.push(l);
-    else await failPermanent(c, l.item.id, deps.workerId, new SenateDataError(l, problem), { log: deps.log });
-  }
-
-  // One transaction for the batch; a vote the database won't take is taken out and the rest re-run, never a partial
-  // roll call.
-  while (batch.length > 0) {
-    try {
-      await inTransaction(c, () => writeBatch(c, deps, cfg, batch));
-      return;
-    } catch (e) {
-      if (!(e instanceof SenateDataError)) throw e;
-      batch = batch.filter((l) => l !== e.loaded);
-      await failPermanent(c, e.loaded.item.id, deps.workerId, e, { log: deps.log });
-    }
-  }
-}
+const SENATE_CHAMBER: RollChamber<VoteId, SenateVote, SenateMembers> = {
+  chamber: 'senate',
+  unit: 'votes',
+  noun: 'vote',
+  keyLabel: 'Senate vote',
+  parserVersion: PARSER_VERSION,
+  parse: parseSenateVote,
+  ParseError: SenateParseError,
+  dataError: (l, message) => new SenateDataError(l, message),
+  parseKey: parseVoteKey,
+  key: voteKey,
+  rowKey: (congress, session, vote) => voteKey({ congress, session, vote }),
+  idColumns: (id) => [id.congress, id.session, id.vote],
+  url: voteUrl,
+  check: checks.senate,
+  maxBytes: VOTE_MAX_BYTES,
+  missing: (url) => new SenateVoteMissingError(url),
+  validators: true,
+  mismatch: (id, vote, url) =>
+    vote.congress === id.congress && vote.session === id.session && vote.voteNumber === id.vote
+      ? null
+      : `${url} holds congress ${vote.congress} session ${vote.session} vote ${vote.voteNumber}, not ${voteKey(id)}`,
+  memberIds: (vote) => vote.votes.map((v) => v.lis),
+  members: unmatchedMembers,
+  memberProblem,
+  unmatchedFallback: (l, unmatched) => `${voteKey(l.id)}: ${unmatched} lis_member_ids unmatched at write time`,
+  recordDeadVoteDate: false,
+  upsertRollCallsSql,
+  rollCallParams: (votes) => {
+    const col = <T>(f: (l: SenateLoaded) => T) => votes.map(f);
+    return [
+      col((l) => l.id.congress), col((l) => l.id.session), col((l) => l.id.vote), col((l) => l.doc.voteDate),
+      col((l) => l.doc.voteTime), col((l) => l.doc.voteQuestion), col((l) => l.doc.voteResult),
+      col((l) => l.doc.totals.yea), col((l) => l.doc.totals.nay), col((l) => l.doc.totals.present),
+      col((l) => l.doc.totals.absent), col((l) => l.doc.documentRef), col((l) => l.doc.majorityRequirement),
+      col((l) => l.url), col((l) => l.sha256),
+    ];
+  },
+  upsertVotesSql: upsertSenateVotesSql,
+  pruneVotesSql,
+  partyTotalsSql,
+  // The in-item assertion: stored rows = <member> elements = the <count> block's sum. Never 100: a vote can have 99.
+  elements: (vote) => vote.members,
+  elementsLabel: 'member elements',
+  sumLabel: 'count sum',
+};
 
 /** vote.senate: a batch of votes, written in one transaction. */
 export function senateHandler(cfg: SenateConfig): KindHandler {
-  return {
-    kind: cfg.kind,
-    group: cfg.group,
-    phase: cfg.phase,
-    bucket: cfg.bucket,
-    batch: SENATE_BATCH,
-    leaseSeconds: SENATE_LEASE_SECONDS,
-    process: (items, c, deps) => processBatch(cfg, items, c, deps),
-  };
+  return rollHandler(cfg, SENATE_CHAMBER);
 }
 
 /** The kind and its two checks. The group's votes phase takes `senateEnqueue(cfg)` as (part of) its enqueue. */
