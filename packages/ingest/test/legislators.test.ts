@@ -20,12 +20,14 @@ import {
   type LegisConfig,
 } from '../src/sources/legislators';
 import {
+  historicalCutoff,
   LEGIS_FILES,
   LegisParseError,
   mapPerson,
   parseCommittees,
   parseLegislators,
   parseMemberships,
+  rosterCongress,
   type LegisFile,
 } from '../src/sources/legislators-parse';
 import committeesText from './fixtures/unitedstates.github.io/congress-legislators/committees-current.json?raw';
@@ -38,7 +40,8 @@ const bytes = (text: string) => new TextEncoder().encode(text);
 
 describe('congress-legislators mapping (the fixtures: real files, trimmed)', () => {
   const current = parseLegislators(bytes(currentText), LEGIS_FILES.current);
-  const historical = parseLegislators(bytes(historicalText), LEGIS_FILES.historical);
+  // The run's configured congresses before 2027-01-03: the 118th and 119th.
+  const historical = parseLegislators(bytes(historicalText), LEGIS_FILES.historical, historicalCutoff([118, 119]));
   const byId = new Map([...current, ...historical].map((m) => [m.bioguide, m]));
 
   it('maps a current member: names, every id, the latest term, active, website', () => {
@@ -110,24 +113,51 @@ describe('congress-legislators mapping (the fixtures: real files, trimmed)', () 
     expect(byId.get('R000618')!.terms.at(-1)).toMatchObject({ how: 'special-election', start: '2024-11-05' });
   });
 
-  it('keeps exactly the historical members with a term ending on or after 2023-01-03, as inactive', () => {
-    // The fixture: 10 people; 2023-01-03 itself is kept, 2022-12-31 (D000482) is not.
+  it('keeps exactly the historical members with a term ending after the earliest configured congress began, as inactive', () => {
+    // Everyone who served in the 118th or later: a term ending strictly after 2023-01-03 (Daniel, 2026-12-09).
+    expect(historicalCutoff([118, 119])).toBe('2023-01-03');
+    expect(historicalCutoff([119, 118, 120])).toBe('2023-01-03'); // the 120th joining changes nothing
+    // The fixture: 12 people. S001197 (2023-01-08, five days into the 118th) is kept; S000320, ending on 2023-01-03
+    // itself, and D000482 (2022-12-31) are not.
     expect(historical.map((m) => [m.bioguide, m.currentTermEnd])).toEqual([
-      ['S000320', '2023-01-03'],
+      ['S001197', '2023-01-08'],
+      ['S001191', '2025-01-03'],
       ['G000551', '2025-03-13'],
       ['M001190', '2026-03-23'],
     ]);
     expect(historical.every((m) => m.isActive === false)).toBe(true);
     expect(byId.get('G000551')!.fullName).toBe('Raúl M. Grijalva'); // \u escapes decoded
-    // Shelby's party switch rides on its term.
-    const switched = byId.get('S000320')!.terms.filter((t) => t.partyAffiliations !== null);
-    expect(switched).toHaveLength(1);
-    expect(switched[0].partyAffiliations).toEqual([
-      { start: '1993-01-05', end: '1994-11-09', party: 'Democrat' },
-      { start: '1994-11-09', end: '1999-01-03', party: 'Republican' },
-    ]);
     // Mullin went from the House to the Senate: his latest term decides chamber.
     expect(byId.get('M001190')).toMatchObject({ chamber: 'senate', district: null });
+    // Sinema's party switch rides on her last term.
+    const switched = byId.get('S001191')!.terms.filter((t) => t.partyAffiliations !== null);
+    expect(switched.map((t) => [t.start, t.party])).toEqual([['2019-01-03', 'Independent']]);
+    expect(switched[0].partyAffiliations).toEqual([
+      { start: '2019-01-03', end: '2022-12-08', party: 'Democrat' },
+      { start: '2022-12-09', end: '2025-01-03', party: 'Independent', caucus: 'Democrat' },
+    ]);
+    // The cutoff follows the configured range: from the 119th on, Sasse and Sinema (ending on 2025-01-03) are dropped.
+    expect(historicalCutoff([119, 120])).toBe('2025-01-03');
+    expect(parseLegislators(bytes(historicalText), LEGIS_FILES.historical, historicalCutoff([119, 120])).map((m) => m.bioguide))
+      .toEqual(['G000551', 'M001190']);
+  });
+
+  it('the roster congress: the newest configured congress in which some current term has started', () => {
+    // (1) Before 2027-01-03 the configured congresses are the 118th and 119th; the file shows 119th terms.
+    expect(rosterCongress(current, [118, 119])).toBe(119);
+    // (2) After 2027-01-03 (the 120th configured) while the file still shows only 119th terms: still the 119th, so
+    //     late edits to the 119th's rosters stay on it.
+    expect(rosterCongress(current, [118, 119, 120])).toBe(119);
+    // (3) The file shows 120th terms (mechanically: one senator's term starting 2027-01-03): the 120th.
+    const sworn = JSON.parse(currentText) as { terms: Record<string, unknown>[] }[];
+    sworn[0].terms.push({ ...sworn[0].terms.at(-1), start: '2027-01-03', end: '2033-01-03' });
+    const sworn120 = parseLegislators(bytes(JSON.stringify(sworn, null, 2)), LEGIS_FILES.current);
+    expect(rosterCongress(sworn120, [118, 119, 120])).toBe(120);
+    // ... but not before the 120th is configured (members-elect listed early): still the 119th.
+    expect(rosterCongress(sworn120, [118, 119])).toBe(119);
+    // (4) The membership bytes play no part: an early 120th roster while this file shows 119th terms is the 119th's.
+    // A file with no term in any configured congress can't be filed anywhere.
+    expect(() => rosterCongress(current, [901])).toThrow(/no term that started in a configured congress \(901\)/);
   });
 
   it('committees: code = thomas_id; subcommittees {parent}{sub thomas_id} under their parent', () => {
@@ -162,7 +192,7 @@ describe('congress-legislators mapping (the fixtures: real files, trimmed)', () 
 
   it('manifest keys: everyone kept, committees, subcommittees under parents, assignments of the congress', () => {
     const committees = parseCommittees(bytes(committeesText));
-    expect(manifestKeys.members([...current, ...historical])).toHaveLength(23);
+    expect(manifestKeys.members([...current, ...historical])).toHaveLength(24);
     expect(manifestKeys.committees(committees)).toEqual(['HSHA', 'JSTX', 'SSEV']);
     expect(manifestKeys.subcommittees(committees)).toEqual([
       'HSHA/HSHA08', 'HSHA/HSHA27', 'SSEV/SSEV10', 'SSEV/SSEV09', 'SSEV/SSEV08', 'SSEV/SSEV15',
@@ -180,20 +210,28 @@ describe('congress-legislators mapping (the fixtures: real files, trimmed)', () 
   });
 });
 
+/** Synthetic congress 901 stands for the 119th: dates move forward by 2 years per congress. */
+const YEAR_SHIFT = 2 * (901 - 119);
+/** A real date as the synthetic fixtures have it ('2025-01-03' → '3589-01-03'). */
+const shifted = (date: string) => `${Number(date.slice(0, 4)) + YEAR_SHIFT}${date.slice(4)}`;
+
 /**
  * The fixtures with every bioguide rewritten to a synthetic Z9nnnnn and every committee code prefixed Z9, so the
- * rows are this suite's alone in a shared database.
+ * rows are this suite's alone in a shared database; and every date in the legislators files moved forward by
+ * YEAR_SHIFT years, so the synthetic congresses 900–902 stand for the 118th–120th (the historical cutoff and the
+ * roster congress are taken from the dates).
  */
 function syntheticFixtures() {
   const all = currentText + historicalText + membershipText;
   const real = [...new Set([...all.matchAll(/"bioguide": "([A-Z]\d{6})"/g)].map((m) => m[1]))].sort();
   const z = new Map(real.map((b, i) => [b, `Z9${String(i + 1).padStart(5, '0')}`]));
   const ids = (text: string) => text.replace(/"([A-Z]\d{6})"/g, (whole, b: string) => (z.has(b) ? `"${z.get(b)}"` : whole));
+  const dates = (text: string) => text.replace(/"(\d{4}-\d{2}-\d{2})"/g, (_, d: string) => `"${shifted(d)}"`);
   return {
     z,
     files: {
-      [LEGIS_FILES.current]: ids(currentText),
-      [LEGIS_FILES.historical]: ids(historicalText),
+      [LEGIS_FILES.current]: dates(ids(currentText)),
+      [LEGIS_FILES.historical]: dates(ids(historicalText)),
       [LEGIS_FILES.committees]: committeesText.replace(/"thomas_id": "([A-Z]{4})"/g, '"thomas_id": "Z9$1"'),
       [LEGIS_FILES.membership]: ids(membershipText).replace(/^ {2}"([A-Z]{4}\d*)": \[/gm, '  "Z9$1": ['),
     } as Record<LegisFile, string>,
@@ -202,6 +240,8 @@ function syntheticFixtures() {
 
 describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
   const CONGRESS = 901;
+  /** The start of congress 900 (the 118th): historical people are kept if a term ends after it. */
+  const CUTOFF = shifted('2023-01-03');
   const kinds: string[] = [];
   const groups: string[] = [];
   const sources: string[] = [];
@@ -255,6 +295,17 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
       LegisFile,
       { body: string; etag: string }
     >;
+  /**
+   * An item's version: the parser version, then what the file's rows depend on besides its bytes (the historical
+   * file: the cutoff; the membership file: its congress), then the ETag. Defaults: the run's congresses [900, 901].
+   */
+  const versionOf = (file: LegisFile, etag: string, o: { cutoff?: string; congress?: number; parser?: number } = {}) => {
+    const qualifier =
+      file === LEGIS_FILES.historical ? `/kept-after-${o.cutoff ?? CUTOFF}`
+        : file === LEGIS_FILES.membership ? `/congress-${o.congress ?? CONGRESS}`
+          : '';
+    return `p${o.parser ?? PARSER_VERSION}${qualifier}:${etag}`;
+  };
   async function track(served: Record<LegisFile, { body: string }>) {
     for (const { body } of Object.values(served)) shas.add(await sha256Hex(bytes(body)));
   }
@@ -342,15 +393,18 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     const server = upstream(served);
     const [planned] = await plan(s, server.fetch);
 
-    // Armed: one item per file, version = ETag, pinned to the body's sha256; the membership file carries the congress.
+    // Armed: one item per file, version = ETag, pinned to the body's sha256. The historical file carries the cutoff
+    // (the start of the earliest congress, 900), the membership file the congress legislators-current.json reflects
+    // (901: its terms started in 901, none in a later configured congress).
     const armed = await items(s);
     expect(armed.map((i) => [i.natural_key, i.status, i.version, i.max_attempts])).toEqual(
-      Object.values(LEGIS_FILES).sort().map((f) => [f, 'pending', `p${PARSER_VERSION}:${served[f].etag}`, LEGIS_MAX_ATTEMPTS])
+      Object.values(LEGIS_FILES).sort().map((f) => [f, 'pending', versionOf(f, served[f].etag), LEGIS_MAX_ATTEMPTS])
     );
     for (const i of armed) {
       expect(i.payload).toEqual({
         sha256: await sha256Hex(bytes(served[i.natural_key as LegisFile].body)),
         ...(i.natural_key === LEGIS_FILES.membership ? { congress: CONGRESS } : {}),
+        ...(i.natural_key === LEGIS_FILES.historical ? { keepTermsEndingAfter: CUTOFF } : {}),
       });
     }
     const m = legisManifests(s.cfg);
@@ -361,7 +415,7 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     expect(manifests).toEqual([
       { source: m.assignments.source, scope: 'current', expected_count: 51 },
       { source: m.committees.source, scope: 'current', expected_count: 3 },
-      { source: m.members.source, scope: 'kept', expected_count: 23 },
+      { source: m.members.source, scope: 'kept', expected_count: 24 },
       { source: m.subcommittees.source, scope: 'current', expected_count: 6 },
     ]);
 
@@ -369,7 +423,7 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     expect((await items(s)).map((i) => i.status)).toEqual(['succeeded', 'succeeded', 'succeeded', 'succeeded']);
     expect(server.total()).toBe(4); // the items read their pinned bodies from R2
 
-    expect(await memberCount()).toBe(23);
+    expect(await memberCount()).toBe(24);
     const { rows: [cantwell] } = await admin.query(
       `SELECT first_name, last_name, full_name, nickname, fec_ids, lis_member_id, icpsr_id, wikidata_id, ballotpedia_id,
               opensecrets_id, govtrack_id, thomas_id, votesmart_id, party, state_code, chamber, district,
@@ -383,7 +437,7 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
       fec_ids: ['S8WA00194', 'H2WA01054'], lis_member_id: 'S275', icpsr_id: 39310, wikidata_id: 'Q22250',
       ballotpedia_id: 'Maria Cantwell', opensecrets_id: 'N00007836', govtrack_id: 300018, thomas_id: '00172',
       votesmart_id: 27122, party: 'Democrat', state_code: 'WA', chamber: 'senate', district: null,
-      start: '2025-01-03', end: '2031-01-03', is_active: true, website_url: 'https://www.cantwell.senate.gov',
+      start: shifted('2025-01-03'), end: shifted('2031-01-03'), is_active: true, website_url: 'https://www.cantwell.senate.gov',
       src_sha256: armed.find((i) => i.natural_key === LEGIS_FILES.current)!.payload.sha256,
     });
     // No FEC id: the empty array, never NULL.
@@ -395,15 +449,15 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     const { rows: active } = await admin.query<{ is_active: boolean; n: number }>(
       `SELECT is_active, count(*)::int AS n FROM members.members WHERE bioguide_id LIKE 'Z9%' GROUP BY 1 ORDER BY 1`
     );
-    expect(active).toEqual([{ is_active: false, n: 3 }, { is_active: true, n: 20 }]);
+    expect(active).toEqual([{ is_active: false, n: 4 }, { is_active: true, n: 20 }]);
     const { rows: [house] } = await admin.query(
       `SELECT chamber, district, state_code FROM members.members WHERE bioguide_id = $1`,
       [z.get('G000568')]
     );
     expect(house).toEqual({ chamber: 'house', district: '9', state_code: 'VA' });
 
-    // Terms: every term of everyone kept (104 current + 28 historical), house/senate, with the file's sha256.
-    expect(await count(`SELECT count(*)::int AS n FROM members.member_terms t JOIN members.members m ON m.id = t.member_id WHERE m.bioguide_id LIKE 'Z9%'`)).toBe(132);
+    // Terms: every term of everyone kept (104 current + 24 historical), house/senate, with the file's sha256.
+    expect(await count(`SELECT count(*)::int AS n FROM members.member_terms t JOIN members.members m ON m.id = t.member_id WHERE m.bioguide_id LIKE 'Z9%'`)).toBe(128);
     const { rows: terms } = await admin.query(
       `SELECT t.chamber, t.state_code, t.district, t.senate_class, t.party, to_char(t.start_date, 'YYYY-MM-DD') AS start,
               to_char(t.end_date, 'YYYY-MM-DD') AS end, t.how, t.party_affiliations
@@ -412,19 +466,24 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
       [[z.get('G000608'), z.get('C000127')]]
     );
     expect(terms.slice(0, 2)).toEqual([
-      { chamber: 'house', state_code: 'WA', district: 1, senate_class: null, party: 'Democrat', start: '1993-01-05', end: '1995-01-03', how: null, party_affiliations: null },
-      { chamber: 'senate', state_code: 'WA', district: null, senate_class: 1, party: 'Democrat', start: '2001-01-03', end: '2007-01-03', how: null, party_affiliations: null },
+      { chamber: 'house', state_code: 'WA', district: 1, senate_class: null, party: 'Democrat', start: shifted('1993-01-05'), end: shifted('1995-01-03'), how: null, party_affiliations: null },
+      { chamber: 'senate', state_code: 'WA', district: null, senate_class: 1, party: 'Democrat', start: shifted('2001-01-03'), end: shifted('2007-01-03'), how: null, party_affiliations: null },
     ]);
     expect(terms.at(-1)).toEqual({
       chamber: 'senate', state_code: 'SC', district: null, senate_class: 2, party: 'Republican',
-      start: '2026-07-14', end: '2027-01-03', how: 'appointment', party_affiliations: null,
+      start: shifted('2026-07-14'), end: shifted('2027-01-03'), how: 'appointment', party_affiliations: null,
     });
-    const { rows: [shelby] } = await admin.query(
+    const { rows: [sinema] } = await admin.query(
       `SELECT t.party_affiliations FROM members.member_terms t JOIN members.members m ON m.id = t.member_id
         WHERE m.bioguide_id = $1 AND t.party_affiliations IS NOT NULL`,
-      [z.get('S000320')]
+      [z.get('S001191')]
     );
-    expect(shelby.party_affiliations).toHaveLength(2);
+    expect(sinema.party_affiliations).toEqual([
+      { start: shifted('2019-01-03'), end: shifted('2022-12-08'), party: 'Democrat' },
+      { start: shifted('2022-12-09'), end: shifted('2025-01-03'), party: 'Independent', caucus: 'Democrat' },
+    ]);
+    // Kept: everyone with a term ending after the cutoff; not Shelby, whose last term ended on it.
+    expect(await count('SELECT count(*)::int AS n FROM members.members WHERE bioguide_id = ANY($1)', [[z.get('S000320'), z.get('D000482')]])).toBe(0);
 
     // Committees, subcommittees under their parents, and the congress's assignments.
     const { rows: committees } = await admin.query(
@@ -465,7 +524,7 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
       `INSERT INTO members.members (bioguide_id, first_name, last_name, full_name, party, state_code, chamber)
        VALUES ('Z9ZZZZY', 'No', 'Terms', 'No Terms', 'Democrat', 'WA', 'house')`
     );
-    expect(await missing(members.keyQuery, [z.get('C000127')!, z.get('S000320')!, 'Z9ZZZZY', 'Z9ZZZZZ'])).toEqual(['Z9ZZZZY', 'Z9ZZZZZ']);
+    expect(await missing(members.keyQuery, [z.get('C000127')!, z.get('S001197')!, 'Z9ZZZZY', 'Z9ZZZZZ'])).toEqual(['Z9ZZZZY', 'Z9ZZZZZ']);
     await admin.query(`DELETE FROM members.members WHERE bioguide_id = 'Z9ZZZZY'`);
     expect(await missing(top.keyQuery, ['Z9SSEV', 'Z9SSEV08'])).toEqual(['Z9SSEV08']);
     expect(await missing(subs.keyQuery, ['Z9SSEV/Z9SSEV08', 'Z9HSHA/Z9SSEV08'])).toEqual(['Z9HSHA/Z9SSEV08']);
@@ -484,12 +543,12 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     expect(assertions).toEqual([
       { check_name: m.assignments.source, expected: 51, actual: 51, passed: true },
       { check_name: m.committees.source, expected: 3, actual: 3, passed: true },
-      { check_name: m.members.source, expected: 23, actual: 23, passed: true },
+      { check_name: m.members.source, expected: 24, actual: 24, passed: true },
       { check_name: m.subcommittees.source, expected: 6, actual: 6, passed: true },
     ]);
   });
 
-  it('the membership file defers (60 s) until the current-legislators and committees items have succeeded', async () => {
+  it('the membership file waits (60 s) for the other three items without spending attempts', async () => {
     const s = await setup();
     const served = servedV1();
     await track(served);
@@ -502,7 +561,7 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     expect(await tick(s)).toMatchObject({ items: 1 });
     const deferred = await item(s, LEGIS_FILES.membership);
     expect(deferred).toMatchObject({
-      status: 'pending', attempts: 1, max_attempts: 20,
+      status: 'pending', attempts: 0, max_attempts: 20, // the wait gave its attempt back
       last_error: 'waiting for committees-current.json, legislators-current.json, legislators-historical.json to succeed',
     });
     expect(deferred.secs).toBeGreaterThan(50);
@@ -520,8 +579,37 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     ]);
     await admin.query('UPDATE ops.work_items SET run_after = NOW() WHERE kind = $1', [s.cfg.kind]);
     await drain(s);
-    expect(await item(s, LEGIS_FILES.membership)).toMatchObject({ status: 'succeeded', attempts: 2 });
+    expect(await item(s, LEGIS_FILES.membership)).toMatchObject({ status: 'succeeded', attempts: 1 });
     expect(await assignmentCount()).toBe(51);
+  });
+
+  it('dependency waits cost no attempt for 6 h from the run start; after that they count, so an outage still ends', async () => {
+    const s = await setup();
+    const served = servedV1();
+    await track(served);
+    const [planned] = await plan(s, upstream(served).fetch);
+    // The other three items are held back (their lane is busy, or upstream is down): only the membership file runs.
+    await admin.query(
+      `UPDATE ops.work_items SET run_after = NOW() + interval '1 day' WHERE kind = $1 AND natural_key <> $2`,
+      [s.cfg.kind, LEGIS_FILES.membership]
+    );
+    const waitOnce = async () => {
+      await admin.query('UPDATE ops.work_items SET run_after = NOW() WHERE kind = $1 AND natural_key = $2', [s.cfg.kind, LEGIS_FILES.membership]);
+      expect(await tick(s)).toMatchObject({ items: 1 });
+      return item(s, LEGIS_FILES.membership);
+    };
+    // More waits than max_attempts (20): with each counting, the 20th would dead-letter it after ~20 minutes.
+    for (let i = 0; i < LEGIS_MAX_ATTEMPTS + 5; i++) {
+      expect(await waitOnce()).toMatchObject({ status: 'pending', attempts: 0 });
+    }
+    // Six hours into the run, the waits count again: an outage that long ends in the dead list and fails the run.
+    await admin.query(`UPDATE ops.ingest_runs SET started_at = started_at - interval '6 hours 1 minute' WHERE run_id = $1`, [planned.runId]);
+    const counted = await waitOnce();
+    expect(counted).toMatchObject({ status: 'pending', attempts: 1 });
+    expect(counted.last_error).toMatch(/^waiting for .* to succeed \(the 6 h wait budget is spent: waits now count\)$/);
+    await admin.query('UPDATE ops.work_items SET attempts = max_attempts - 1 WHERE kind = $1 AND natural_key = $2', [s.cfg.kind, LEGIS_FILES.membership]);
+    expect(await waitOnce()).toMatchObject({ status: 'dead', attempts: LEGIS_MAX_ATTEMPTS });
+    expect(await assignmentCount()).toBe(0);
   });
 
   it('an unknown bioguide or committee code defers the whole membership file (6 h): no assignment is written', async () => {
@@ -543,7 +631,7 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     expect(deferred.secs).toBeGreaterThan(6 * 3600 - 60);
     expect(await assignmentCount()).toBe(0);
     // The rest of the file was loaded.
-    expect(await memberCount()).toBe(23);
+    expect(await memberCount()).toBe(24);
   });
 
   it('a changed file rewrites only the rows whose data changed; assignments it no longer lists are deleted', async () => {
@@ -615,9 +703,9 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
 
     const after = await items(s);
     const byFile = new Map(after.map((i) => [i.natural_key, i]));
-    expect(byFile.get(LEGIS_FILES.current)).toMatchObject({ run_id: second.run_id, version: `p${PARSER_VERSION}:W/"v2-current"`, result: { members: 19, terms: 103 } });
+    expect(byFile.get(LEGIS_FILES.current)).toMatchObject({ run_id: second.run_id, version: versionOf(LEGIS_FILES.current, 'W/"v2-current"'), result: { members: 19, terms: 103 } });
     expect(byFile.get(LEGIS_FILES.committees)).toMatchObject({ run_id: second.run_id, result: { skipped: 'unchanged' } });
-    expect(byFile.get(LEGIS_FILES.historical)).toMatchObject({ run_id: first.run_id, version: `p${PARSER_VERSION}:${servedV1()[LEGIS_FILES.historical].etag}` });
+    expect(byFile.get(LEGIS_FILES.historical)).toMatchObject({ run_id: first.run_id, version: versionOf(LEGIS_FILES.historical, servedV1()[LEGIS_FILES.historical].etag) });
     expect(byFile.get(LEGIS_FILES.membership)).toMatchObject({ run_id: first.run_id });
     expect((await admin.query(`SELECT code, xmin::text FROM members.committees WHERE code LIKE 'Z9%' ORDER BY code`)).rows).toEqual(committeesBefore);
 
@@ -630,7 +718,7 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     expect(manifests).toEqual([
       { source: m.assignments.source, expected_count: 51 },
       { source: m.committees.source, expected_count: 3 },
-      { source: m.members.source, expected_count: 22 },
+      { source: m.members.source, expected_count: 23 },
       { source: m.subcommittees.source, expected_count: 6 },
     ]);
 
@@ -640,48 +728,73 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
       'SELECT count(*)::int AS n FROM members.member_terms t JOIN members.members m ON m.id = t.member_id WHERE m.bioguide_id = $1',
       [dropped]
     )).toBe(1);
-    expect(await memberCount()).toBe(23);
+    expect(await memberCount()).toBe(24);
   });
 
-  it('a membership body keeps the congress it was first armed for: the same bytes after the rollover stay on it, changed bytes go to the new one', async () => {
-    // The run's congresses move from [900, 901] to [901, 902], as configuredCongresses does on January 3.
-    let congresses = [CONGRESS - 1, CONGRESS];
+  /**
+   * legislators-current.json once the next congress is sworn in, mechanically: the first person gets a term starting
+   * on the start of congress 902 (the 120th's 2027-01-03, shifted).
+   */
+  const sworn902 = (body: string) => {
+    const people = JSON.parse(body) as { terms: Record<string, unknown>[] }[];
+    people[0].terms.push({ ...people[0].terms.at(-1), start: shifted('2027-01-03'), end: shifted('2033-01-03') });
+    return JSON.stringify(people, null, 2);
+  };
+
+  it('assignments are filed under the congress legislators-current.json reflects, not the calendar', async () => {
+    let congresses = [CONGRESS - 1, CONGRESS]; // before January 3: 900 and 901 (the 118th and 119th)
     const s = await setup(() => congresses);
     const served = servedV1();
     await track(served);
-    expect((await fullRun(s, upstream(served).fetch)).status).toBe('succeeded');
-    expect(await assignmentCount()).toBe(51);
-    const nextCongress = () => count('SELECT count(*)::int AS n FROM members.committee_memberships WHERE congress = $1', [CONGRESS + 1]);
+    const assignmentsIn = (congress: number) =>
+      count('SELECT count(*)::int AS n FROM members.committee_memberships WHERE congress = $1', [congress]);
+    const manifestCount = async (runId: string) =>
+      (await admin.query<{ expected_count: number; keys_r2_key: string }>(
+        'SELECT expected_count::int FROM ops.source_manifests WHERE run_id = $1 AND source = $2',
+        [runId, legisManifests(s.cfg).assignments.source]
+      )).rows[0].expected_count;
 
-    // A Pages rebuild on January 3: the same bytes (still the old congress's rosters) under a new ETag. They stay
-    // labelled 901: the item is re-armed (new version) on 901, skips, and the run's assignments manifest is on 901.
-    congresses = [CONGRESS, CONGRESS + 1];
-    served[LEGIS_FILES.membership] = { body: served[LEGIS_FILES.membership].body, etag: 'W/"v2-membership"' };
+    // (1) Before January 3, the file shows 901's terms: 901.
+    const first = await fullRun(s, upstream(served).fetch);
+    expect(first.status).toBe('succeeded');
+    expect(await item(s, LEGIS_FILES.membership)).toMatchObject({ payload: { congress: CONGRESS }, result: { congress: CONGRESS, assignments: 51 } });
+
+    // (2) January 3: 902 is configured, but legislators-current.json still shows only 901's terms. Upstream edits the
+    // 901 rosters (mechanically: one assignment fewer). They are 901's: 901 has 50, 902 nothing.
+    congresses = [CONGRESS - 1, CONGRESS, CONGRESS + 1];
+    const membership = JSON.parse(files[LEGIS_FILES.membership]) as Record<string, unknown[]>;
+    membership.Z9HSHA08.shift();
+    served[LEGIS_FILES.membership] = { body: JSON.stringify(membership, null, 2), etag: 'W/"v2-membership"' };
+    await track(served);
     const second = await fullRun(s, upstream(served).fetch);
     expect(second).toMatchObject({ status: 'succeeded', phase: 'done' });
     expect(await item(s, LEGIS_FILES.membership)).toMatchObject({
-      status: 'succeeded', run_id: second.run_id, payload: { congress: CONGRESS }, result: { skipped: 'unchanged' },
+      run_id: second.run_id, version: versionOf(LEGIS_FILES.membership, 'W/"v2-membership"'),
+      payload: { congress: CONGRESS }, result: { congress: CONGRESS, assignments: 50 },
     });
-    expect(await nextCongress()).toBe(0);
-    expect(await assignmentCount()).toBe(51);
-    const { rows: [manifest] } = await admin.query<{ expected_count: number }>(
-      'SELECT expected_count::int FROM ops.source_manifests WHERE run_id = $1 AND source = $2',
-      [second.run_id, legisManifests(s.cfg).assignments.source]
-    );
-    expect(manifest.expected_count).toBe(51);
+    expect([await assignmentsIn(CONGRESS), await assignmentsIn(CONGRESS + 1)]).toEqual([50, 0]);
+    expect(await manifestCount(second.run_id)).toBe(50);
 
-    // Changed bytes (the new congress's rosters; mechanically: one assignment fewer) are the new congress's.
-    const membership = JSON.parse(files[LEGIS_FILES.membership]) as Record<string, unknown[]>;
-    membership.Z9HSHA08.shift();
-    served[LEGIS_FILES.membership] = { body: JSON.stringify(membership, null, 2), etag: 'W/"v3-membership"' };
+    // (3) legislators-current.json shows 902's terms; the membership bytes are unchanged. The same bytes are now
+    // 902's: the item is re-armed (its version names the congress) and writes them, although ops.source_files
+    // already has them (from 901). 901 keeps its rows.
+    served[LEGIS_FILES.current] = { body: sworn902(files[LEGIS_FILES.current]), etag: 'W/"v2-current"' };
     await track(served);
     const third = await fullRun(s, upstream(served).fetch);
     expect(third).toMatchObject({ status: 'succeeded', phase: 'done' });
     expect(await item(s, LEGIS_FILES.membership)).toMatchObject({
-      run_id: third.run_id, payload: { congress: CONGRESS + 1 }, result: { congress: CONGRESS + 1, assignments: 50 },
+      run_id: third.run_id, version: versionOf(LEGIS_FILES.membership, 'W/"v2-membership"', { congress: CONGRESS + 1 }),
+      payload: { congress: CONGRESS + 1 }, result: { congress: CONGRESS + 1, assignments: 50 },
     });
-    expect(await nextCongress()).toBe(50);
-    expect(await assignmentCount()).toBe(51); // the earlier congress keeps its rows
+    expect([await assignmentsIn(CONGRESS), await assignmentsIn(CONGRESS + 1)]).toEqual([50, 50]);
+    expect(await manifestCount(third.run_id)).toBe(50);
+
+    // Nothing changed: nothing is re-armed.
+    const fourth = await fullRun(s, upstream(served).fetch);
+    expect(fourth.status).toBe('succeeded');
+    expect((await items(s)).map((i) => i.run_id)).toEqual(
+      Object.values(LEGIS_FILES).sort().map((f) => (f === LEGIS_FILES.current || f === LEGIS_FILES.membership ? third.run_id : first.run_id))
+    );
   });
 
   it('a body that comes back after a newer one died is written to the newer congress, not skipped', async () => {
@@ -691,9 +804,10 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     await track(served);
     expect((await fullRun(s, upstream(served).fetch)).status).toBe('succeeded'); // bytes A on 901
 
-    // After the rollover, bytes B (mechanically: one unknown bioguide) are armed for 902 and never written: the
-    // item dies and the run is failed.
-    congresses = [CONGRESS, CONGRESS + 1];
+    // After the rollover legislators-current.json shows 902's terms, and bytes B (mechanically: one unknown
+    // bioguide) are armed for 902 and never written: the item dies and the run is failed.
+    congresses = [CONGRESS - 1, CONGRESS, CONGRESS + 1];
+    served[LEGIS_FILES.current] = { body: sworn902(files[LEGIS_FILES.current]), etag: 'W/"v2-current"' };
     const original = served[LEGIS_FILES.membership].body;
     served[LEGIS_FILES.membership] = {
       body: original.replace(`"bioguide": "${z.get('C001047')}"`, '"bioguide": "Z9ZZZZZ"'), etag: 'W/"v2-membership"',
@@ -712,6 +826,50 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     expect(await item(s, LEGIS_FILES.membership)).toMatchObject({
       status: 'succeeded', payload: { congress: CONGRESS + 1 }, result: { congress: CONGRESS + 1, assignments: 51 },
     });
+  });
+
+  it('the historical cutoff follows the configured congresses: extending them back re-arms the file and writes the people it now keeps', async () => {
+    // Congresses 901 and 902 only: the cutoff is 901's start, so Sasse (out five days into 900) and Sinema (out on
+    // 901's first day) aren't kept.
+    let congresses = [CONGRESS, CONGRESS + 1];
+    const s = await setup(() => congresses);
+    const served = servedV1();
+    await track(served);
+    expect((await fullRun(s, upstream(served).fetch)).status).toBe('succeeded');
+    expect(await item(s, LEGIS_FILES.historical)).toMatchObject({
+      version: versionOf(LEGIS_FILES.historical, served[LEGIS_FILES.historical].etag, { cutoff: shifted('2025-01-03') }),
+      result: { members: 2 },
+    });
+    expect(await memberCount()).toBe(22);
+
+    // The range is extended back to 900: same bytes, same ETag. The item is re-armed with the new cutoff, forced
+    // (skip rule 2 would see unchanged bytes). This run dies before the item runs (held back here).
+    congresses = [CONGRESS - 1, CONGRESS, CONGRESS + 1];
+    const [second] = await plan(s, upstream(served).fetch);
+    expect(await item(s, LEGIS_FILES.historical)).toMatchObject({
+      status: 'pending', run_id: second.runId, version: versionOf(LEGIS_FILES.historical, served[LEGIS_FILES.historical].etag),
+      payload: { keepTermsEndingAfter: CUTOFF, force: true },
+    });
+    // The other three files were not re-armed.
+    expect((await items(s)).filter((i) => i.run_id === second.runId).map((i) => i.natural_key)).toEqual([LEGIS_FILES.historical]);
+    await failRun(admin, second.runId, 'test: the run died');
+
+    // The next run sees the same bytes under a new ETag: the item is re-armed again with the same cutoff, and keeps the
+    // force it never used. It rewrites the file, so the run's 24-person manifest is met.
+    served[LEGIS_FILES.historical] = { body: served[LEGIS_FILES.historical].body, etag: 'W/"v2-historical"' };
+    const third = await fullRun(s, upstream(served).fetch);
+    expect(third).toMatchObject({ status: 'succeeded', phase: 'done' });
+    expect(await item(s, LEGIS_FILES.historical)).toMatchObject({
+      status: 'succeeded', run_id: third.run_id, version: versionOf(LEGIS_FILES.historical, 'W/"v2-historical"'),
+      payload: { keepTermsEndingAfter: CUTOFF, force: true }, result: { members: 4 },
+    });
+    expect(await memberCount()).toBe(24);
+
+    // Once it has run, a new ETag on the same bytes is not forced again: it skips.
+    served[LEGIS_FILES.historical] = { body: served[LEGIS_FILES.historical].body, etag: 'W/"v3-historical"' };
+    expect((await fullRun(s, upstream(served).fetch)).status).toBe('succeeded');
+    expect(await item(s, LEGIS_FILES.historical)).toMatchObject({ payload: { keepTermsEndingAfter: CUTOFF }, result: { skipped: 'unchanged' } });
+    expect((await item(s, LEGIS_FILES.historical)).payload.force).toBeUndefined();
   });
 
   it('a PARSER_VERSION bump re-arms all four items, which rewrite from R2 with no new download; the next run skips them', async () => {
@@ -739,7 +897,7 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     );
     const after = await items(s);
     expect(after.map((i) => [i.natural_key, i.status, i.run_id, i.version, 'skipped' in (i.result ?? {})])).toEqual(
-      Object.values(LEGIS_FILES).sort().map((f) => [f, 'succeeded', second.run_id, `p${bumped}:${served[f].etag}`, false])
+      Object.values(LEGIS_FILES).sort().map((f) => [f, 'succeeded', second.run_id, versionOf(f, served[f].etag, { parser: bumped }), false])
     );
     // Every term rewritten by the new parser; ops.source_files at the new version.
     const rewritten = await termXmins();
@@ -769,7 +927,7 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     );
     await drain(s);
     const waiting = await item(s, LEGIS_FILES.membership);
-    expect(waiting).toMatchObject({ status: 'pending', attempts: 1, last_error: 'waiting for legislators-historical.json to succeed' });
+    expect(waiting).toMatchObject({ status: 'pending', attempts: 0, last_error: 'waiting for legislators-historical.json to succeed' });
     expect(waiting.secs).toBeLessThanOrEqual(60);
     expect(await assignmentCount()).toBe(0);
 
@@ -777,8 +935,52 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     await drain(s);
     await admin.query('UPDATE ops.work_items SET run_after = NOW() WHERE kind = $1', [s.cfg.kind]);
     await drain(s);
-    expect(await item(s, LEGIS_FILES.membership)).toMatchObject({ status: 'succeeded', attempts: 2 });
+    expect(await item(s, LEGIS_FILES.membership)).toMatchObject({ status: 'succeeded', attempts: 1 });
     expect(await assignmentCount()).toBe(51);
+  });
+
+  /** Mechanical rewrites of one person in the synthetic legislators-current.json that the database refuses. */
+  const refused: { name: string; rewrite: (person: { id: { bioguide: string }; name: Record<string, unknown>; terms: Record<string, unknown>[] }) => void; error: RegExp }[] = [
+    {
+      name: 'an unknown state code (23503, a foreign key)',
+      rewrite: (p) => { for (const t of p.terms) t.state = 'ZZ'; },
+      error: /writing members\.members: SQLSTATE 23503, constraint members_state_code_fkey: .*\(Key \(state_code\)=\(ZZ\) is not present in table "states"\.\); bioguide Z9\d{5}$/,
+    },
+    {
+      name: 'a negative district on an earlier term (23514, a check)',
+      rewrite: (p) => { p.terms[0].district = -1; },
+      error: /writing members\.member_terms: SQLSTATE 23514, constraint member_terms_district_check: .*; bioguide Z9\d{5}$/,
+    },
+    {
+      name: 'a term listed twice (23505, a unique key)',
+      rewrite: (p) => { p.terms.push({ ...p.terms[0] }); },
+      error: /writing members\.member_terms: SQLSTATE 23505, constraint member_terms_member_id_chamber_start_date_key: .*; bioguide Z9\d{5}$/,
+    },
+    {
+      name: 'a nickname longer than its column (22001, a data exception)',
+      rewrite: (p) => { p.name.nickname = 'N'.repeat(51); },
+      error: /writing members\.members: SQLSTATE 22001: value too long for type character varying\(50\)$/,
+    },
+  ];
+
+  it.each(refused)('a body the database refuses for its data dead-letters on the first attempt, naming why: $name', async ({ rewrite, error }) => {
+    const s = await setup();
+    const served = servedV1();
+    const people = JSON.parse(files[LEGIS_FILES.current]) as Parameters<typeof rewrite>[0][];
+    const culprit = people.find((p) => p.id.bioguide === z.get('G000568'))!; // a House member with eight terms
+    rewrite(culprit);
+    served[LEGIS_FILES.current] = { body: JSON.stringify(people, null, 2), etag: 'W/"v1-refused"' };
+    await track(served);
+    await plan(s, upstream(served).fetch);
+    // Only the current file runs.
+    await admin.query(`UPDATE ops.work_items SET run_after = NOW() + interval '1 day' WHERE kind = $1 AND natural_key <> $2`, [s.cfg.kind, LEGIS_FILES.current]);
+    expect(await tick(s)).toMatchObject({ items: 1 });
+    const dead = await item(s, LEGIS_FILES.current);
+    expect(dead).toMatchObject({ status: 'dead', attempts: 1 });
+    expect(dead.last_error).toMatch(/^LegisDataError: legislators-current\.json: /);
+    expect(dead.last_error).toMatch(error);
+    if (/bioguide/.test(error.source)) expect(dead.last_error!.endsWith(`bioguide ${culprit.id.bioguide}`)).toBe(true);
+    expect(await memberCount()).toBe(0); // the transaction rolled back
   });
 
   it('a bioguide in both the current and the historical file fails the run before any item is armed', async () => {

@@ -18,6 +18,11 @@ export function houseYear(congress: number, session: 1 | 2): number {
   return 2 * congress + 1787 + (session - 1);
 }
 
+/** The day a congress begins, `YYYY-MM-DD`: January 3 of its first session's year (when congressOn turns over). */
+export function congressStart(congress: number): string {
+  return `${houseYear(congress, 1)}-01-03`;
+}
+
 /** Every congress from the 118th through the current one, so the 120th stays planned after the 121st begins. */
 export function configuredCongresses(date: Date): number[] {
   const cur = congressOn(date);

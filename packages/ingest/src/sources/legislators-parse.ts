@@ -3,6 +3,7 @@
  * and ID crosswalk, committees and subcommittees, and committee assignments. `legislators.ts` arms and writes them;
  * later tasks (votes, the FEC scope) reuse the mapping.
  */
+import { congressStart } from '../calendar';
 import { JsonArrayStreamError, jsonArrayElements } from '../parse/json-array-stream';
 
 export const LEGIS_FILES = {
@@ -12,9 +13,6 @@ export const LEGIS_FILES = {
   membership: 'committee-membership-current.json',
 } as const;
 export type LegisFile = (typeof LEGIS_FILES)[keyof typeof LEGIS_FILES];
-
-/** Historical members are kept only if some term of theirs ends on or after this date. */
-export const KEEP_TERMS_ENDING_FROM = '2023-01-03';
 
 /** The body can't be mapped: retrying won't help, so the item dead-letters at once. */
 export class LegisParseError extends Error {
@@ -170,18 +168,41 @@ export function mapPerson(person: RawPerson, isActive: boolean): MemberRow {
   };
 }
 
-/** Kept from the historical file: someone with any term ending on or after 2023-01-03. */
-function keptHistorical(person: RawPerson): boolean {
-  return (person.terms ?? []).some((t) => typeof t.end === 'string' && t.end >= KEEP_TERMS_ENDING_FROM);
+/**
+ * The historical file keeps people with a term ending strictly after this date: the start of the earliest
+ * configured congress (2023-01-03, the 118th, while the 118th is the first). Everyone who served in that congress or
+ * later; the 117th's terms, which end on 2023-01-03 itself, are not (Daniel, 2026-12-09).
+ */
+export function historicalCutoff(congresses: readonly number[]): string {
+  if (congresses.length === 0) throw new LegisParseError('no configured congresses to take the historical cutoff from');
+  return congressStart(Math.min(...congresses));
+}
+
+function keptHistorical(person: RawPerson, keepTermsEndingAfter: string): boolean {
+  return (person.terms ?? []).some((t) => typeof t.end === 'string' && t.end > keepTermsEndingAfter);
 }
 
 /**
  * The people of a legislators file, element by element through the streaming splitter (the historical file is
- * 13.5 MB). The current file keeps everyone (active); the historical file only people with a term ending on or
- * after 2023-01-03 (inactive).
+ * 13.5 MB). The current file keeps everyone (active); the historical file only people with a term ending after
+ * `keepTermsEndingAfter` (inactive; see historicalCutoff).
  */
-export function parseLegislators(bytes: Uint8Array, file: typeof LEGIS_FILES.current | typeof LEGIS_FILES.historical): MemberRow[] {
+export function parseLegislators(bytes: Uint8Array, file: typeof LEGIS_FILES.current): MemberRow[];
+export function parseLegislators(bytes: Uint8Array, file: typeof LEGIS_FILES.historical, keepTermsEndingAfter: string): MemberRow[];
+export function parseLegislators(
+  bytes: Uint8Array,
+  file: typeof LEGIS_FILES.current | typeof LEGIS_FILES.historical,
+  keepTermsEndingAfter?: string
+): MemberRow[];
+export function parseLegislators(
+  bytes: Uint8Array,
+  file: typeof LEGIS_FILES.current | typeof LEGIS_FILES.historical,
+  keepTermsEndingAfter?: string
+): MemberRow[] {
   const active = file === LEGIS_FILES.current;
+  if (!active && (keepTermsEndingAfter === undefined || !DATE.test(keepTermsEndingAfter))) {
+    throw new LegisParseError(`${file}: no cutoff date to keep people by`);
+  }
   const rows: MemberRow[] = [];
   const seen = new Set<string>();
   for (const text of elements(bytes, file)) {
@@ -191,13 +212,31 @@ export function parseLegislators(bytes: Uint8Array, file: typeof LEGIS_FILES.cur
     } catch {
       throw new LegisParseError(`${file}: an element is not JSON`);
     }
-    if (!active && !keptHistorical(person)) continue;
+    if (!active && !keptHistorical(person, keepTermsEndingAfter!)) continue;
     const row = mapPerson(person, active);
     if (seen.has(row.bioguide)) throw new LegisParseError(`${file}: ${row.bioguide} appears twice`);
     seen.add(row.bioguide);
     rows.push(row);
   }
   return rows;
+}
+
+/**
+ * The congress legislators-current.json reflects, which its committee assignments are filed under: the newest
+ * configured congress in which some current member's term has started. Before 2027-01-03 only the 118th and 119th
+ * are configured, so the 119th; afterwards the 120th once the file shows terms starting on or after 2027-01-03,
+ * and the 119th until then (late edits to the 119th's rosters stay on it). The membership bytes play no part.
+ */
+export function rosterCongress(current: readonly MemberRow[], congresses: readonly number[]): number {
+  let latestStart = '';
+  for (const m of current) for (const t of m.terms) if (t.start > latestStart) latestStart = t.start;
+  const started = congresses.filter((c) => congressStart(c) <= latestStart);
+  if (started.length === 0) {
+    throw new LegisParseError(
+      `${LEGIS_FILES.current} has no term that started in a configured congress (${[...congresses].sort((a, b) => a - b).join(', ')})`
+    );
+  }
+  return Math.max(...started);
 }
 
 function* elements(bytes: Uint8Array, file: string): Generator<string> {

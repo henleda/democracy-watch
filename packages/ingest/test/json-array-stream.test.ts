@@ -29,7 +29,7 @@ describe('the streaming top-level JSON array splitter', () => {
 
   it('emits exactly the elements JSON.parse sees, whatever the chunking', () => {
     const expected = (JSON.parse(tricky) as unknown[]).map((e) => JSON.stringify(e));
-    expect(expected).toHaveLength(10);
+    expect(expected).toHaveLength(12);
     for (const size of CHUNK_SIZES) {
       const got = split(tricky, size);
       expect(got.map((t) => JSON.stringify(JSON.parse(t))), `chunk size ${size}`).toEqual(expected);

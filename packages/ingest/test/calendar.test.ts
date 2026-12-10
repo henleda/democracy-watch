@@ -1,9 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { configuredCongresses, congressOn, emptyIsOk, houseYear, sessionsToPlan } from '../src/calendar';
+import { configuredCongresses, congressOn, congressStart, emptyIsOk, houseYear, sessionsToPlan } from '../src/calendar';
 
 const at = (iso: string) => new Date(iso);
 
 describe('the congress calendar', () => {
+  it('congressStart is January 3 of the first session year, the day congressOn turns over', () => {
+    expect(congressStart(118)).toBe('2023-01-03');
+    expect(congressStart(119)).toBe('2025-01-03');
+    expect(congressStart(120)).toBe('2027-01-03');
+    for (const c of [118, 119, 120, 901]) {
+      expect(congressOn(new Date(`${congressStart(c)}T00:00:00Z`))).toBe(c);
+      expect(congressOn(new Date(Date.parse(`${congressStart(c)}T00:00:00Z`) - 1))).toBe(c - 1);
+    }
+  });
+
   it('a congress starts on January 3 of the odd year (UTC)', () => {
     expect(congressOn(at('2027-01-02T23:59:59.999Z'))).toBe(119);
     expect(congressOn(at('2027-01-02T12:00:00Z'))).toBe(119);
