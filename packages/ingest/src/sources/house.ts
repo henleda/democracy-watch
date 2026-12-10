@@ -801,5 +801,5 @@ export function houseHandler(cfg: HouseConfig): KindHandler {
 /** The kind and its two checks. The group's votes phase takes `houseEnqueue(cfg)` as its enqueue. */
 export function registerHouse(registry: Registry, cfg: HouseConfig): void {
   registry.registerKind(houseHandler(cfg));
-  for (const check of houseChecks(cfg)) registry.registerCheck(check);
+  for (const check of houseChecks(cfg)) registry.registerCheck(cfg.group, check);
 }

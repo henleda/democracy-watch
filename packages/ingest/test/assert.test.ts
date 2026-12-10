@@ -101,7 +101,7 @@ describe.skipIf(!DB_TESTS)('key-set assertions against Postgres', () => {
         { name: 'assert' },
       ],
     });
-    registry.registerCheck({
+    registry.registerCheck(group, {
       name: 'keys',
       source,
       keyQuery: `SELECT 1 FROM ops.source_files s WHERE s.source = '${rowsSource}' AND s.natural_key = k`,
@@ -223,7 +223,7 @@ describe.skipIf(!DB_TESTS)('key-set assertions against Postgres', () => {
       const registry = new Registry({ stepKind: newKind('step'), assertKind: newKind('assert') });
       // 'list' forgets putManifest; a check is registered, so only the missing manifest can stop the run.
       registry.defineGroup({ name: group, noManifests, phases: [{ name: 'list' }, { name: 'assert' }] });
-      registry.registerCheck({ name: 'keys', source: itName('source'), keyQuery: 'SELECT 1' });
+      registry.registerCheck(group, { name: 'keys', source: itName('source'), keyQuery: 'SELECT 1' });
       const [{ runId }] = await runPlanner(admin, deps(), registry, { groups: [group] });
       return { registry, runId, group };
     };
@@ -238,6 +238,47 @@ describe.skipIf(!DB_TESTS)('key-set assertions against Postgres', () => {
     const optOut = await plan(true);
     expect((await runFinalizer(admin, deps(), optOut.registry, { reapKinds: kinds })).runs).toEqual([
       { runId: optOut.runId, group: optOut.group, phase: 'done', outcome: 'finished' },
+    ]);
+  });
+
+  it('a check registered for the run\'s group that the run recorded no manifest for fails it, naming the check, unless optional', async () => {
+    const plan = async (optional?: string) => {
+      const group = itName('group');
+      groups.push(group);
+      const recorded = itName('recorded');
+      const forgotten = itName('forgotten');
+      sources.push(recorded, forgotten);
+      const registry = new Registry({ stepKind: newKind('step'), assertKind: newKind('assert') });
+      // 'list' records the manifest of one source and forgets the other's.
+      registry.defineGroup({
+        name: group,
+        phases: [
+          { name: 'list', enqueue: async (c, run, ctx) => void (await putManifest(c, ctx.deps, { runId: run.run_id, source: recorded, scope: 's', keys: ['a'] })) },
+          { name: 'assert' },
+        ],
+      });
+      registry.registerCheck(group, { name: recorded, source: recorded, keyQuery: 'SELECT 1' });
+      registry.registerCheck(group, { name: forgotten, source: forgotten, keyQuery: 'SELECT 1', optional });
+      // A check of another group is not this run's business.
+      registry.registerCheck(itName('other-group'), { name: itName('other'), source: itName('other'), keyQuery: 'SELECT 1' });
+      const [{ runId }] = await runPlanner(admin, deps(), registry, { groups: [group] });
+      return { registry, runId, group, forgotten };
+    };
+    const required = await plan();
+    expect((await runFinalizer(admin, deps(), required.registry, { reapKinds: kinds })).runs).toEqual([
+      { runId: required.runId, group: required.group, phase: 'assert', outcome: 'failed' },
+    ]);
+    expect((await getRun(admin, required.runId))!.error).toBe(
+      `run ${required.runId} recorded no manifest for registered check(s) ${required.forgotten} (source ${required.forgotten}); nothing would assert them`
+    );
+    expect(await assertion(required.runId)).toEqual([]);
+
+    // Marked optional, with its reason: the run is judged on the checks it did record.
+    const optional = await plan('only some runs list it (test)');
+    await runFinalizer(admin, deps(), optional.registry, { reapKinds: kinds });
+    expect(await drain(optional.registry)).toMatchObject({ items: 1 });
+    expect((await runFinalizer(admin, deps(), optional.registry, { reapKinds: kinds })).runs).toEqual([
+      { runId: optional.runId, group: optional.group, phase: 'done', outcome: 'finished' },
     ]);
   });
 

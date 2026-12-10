@@ -787,5 +787,5 @@ export function legisHandler(cfg: LegisConfig): KindHandler {
 /** The kind and its four checks. The group's phase takes `legisEnqueue(cfg)` as its enqueue. */
 export function registerLegislators(registry: Registry, cfg: LegisConfig): void {
   registry.registerKind(legisHandler(cfg));
-  for (const check of legisChecks(cfg)) registry.registerCheck(check);
+  for (const check of legisChecks(cfg)) registry.registerCheck(cfg.group, check);
 }

@@ -1,6 +1,16 @@
+import { env } from 'cloudflare:test';
+import type { UpsertWorkItem } from '@democracy-watch/shared/ledger';
+import type { Client } from 'pg';
 import { describe, expect, it } from 'vitest';
 import type { KindHandler } from '../src/lanes';
 import { laneKinds, Registry, registry, UnknownGroupError } from '../src/registry';
+import type { Run } from '../src/runs';
+import { CONGRESS_API_BASE_URL, rollUrl } from '../src/sources/house';
+import { menuUrl } from '../src/sources/senate';
+import roll010 from './fixtures/clerk.house.gov/evs/2025/roll010.xml?raw';
+import roll999 from './fixtures/clerk.house.gov/evs/2025/roll999.xml?raw';
+import menuText from './fixtures/www.senate.gov/legislative/LIS/roll_call_lists/vote_menu_119_2.xml?raw';
+import { fakeDb, fixtureServer, testDeps, type Route } from './helpers';
 
 const handler = (kind: string, group: string, phase: string): KindHandler => ({
   kind, group, phase, bucket: null, batch: 1, leaseSeconds: 60, process: async () => {},
@@ -60,6 +70,54 @@ describe('the kind registry', () => {
     expect(registry.checksFor('senate.lis.votes').map((c) => c.name)).toEqual(['senate.lis.votes', 'senate.lis.unmapped_vote_types']);
   });
 
+  it('production: the votes phase enqueue runs both chambers\' enqueues, so the run records both manifests', async () => {
+    // Offline: synthetic congress 901 (session 1 is 3589), upstream injected, the database a recording fake.
+    const now = new Date('3589-03-01T09:00:00Z');
+    const clerk: Route = (req) => {
+      const roll = Number(/roll(\d+)\.xml$/.exec(req.url)![1]);
+      const bytes = new TextEncoder().encode(roll <= 2 ? roll010 : roll999);
+      const end = Math.min(255, bytes.length - 1);
+      return new Response(bytes.slice(0, end + 1), {
+        status: 206, headers: { 'content-range': `bytes 0-${end}/${bytes.length}`, 'content-type': 'application/xml' },
+      });
+    };
+    // The real 119/2 menu as 901/1 with its votes 1 and 2 (mechanically rewritten).
+    const menu = menuText
+      .replace(/<congress>\d+<\/congress>/, '<congress>901</congress>')
+      .replace(/<session>\d<\/session>/, '<session>1</session>')
+      .replace(/<congress_year>\d+<\/congress_year>/, '<congress_year>3589</congress_year>')
+      .replace(/\s*<vote>\s*<vote_number>(\d+)<\/vote_number>[\s\S]*?<\/vote>/g, (b, n: string) => (Number(n) <= 2 ? b : ''));
+    const server = fixtureServer({
+      ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => [rollUrl({ congress: 901, session: 1, roll: i + 1 }), clerk])),
+      [`${CONGRESS_API_BASE_URL}house-vote/901/1?limit=1&format=json`]: () =>
+        new Response(JSON.stringify({ pagination: { count: 2 } }), { headers: { 'content-type': 'application/json' } }),
+      [menuUrl(901, 1)]: () => new Response(menu, { headers: { 'content-type': 'text/xml', etag: '"m"' } }),
+    });
+    const db = fakeDb((text) => (/RETURNING tokens/.test(text) ? [{ tokens: '1' }] : /max\(roll_call_number\)/.test(text) ? [{ n: 0 }] : []));
+    const armed: [string, string[]][] = [];
+    const run = { run_id: crypto.randomUUID(), source_group: 'congress', phase: 'votes', config: { congresses: [901] } } as unknown as Run;
+    const deps = testDeps({ fetch: server.fetch, now: () => now, env: { ...env, CONGRESS_API_KEY: 'it-congress-key' } as unknown as Env });
+    await registry.phase('congress', 'votes').enqueue!(db as unknown as Client, run, {
+      deps,
+      registry,
+      upsertWork: async (kind: string, items: UpsertWorkItem[]) => {
+        armed.push([kind, items.map((i) => i.naturalKey)]);
+        return { skippedClaimed: [] } as never;
+      },
+    });
+    expect(armed).toEqual([
+      ['vote.house', ['house/901/1/1', 'house/901/1/2']],
+      ['vote.senate', ['senate/901/1/2', 'senate/901/1/1']],
+    ]);
+    const manifests = db.sql
+      .map((text, i) => [text, db.params[i]] as const)
+      .filter(([text]) => text.includes('INSERT INTO ops.source_manifests'))
+      .map(([, p]) => [p[1], p[2], p[3]]);
+    expect(manifests).toEqual([['house.clerk.rolls', 'house/901/1', 2], ['senate.lis.votes', 'senate/901/1', 2]]);
+    // And those are the sources of every check the congress group registers for its votes.
+    expect(registry.checksForGroup('congress').map((c) => c.source)).toEqual(expect.arrayContaining(['house.clerk.rolls', 'senate.lis.votes']));
+  });
+
   it('maps a phase to the kinds of its group, an fec-YYYY group to the fec kinds, and assert to the chunk kind', () => {
     const r = new Registry({ stepKind: 'it.step', assertKind: 'it.assert' });
     r.defineGroup({ name: 'fec-2924', kindGroup: 'it.fec', phases: [{ name: 'small' }, { name: 'assert' }] });
@@ -103,6 +161,16 @@ describe('the kind registry', () => {
     uneven.defineGroup({ name: 'fec-2926', kindGroup: 'it.fec', phases: [{ name: 'small' }, { name: 'assert' }] });
     uneven.registerKind(handler('it.fec.part.load', 'it.fec', 'loads'));
     expect(() => uneven.validate()).toThrow('kind it.fec.part.load: group fec-2926 has no phase loads (phases: small, assert)');
+  });
+
+  it('validate() rejects a check registered for a group nothing runs (it would never be required of a run)', () => {
+    const r = new Registry({ stepKind: 'it.step', assertKind: 'it.assert' });
+    r.defineGroup({ name: 'fec-2924', kindGroup: 'it.fec', phases: [{ name: 'small' }, { name: 'assert' }] });
+    r.registerCheck('it.fec', { name: 'it.fec.files', source: 'it.fec.files', keyQuery: 'SELECT 1' });
+    expect(() => r.validate()).not.toThrow();
+    r.registerCheck('fec-2924', { name: 'it.fec.typo', source: 'it.fec.typo', keyQuery: 'SELECT 1' }); // the group's name, not its kindGroup
+    expect(() => r.validate()).toThrow('check it.fec.typo: no group runs kinds of group fec-2924');
+    expect(r.checksForGroup('it.fec').map((c) => c.name)).toEqual(['it.fec.files']);
   });
 
   it('validate() requires every group to end with the assert phase, noManifests or not', () => {

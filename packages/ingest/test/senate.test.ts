@@ -8,7 +8,7 @@ import { runLaneTick, type Deps } from '../src/lanes';
 import { parseSenateVote } from '../src/parse/senate-lis';
 import { runPlanner } from '../src/planner';
 import { Registry } from '../src/registry';
-import { getRun, RunFailure } from '../src/runs';
+import { getRun, putManifest, RunFailure } from '../src/runs';
 import {
   loadMenu,
   menuUrl,
@@ -795,5 +795,31 @@ describe.skipIf(!DB_TESTS)('Senate roll calls against Postgres', () => {
     expect(await fullRun(s, server)).toMatchObject({ status: 'succeeded' });
     const sent = server.inits.map((i) => new Headers(i.headers).get('if-none-match')).filter((v) => v !== null);
     expect(sent).toEqual([good, good]);
+  });
+
+  it('a votes phase that drops the Senate enqueue fails the run at assert, naming the Senate checks', async () => {
+    const s = await setup();
+    const house = itName('house.rolls');
+    sources.push(house);
+    // The same group, its votes phase without the Senate call: a stand-in for the House's enqueue records its manifest.
+    const registry = new Registry({ stepKind: s.registry.stepKind, assertKind: s.registry.assertKind });
+    registry.defineGroup({ ...s.registry.group(s.cfg.group), phases: [
+      {
+        name: 'votes',
+        enqueue: async (c, run, ctx) =>
+          void (await putManifest(c, ctx.deps, { runId: run.run_id, source: house, scope: `house/${CONGRESS}/1`, keys: ['x'] })),
+      },
+      { name: 'link', step: async (c) => void (await linkVoteTypes(c)) },
+      { name: 'assert' },
+    ] });
+    registerSenate(registry, s.cfg);
+    registry.registerCheck(s.cfg.group, { name: house, source: house, keyQuery: 'SELECT 1' });
+    registry.validate();
+    const run = await fullRun({ ...s, registry }, upstream());
+    expect([run.status, run.error]).toEqual([
+      'failed',
+      `run ${run.run_id} recorded no manifest for registered check(s) ${s.cfg.source}.unmapped_vote_types (source ${s.cfg.source}.votes), ` +
+        `${s.cfg.source}.votes (source ${s.cfg.source}.votes); nothing would assert them`,
+    ]);
   });
 });

@@ -637,5 +637,5 @@ export function senateHandler(cfg: SenateConfig): KindHandler {
 /** The kind and its two checks. The group's votes phase takes `senateEnqueue(cfg)` as (part of) its enqueue. */
 export function registerSenate(registry: Registry, cfg: SenateConfig): void {
   registry.registerKind(senateHandler(cfg));
-  for (const check of senateChecks(cfg)) registry.registerCheck(check);
+  for (const check of senateChecks(cfg)) registry.registerCheck(cfg.group, check);
 }

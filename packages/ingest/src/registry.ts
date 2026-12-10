@@ -90,6 +90,16 @@ export interface AssertCheck {
   keyQuery: string;
   /** May an empty manifest of this scope pass? Judged at the manifest's created_at. Default: never. */
   emptyIsOk?: (scope: string, observedAt: Date) => boolean;
+  /**
+   * Why a run of the check's group may record no manifest of its source at all. Without it (the default), such a run
+   * fails at its assert phase naming the check: a forgotten enqueue (or putManifest) must never read as a pass.
+   */
+  optional?: string;
+}
+
+/** A check as registered: with the kind group (a GroupDef's kindGroup, or its name) whose runs it judges. */
+export interface RegisteredCheck extends AssertCheck {
+  group: string;
 }
 
 export class UnknownGroupError extends Error {
@@ -126,7 +136,7 @@ export class Registry {
   readonly assertKind: string;
   private readonly groups = new Map<string, GroupDef>();
   private readonly handlers = new Map<string, KindHandler>();
-  private readonly checks = new Map<string, AssertCheck>();
+  private readonly checks = new Map<string, RegisteredCheck>();
 
   constructor(options: RegistryOptions = {}) {
     this.stepKind = options.stepKind ?? 'phase.step';
@@ -152,9 +162,14 @@ export class Registry {
     this.handlers.set(handler.kind, handler);
   }
 
-  registerCheck(check: AssertCheck): void {
+  /**
+   * A check for the runs of `group` (the kind group: what the group's kinds declare, 'fec' for fec-2024 and fec-2026).
+   * Every run of the group must record a manifest of the check's source unless the check is `optional`
+   * (enqueueAssertChunks).
+   */
+  registerCheck(group: string, check: AssertCheck): void {
     if (this.checks.has(check.name)) throw new Error(`check ${check.name} is already registered`);
-    this.checks.set(check.name, check);
+    this.checks.set(check.name, { ...check, group });
   }
 
   /**
@@ -162,8 +177,9 @@ export class Registry {
    * group still ends there, with nothing to check), and for a kind whose {group, phase} doesn't resolve: no defined
    * group runs kinds of its group (its name, or the kindGroup of fec-YYYY), or one of those groups has no such
    * phase. Such a kind would never be counted in a phase, so the finalizer would advance past its pending items.
-   * The built-in '*' kinds are exempt. A test calls it on the production registry, so every task's registrations
-   * are checked in CI. (Test registries that aren't validated may define groups without an assert phase.)
+   * The built-in '*' kinds are exempt. Likewise a check whose group no defined group runs (it would never be
+   * required). A test calls it on the production registry, so every task's registrations are checked in CI. (Test
+   * registries that aren't validated may define groups without an assert phase.)
    */
   validate(): void {
     const groups = [...this.groups.values()];
@@ -181,6 +197,9 @@ export class Registry {
           throw new Error(`kind ${h.kind}: group ${g.name} has no phase ${h.phase} (phases: ${g.phases.map((p) => p.name).join(', ')})`);
         }
       }
+    }
+    for (const c of this.checks.values()) {
+      if (!groups.some((g) => (g.kindGroup ?? g.name) === c.group)) throw new Error(`check ${c.name}: no group runs kinds of group ${c.group}`);
     }
   }
 
@@ -233,12 +252,17 @@ export class Registry {
     return handler;
   }
 
-  check(name: string): AssertCheck | undefined {
+  check(name: string): RegisteredCheck | undefined {
     return this.checks.get(name);
   }
 
-  checksFor(source: string): AssertCheck[] {
+  checksFor(source: string): RegisteredCheck[] {
     return [...this.checks.values()].filter((c) => c.source === source);
+  }
+
+  /** The checks registered for a kind group (the runs of every group whose kindGroup, or name, it is). */
+  checksForGroup(kindGroup: string): RegisteredCheck[] {
+    return [...this.checks.values()].filter((c) => c.group === kindGroup);
   }
 
   /** The lane's registered handlers in the lane's priority order. */
