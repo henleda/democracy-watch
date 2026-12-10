@@ -11,6 +11,7 @@ import {
   defer,
   fail,
   failPermanent,
+  HttpError,
   succeedMany,
   type UpsertWorkItem,
   type WorkItem,
@@ -18,11 +19,10 @@ import {
 import type { Client } from 'pg';
 import { archiveBytes, readArchived, updateSourceFile } from '../archive';
 import { sessionScopeEmptyIsOk } from '../assert';
-import { houseYear, sessionsToPlan } from '../calendar';
+import { emptyIsOk, houseYear, sessionsToPlan } from '../calendar';
 import { inTransaction } from '../db';
-import { checks, fetchSource } from '../fetch';
+import { checks, fetchSource, RangeNotHonouredError, ResponseTooLargeError } from '../fetch';
 import type { Deps, KindHandler } from '../lanes';
-import { describeError } from '../log';
 import { HouseParseError, parseHouseRoll, type HouseRoll } from '../parse/house-clerk';
 import type { AssertCheck, PhaseDef, Registry } from '../registry';
 import { putManifest, RunFailure, type Run } from '../runs';
@@ -36,18 +36,25 @@ export const CONGRESS_API_BASE_URL = 'https://api.congress.gov/v3/';
  * from its archived bytes (no upstream request; Architecture › Skip rules, rule 3).
  */
 export const PARSER_VERSION = 1;
-/** Vote kinds: an unknown member defers 6 h and counts an attempt, so 10 ≈ 2.5 days (Architecture). */
+/** Attempts per roll (transient fetch failures). An unknown member dead-letters at once (see processBatch). */
 export const HOUSE_MAX_ATTEMPTS = 10;
-export const UNKNOWN_MEMBER_DEFER_SECONDS = 6 * 60 * 60;
 /** Rolls voted this many days before the run's date are re-armed on every run (version `…/recheck-{date}`). */
 export const RECHECK_DAYS = 14;
 /** Rolls per batch. */
 export const HOUSE_BATCH = 10;
 /**
- * One roll's fetch, retries included: ten of them stay inside the 720 s lease. (fetchSource's per-attempt floor is
- * 30 s, so this still allows two full attempts.)
+ * One roll's fetch, retries included. (fetchSource's per-attempt floor is 30 s, so this still allows two full
+ * attempts.) Ten of them can outlast the lease, so the batch also has a fetch deadline (processBatch).
  */
 const ROLL_FETCH_BUDGET_MS = 60_000;
+/** A roll isn't fetched with less time than this left before the batch's fetch deadline: it is deferred instead. */
+export const ROLL_FETCH_MIN_MS = 30_000;
+/** The item lease. */
+const HOUSE_LEASE_SECONDS = 720;
+/** What a batch keeps of its item lease for its writes after its last fetch. */
+const WRITE_RESERVE_MS = 120_000;
+/** A roll is about 100 KB; a body past this is not a roll (and is never buffered further). */
+export const ROLL_MAX_BYTES = 2 * 1024 * 1024;
 /** A probe that needs more requests than this for one session is broken; the enqueue throws and is retried. */
 export const PROBE_MAX_REQUESTS = 64;
 
@@ -191,11 +198,19 @@ export async function probeSession(
       throw new Error(`house probe ${congress}/${session}: more than ${PROBE_MAX_REQUESTS} requests`);
     }
     const id = { congress, session, roll };
-    const res = await fetchSource(deps, c, {
-      url: rollUrl(id), bucket: cfg.bucket, kind: cfg.kind, naturalKey: rollKey(id), runId,
-      range: { start: 0, end: 255 }, maxBytes: 4096, check: checks.houseProbe,
-    });
-    return res.status === 'ok';
+    try {
+      const res = await fetchSource(deps, c, {
+        url: rollUrl(id), bucket: cfg.bucket, kind: cfg.kind, naturalKey: rollKey(id), runId,
+        range: { start: 0, end: 255 }, maxBytes: 4096, check: checks.houseProbe,
+      });
+      return res.status === 'ok';
+    } catch (e) {
+      // Final: the Clerk stopped honouring Range (or sends something huge); every retry would do the same.
+      if (e instanceof RangeNotHonouredError || e instanceof ResponseTooLargeError) {
+        throw new RunFailure(`house probe ${congress}/${session}: ${e.name}: ${e.message}`);
+      }
+      throw e;
+    }
   };
   const n = await probeEnd(await highestLoaded(c, congress, session), exists);
   deps.log.info('house_probe_done', { congress, session, rolls: n, requests });
@@ -203,7 +218,7 @@ export async function probeSession(
 }
 
 /** The Congress.gov key: a Worker secret (`wrangler secret put CONGRESS_API_KEY`), never DEMO_KEY. */
-function congressApiKey(deps: Deps): string {
+export function congressApiKey(deps: Pick<Deps, 'env'>): string {
   const key = (deps.env as { CONGRESS_API_KEY?: string }).CONGRESS_API_KEY;
   if (!key) throw new RunFailure('CONGRESS_API_KEY is not set: the House count cross-check cannot run');
   if (key === 'DEMO_KEY') throw new RunFailure('CONGRESS_API_KEY is DEMO_KEY: never from Workers (Spike S1)');
@@ -215,6 +230,9 @@ function congressApiKey(deps: Deps): string {
  * as the X-Api-Key header, never in the URL). A higher count fails the run: the probe stopped early. A lower one is
  * a warning: the API's coverage of the 118th is unverified. A body that isn't JSON (a challenge) is retried by the
  * json check and never read as a count.
+ *
+ * A session Congress.gov has nothing for yet: inside its empty-is-OK window (until Feb 15 of the session's year,
+ * emptyIsOk) a 404 or a count of 0 is "zero so far", a warning; after it a 404 fails the run.
  */
 export async function crossCheckCount(
   deps: Deps,
@@ -225,15 +243,33 @@ export async function crossCheckCount(
   session: 1 | 2,
   probed: number
 ): Promise<number> {
-  const res = await fetchSource(deps, c, {
-    url: `${CONGRESS_API_BASE_URL}house-vote/${congress}/${session}?limit=1&format=json`,
-    headers: { 'x-api-key': congressApiKey(deps), accept: 'application/json' },
-    bucket: cfg.apiBucket, kind: cfg.kind, naturalKey: `house-count/${congress}/${session}`, runId, check: checks.json,
-  });
+  const zeroSoFar = emptyIsOk(congress, session, deps.now());
+  let res;
+  try {
+    res = await fetchSource(deps, c, {
+      url: `${CONGRESS_API_BASE_URL}house-vote/${congress}/${session}?limit=1&format=json`,
+      headers: { 'x-api-key': congressApiKey(deps), accept: 'application/json' },
+      bucket: cfg.apiBucket, kind: cfg.kind, naturalKey: `house-count/${congress}/${session}`, runId, check: checks.json,
+    });
+  } catch (e) {
+    if (!(e instanceof HttpError) || e.status !== 404) throw e;
+    if (zeroSoFar) {
+      deps.log.warn('house_count_zero_so_far', { congress, session, probed, httpStatus: 404 });
+      return 0;
+    }
+    throw new RunFailure(
+      `house-vote/${congress}/${session}: Congress.gov answered 404 after the session's empty-is-OK window closed ` +
+        `(${houseYear(congress, session)}-02-15): the House count cross-check cannot run`
+    );
+  }
   if (res.status !== 'ok') throw new Error(`house-vote/${congress}/${session} answered HTTP ${res.httpStatus}`);
   const count = (JSON.parse(new TextDecoder().decode(res.bytes)) as { pagination?: { count?: unknown } })?.pagination?.count;
   if (typeof count !== 'number' || !Number.isInteger(count) || count < 0) {
     throw new Error(`house-vote/${congress}/${session}: no pagination.count in the response`);
+  }
+  if (count === 0 && zeroSoFar) {
+    deps.log.warn('house_count_zero_so_far', { congress, session, probed, httpStatus: res.httpStatus });
+    return 0;
   }
   if (count > probed) {
     throw new RunFailure(
@@ -326,9 +362,21 @@ async function armSession(
       WHERE chamber = 'house' AND congress = $1 AND session = $2 AND vote_date >= $3::date - $4::int`,
     [congress, session, today, RECHECK_DAYS]
   );
+  // A dead roll was never written, so roll_calls has no date for it; deadLetter recorded the XML's (result.vote_date).
+  // A recent one is re-armed with the others, so a roll that died on an unknown member recovers once the members
+  // phase loads them. An older dead roll stays dead until IngestAdmin redrive.
+  const { rows: recentDead } = await c.query<{ natural_key: string }>(
+    `SELECT natural_key FROM ops.work_items
+      WHERE kind = $1 AND natural_key = ANY($2::text[]) AND status = 'dead'
+        AND result->>'vote_date' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND (result->>'vote_date')::date >= $3::date - $4::int`,
+    [cfg.kind, keys, today, RECHECK_DAYS]
+  );
   const armed = new Map(armedRows.map((r) => [r.natural_key, r]));
   const applied = new Map(appliedRows.map((r) => [r.natural_key, { sha256: r.current_sha256, parserVersion: r.parser_version }]));
-  const recent = new Set(recentRows.map((r) => rollKey({ congress, session, roll: r.roll_call_number })));
+  const recent = new Set([
+    ...recentRows.map((r) => rollKey({ congress, session, roll: r.roll_call_number })),
+    ...recentDead.map((r) => r.natural_key),
+  ]);
   const items: UpsertWorkItem[] = keys.map((key) => {
     const { version, payload } = rollVersion(
       parserVersionOf(cfg), armed.get(key) ?? null, applied.get(key) ?? null, weekly || recent.has(key) ? today : null
@@ -345,6 +393,8 @@ async function armSession(
  */
 export function houseEnqueue(cfg: HouseConfig): NonNullable<PhaseDef['enqueue']> {
   return async (c, run, ctx) => {
+    // Before any Clerk request: without the key every session's cross-check fails anyway.
+    congressApiKey(ctx.deps);
     const now = ctx.deps.now();
     const today = now.toISOString().slice(0, 10);
     const sunday = now.getUTCDay() === 0;
@@ -375,19 +425,31 @@ interface Loaded {
 }
 
 /**
- * One roll of a batch the database can't take as it is. `unmatched`: a member unknown at write time (a race with
- * the pre-check): the item is deferred. `refused`: the data itself (SQLSTATE class 22 or 23, or the in-item count
- * assertion): the item dead-letters at once. Either way the batch is rolled back and re-run without it.
+ * One roll the database can't take as it is: it names a member who isn't loaded (before the batch, or at write time
+ * in a race), the database refused its data (SQLSTATE class 22 or 23), or the in-item count assertion failed. The
+ * item dead-letters at once (retrying the same bytes changes nothing; the members phase of the same run has already
+ * succeeded); the batch is rolled back and re-run without it.
  */
 export class HouseDataError extends Error {
   constructor(
     public readonly loaded: Loaded,
-    public readonly reason: 'unmatched' | 'refused',
     message: string
   ) {
     super(message);
     this.name = 'HouseDataError';
   }
+}
+
+/**
+ * Dead-letter a roll that parsed, recording its vote date in the item's result: the nightly re-check re-arms a dead
+ * roll while it is recent (armSession), and roll_calls has no row (so no date) for a roll never written.
+ */
+async function deadLetter(c: Client, deps: Deps, l: Loaded, error: Error): Promise<void> {
+  if ((await failPermanent(c, l.item.id, deps.workerId, error, { log: deps.log })) !== 'dead') return;
+  await c.query(
+    `UPDATE ops.work_items SET result = jsonb_build_object('vote_date', $2::text) WHERE id = $1 AND status = 'dead'`,
+    [l.item.id, l.roll.voteDate]
+  );
 }
 
 /** A pg server error of SQLSTATE class 22 or 23: the data itself was refused. */
@@ -473,7 +535,11 @@ async function writeRoll(c: Client, cfg: HouseConfig, l: Loaded, rollCallId: str
       rollCallId, bioguides, roll.votes.map((v) => v.position), roll.votes.map((v) => v.positionRaw),
       roll.votes.map((v) => v.party), roll.voteDate,
     ]);
-    if (unmatched > 0) throw new HouseDataError(l, 'unmatched', `${label}: ${unmatched} member(s) not loaded at write time`);
+    if (unmatched > 0) {
+      // A race with the pre-check (a member deleted since): name them. The transaction is rolled back after this.
+      const missing = [...(await unknownMembers(c, bioguides))].sort();
+      throw new HouseDataError(l, `${rollKey(l.id)}: unknown bioguides ${listed(missing)} at write time`);
+    }
     await c.query(pruneVotesSql, [rollCallId, bioguides]);
     await c.query('DELETE FROM voting.roll_call_party_totals WHERE roll_call_id = $1', [rollCallId]);
     await c.query(partyTotalsSql, [rollCallId]);
@@ -484,8 +550,7 @@ async function writeRoll(c: Client, cfg: HouseConfig, l: Loaded, rollCallId: str
     );
     if (n !== roll.recordedVotes || n !== roll.totals.sum) {
       throw new HouseDataError(
-        l, 'refused',
-        `${label}: ${n} votes stored, ${roll.recordedVotes} recorded-vote elements, totals sum ${roll.totals.sum}`
+        l, `${label}: ${n} votes stored, ${roll.recordedVotes} recorded-vote elements, totals sum ${roll.totals.sum}`
       );
     }
     // The Clerk sends no validators, so there is no upstream version to record.
@@ -495,22 +560,63 @@ async function writeRoll(c: Client, cfg: HouseConfig, l: Loaded, rollCallId: str
   } catch (e) {
     if (e instanceof HouseDataError) throw e;
     const pg = dataRefusal(e);
-    if (pg) {
-      throw new HouseDataError(l, 'refused', `${label}: SQLSTATE ${pg.code}${pg.constraint ? `, constraint ${pg.constraint}` : ''}: ${pg.message}`);
-    }
+    if (pg) throw refusal(l, pg);
     throw e;
   }
 }
 
-/** The batch's writes, inside its transaction: roll_calls, ids, then each roll; succeedMany fenced. */
-async function writeBatch(c: Client, deps: Deps, cfg: HouseConfig, batch: Loaded[]): Promise<void> {
-  const col = <T>(f: (l: Loaded) => T) => batch.map(f);
+function refusal(l: Loaded, pg: { code: string; message: string; constraint?: string }): HouseDataError {
+  return new HouseDataError(
+    l, `roll ${rollKey(l.id)}: SQLSTATE ${pg.code}${pg.constraint ? `, constraint ${pg.constraint}` : ''}: ${pg.message}`
+  );
+}
+
+async function upsertRollCalls(c: Client, rolls: Loaded[]): Promise<void> {
+  const col = <T>(f: (l: Loaded) => T) => rolls.map(f);
   await c.query(upsertRollCallsSql, [
     col((l) => l.id.congress), col((l) => l.id.session), col((l) => l.id.roll), col((l) => l.roll.voteDate),
     col((l) => l.roll.voteTime), col((l) => l.roll.voteQuestion), col((l) => l.roll.voteType), col((l) => l.roll.voteResult),
     col((l) => l.roll.totals.yea), col((l) => l.roll.totals.nay), col((l) => l.roll.totals.present),
     col((l) => l.roll.totals.notVoting), col((l) => l.roll.documentRef), col((l) => l.url), col((l) => l.sha256),
   ]);
+}
+
+/**
+ * The batch's roll_calls in one statement. If the database refuses it for its data (class 22 or 23; the parser's
+ * checks should have caught it), the statement is rolled back to a savepoint and the rolls are written one by one,
+ * each in its own savepoint, so the refusal is pinned on one roll (a HouseDataError: the batch is re-run without
+ * it), never on the whole batch.
+ */
+async function upsertRollCallsIsolating(c: Client, deps: Deps, batch: Loaded[]): Promise<void> {
+  await c.query('SAVEPOINT house_roll_calls');
+  try {
+    await upsertRollCalls(c, batch);
+    await c.query('RELEASE SAVEPOINT house_roll_calls');
+    return;
+  } catch (e) {
+    const pg = dataRefusal(e);
+    if (!pg) throw e;
+    await c.query('ROLLBACK TO SAVEPOINT house_roll_calls');
+    deps.log.warn('house_batch_refused', { rolls: batch.length, sqlstate: pg.code });
+  }
+  for (const l of batch) {
+    await c.query('SAVEPOINT house_roll_call');
+    try {
+      await upsertRollCalls(c, [l]);
+    } catch (e) {
+      const pg = dataRefusal(e);
+      if (pg) throw refusal(l, pg);
+      throw e;
+    }
+    await c.query('RELEASE SAVEPOINT house_roll_call');
+  }
+  // Every roll went in alone (the refusal needed two of them together): the batch's rows are all written.
+}
+
+/** The batch's writes, inside its transaction: roll_calls, ids, then each roll; succeedMany fenced. */
+async function writeBatch(c: Client, deps: Deps, cfg: HouseConfig, batch: Loaded[]): Promise<void> {
+  const col = <T>(f: (l: Loaded) => T) => batch.map(f);
+  await upsertRollCallsIsolating(c, deps, batch);
   deps.faultPoint();
   const { rows } = await c.query<{ id: string; congress: number; session: number; roll_call_number: number }>(rollIdsSql, [
     col((l) => l.id.congress), col((l) => l.id.session), col((l) => l.id.roll),
@@ -527,9 +633,18 @@ async function writeBatch(c: Client, deps: Deps, cfg: HouseConfig, batch: Loaded
 
 /**
  * Fetch (or, forced, read back from R2), archive, skip-if-unchanged, parse and match one item. Returns the loaded roll,
- * or null: the item was failed or dead-lettered here, or (pushed onto `skipped`) its bytes are already applied.
+ * or null: the item was failed, deferred or dead-lettered here, or (pushed onto `skipped`) its bytes are already
+ * applied. A roll that would have to be fetched with less than ROLL_FETCH_MIN_MS left before `deadline` (epoch ms on
+ * deps.now's clock) is deferred at once with its attempt given back: it is next in line, not broken.
  */
-async function load(cfg: HouseConfig, item: WorkItem, c: Client, deps: Deps, skipped: WorkItem[]): Promise<Loaded | null> {
+async function load(
+  cfg: HouseConfig,
+  item: WorkItem,
+  c: Client,
+  deps: Deps,
+  skipped: WorkItem[],
+  deadline: number
+): Promise<Loaded | null> {
   const permanent = (message: string) =>
     failPermanent(c, item.id, deps.workerId, new HouseParseError(message), { log: deps.log });
   const id = parseRollKey(item.natural_key);
@@ -540,16 +655,23 @@ async function load(cfg: HouseConfig, item: WorkItem, c: Client, deps: Deps, ski
   const url = rollUrl(id);
   const payload = item.payload as HousePayload;
 
+  const forced = payload.force === true && typeof payload.sha256 === 'string';
+  const left = deadline - deps.now().getTime();
+  if (!forced && left < ROLL_FETCH_MIN_MS) {
+    await defer(c, item.id, deps.workerId, FETCH_DEADLINE_PASSED, 0, { log: deps.log, refundAttempt: true });
+    return null;
+  }
+
   let bytes: Uint8Array;
   let sha256: string;
   try {
-    if (payload.force === true && typeof payload.sha256 === 'string') {
-      bytes = await readArchived(deps, c, payload.sha256);
-      sha256 = payload.sha256;
+    if (forced) {
+      bytes = await readArchived(deps, c, payload.sha256!);
+      sha256 = payload.sha256!;
     } else {
       const res = await fetchSource(deps, c, {
         url, bucket: cfg.bucket, kind: cfg.kind, naturalKey: item.natural_key, runId: item.run_id, check: checks.house,
-        retry: { maxTotalMs: ROLL_FETCH_BUDGET_MS },
+        maxBytes: ROLL_MAX_BYTES, retry: { maxTotalMs: Math.min(ROLL_FETCH_BUDGET_MS, left) },
       });
       if (res.status !== 'ok') throw new Error(`house: ${url} answered HTTP ${res.httpStatus}`);
       const archived = await archiveBytes(deps, c, {
@@ -565,8 +687,13 @@ async function load(cfg: HouseConfig, item: WorkItem, c: Client, deps: Deps, ski
       sha256 = archived.sha256;
     }
   } catch (e) {
-    // Transient (a 65-byte body on every attempt, the network, R2): this item alone is retried later.
-    deps.log.warn('house_roll_fetch_failed', { kind: item.kind, naturalKey: item.natural_key, ...describeError(e) });
+    // Final: a body past ROLL_MAX_BYTES (or a Range not honoured) comes back the same on every retry.
+    if (e instanceof ResponseTooLargeError || e instanceof RangeNotHonouredError) {
+      await failPermanent(c, item.id, deps.workerId, e, { log: deps.log });
+      return null;
+    }
+    // Transient (a 65-byte body on every attempt, the network, R2): this item alone is retried later. fail() logs it
+    // (work_item_failed, with the error's class).
     await fail(c, item.id, deps.workerId, e, { log: deps.log });
     return null;
   }
@@ -600,11 +727,20 @@ async function unknownMembers(c: Client, bioguides: string[]): Promise<Set<strin
   return new Set(rows.map((r) => r.b));
 }
 
+/** last_error of a roll the batch had no time left to fetch (deferred, its attempt given back). */
+export const FETCH_DEADLINE_PASSED = "the batch's fetch deadline passed before this roll was fetched";
+
 async function processBatch(cfg: HouseConfig, items: WorkItem[], c: Client, deps: Deps): Promise<void> {
+  // Ten rolls at up to a minute each can outlast both the lane's wall budget and the items' lease: fetching stops in
+  // time for the writes to end inside both.
+  const deadline = Math.min(
+    deps.fetchDeadline ?? Number.POSITIVE_INFINITY,
+    deps.now().getTime() + HOUSE_LEASE_SECONDS * 1000 - WRITE_RESERVE_MS
+  );
   const skipped: WorkItem[] = [];
   const loaded: Loaded[] = [];
   for (const item of items) {
-    const l = await load(cfg, item, c, deps, skipped);
+    const l = await load(cfg, item, c, deps, skipped, deadline);
     if (l) loaded.push(l);
   }
   if (skipped.length > 0) {
@@ -614,7 +750,9 @@ async function processBatch(cfg: HouseConfig, items: WorkItem[], c: Client, deps
     });
   }
 
-  // A roll naming a member who isn't loaded yet waits for the members phase of a later run; the rest proceed.
+  // A roll naming a member who isn't loaded dead-letters at once: the members phase of this run has already
+  // succeeded, so waiting would only hold the run up. The run fails naming it; the nightly re-check re-arms it while
+  // it is recent (by then a later legislators file may list the member). The rest proceed.
   const unknown = await unknownMembers(c, loaded.flatMap((l) => l.roll.votes.map((v) => v.bioguide)));
   let batch: Loaded[] = [];
   for (const l of loaded) {
@@ -623,9 +761,7 @@ async function processBatch(cfg: HouseConfig, items: WorkItem[], c: Client, deps
       batch.push(l);
       continue;
     }
-    await defer(c, l.item.id, deps.workerId, `${rollKey(l.id)}: unknown bioguides ${listed(missing)}`, UNKNOWN_MEMBER_DEFER_SECONDS, {
-      log: deps.log,
-    });
+    await deadLetter(c, deps, l, new HouseDataError(l, `${rollKey(l.id)}: unknown bioguides ${listed(missing)}`));
   }
 
   // One transaction for the batch; a roll the database won't take is taken out and the rest re-run, never a partial
@@ -637,12 +773,7 @@ async function processBatch(cfg: HouseConfig, items: WorkItem[], c: Client, deps
     } catch (e) {
       if (!(e instanceof HouseDataError)) throw e;
       batch = batch.filter((l) => l !== e.loaded);
-      const { item } = e.loaded;
-      if (e.reason === 'unmatched') {
-        await defer(c, item.id, deps.workerId, e.message, UNKNOWN_MEMBER_DEFER_SECONDS, { log: deps.log });
-      } else {
-        await failPermanent(c, item.id, deps.workerId, e, { log: deps.log });
-      }
+      await deadLetter(c, deps, e.loaded, e);
     }
   }
 }
@@ -655,7 +786,7 @@ export function houseHandler(cfg: HouseConfig): KindHandler {
     phase: cfg.phase,
     bucket: cfg.bucket,
     batch: HOUSE_BATCH,
-    leaseSeconds: 720,
+    leaseSeconds: HOUSE_LEASE_SECONDS,
     process: (items, c, deps) => processBatch(cfg, items, c, deps),
   };
 }

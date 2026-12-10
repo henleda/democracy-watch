@@ -12,6 +12,7 @@ import { Registry } from '../src/registry';
 import { getRun, RunFailure } from '../src/runs';
 import {
   CONGRESS_API_BASE_URL,
+  FETCH_DEADLINE_PASSED,
   crossCheckCount,
   houseChecks,
   houseEnqueue,
@@ -24,7 +25,7 @@ import {
   upsertVotesSql,
   type HouseConfig,
 } from '../src/sources/house';
-import { linkVoteTypes, syncVoteTypes, VOTE_TYPE_MAP, type VoteTypeMap } from '../src/vote-types';
+import { linkVoteTypes, normalizeQuestion, syncVoteTypes, VOTE_TYPE_MAP, type VoteTypeMap } from '../src/vote-types';
 import quorumText from './fixtures/clerk.house.gov/evs/2025/roll001.xml?raw';
 import speakerText from './fixtures/clerk.house.gov/evs/2025/roll002.xml?raw';
 import roll010 from './fixtures/clerk.house.gov/evs/2025/roll010.xml?raw';
@@ -133,6 +134,21 @@ describe('the House probe', () => {
     expect(server.total()).toBe(3);
   });
 
+  it('a 200 to a probe\'s Range GET (the whole file) fails the run at once: final, not retried', async () => {
+    let calls = 0;
+    const whole = (async () => {
+      calls++;
+      return new Response(roll010, { headers: { 'content-type': 'application/xml; charset=UTF-8' } });
+    }) as typeof fetch;
+    const error = await probeSession(testDeps({ fetch: whole }), probeDb() as unknown as Client, OFFLINE_CFG, null, 901, 1)
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(RunFailure);
+    expect((error as Error).message).toBe(
+      'house probe 901/1: RangeNotHonouredError: https://clerk.house.gov/evs/3589/roll001.xml answered 200 to Range: bytes=0-255, not 206'
+    );
+    expect(calls).toBe(1);
+  });
+
   it('a Clerk that never misses is stopped after a bounded number of requests', async () => {
     const server = clerk(901, 1, 0, () => roll010);
     const error = await probeSession(testDeps({ fetch: server.fetch }), probeDb() as unknown as Client, OFFLINE_CFG, null, 901, 1)
@@ -175,6 +191,43 @@ describe('the Congress.gov count cross-check', () => {
       .catch((e: unknown) => e);
     expect(error).not.toBeInstanceOf(RunFailure);
     expect((error as Error).message).toMatch(/no pagination.count/);
+  });
+
+  describe('a session Congress.gov has nothing for yet (120/1)', () => {
+    const url120 = `${CONGRESS_API_BASE_URL}house-vote/120/1?limit=1&format=json`;
+    const notFound = () => fixtureServer({ [url120]: () => Response.json({ error: { message: 'not found' } }, { status: 404 }) });
+    const zero = () => fixtureServer({ [url120]: () => Response.json({ houseRollCallVotes: [], pagination: { count: 0 } }) });
+    /** The last instant of 120/1's empty-is-OK window, and its end (2027-02-15 00:00 UTC). */
+    const inside = new Date('2027-02-14T23:59:59Z');
+    const after = new Date('2027-02-15T00:00:00Z');
+    const check = (server: ReturnType<typeof fixtureServer>, now: Date, probed: number, log = recordingLogger()) =>
+      crossCheckCount(testDeps({ fetch: server.fetch, env: keyed('k'), log, now: () => now }), fakeDb() as unknown as Client, OFFLINE_CFG, null, 120, 1, probed);
+
+    it('inside the window a 404 or a count of 0 is "zero so far", with a warning', async () => {
+      for (const [server, httpStatus] of [[notFound(), 404], [zero(), 200]] as const) {
+        for (const probed of [0, 3]) {
+          const log = recordingLogger();
+          expect(await check(server, inside, probed, log), `${httpStatus} probed ${probed}`).toBe(0);
+          expect(log.lines.filter((l) => l.event === 'house_count_zero_so_far')).toEqual([
+            { level: 'warn', event: 'house_count_zero_so_far', fields: { congress: 120, session: 1, probed, httpStatus } },
+          ]);
+        }
+      }
+    });
+
+    it('after the window a 404 fails the run with a clear message', async () => {
+      const error = await check(notFound(), after, 0).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(RunFailure);
+      expect((error as Error).message).toBe(
+        'house-vote/120/1: Congress.gov answered 404 after the session\'s empty-is-OK window closed (2027-02-15): ' +
+          'the House count cross-check cannot run'
+      );
+      // A count of 0 after the window is no special case: below the probe it warns as before, and an empty session is
+      // the assertion's to judge (emptyIsOk).
+      const log = recordingLogger();
+      expect(await check(zero(), after, 3, log)).toBe(0);
+      expect(log.lines.map((l) => l.event)).toEqual(['house_count_api_behind']);
+    });
   });
 
   it('no key, or DEMO_KEY, fails the run before any request', async () => {
@@ -561,22 +614,44 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
     expect(sf).toEqual({ current_sha256: stored[1].src_sha256, parser_version: 1, upstream_version: null });
   });
 
-  it('in a batch where one roll references an unknown bioguide, only that item is deferred and the others are written', async () => {
+  it('a roll naming an unknown bioguide dead-letters at once (the members phase has run), naming it; the rest are written', async () => {
     const s = await setup();
-    // Roll 4 names Z959999, who isn't loaded (one name-id mechanically rewritten).
+    // Roll 4 (voted 3589-01-22) names Z959999, who isn't loaded (one name-id mechanically rewritten).
     const server = upstream({
       body: (roll) => (roll === 4 ? synthetic(fixtureOf(4), 4).replace(/name-id="Z95\d{4}"/, 'name-id="Z959999"') : null),
     });
-    await plan(s, server.fetch);
+    const [planned] = await plan(s, server.fetch);
     await drain(s, server.fetch);
-    const deferred = await itemOf(s, 4);
-    expect(deferred).toMatchObject({ status: 'pending', attempts: 1, last_error: `house/${CONGRESS}/1/4: unknown bioguides Z959999` });
-    expect(deferred.secs).toBeGreaterThan(6 * 3600 - 60);
+    expect(await itemOf(s, 4)).toMatchObject({
+      status: 'dead', attempts: 1,
+      last_error: `HouseDataError: house/${CONGRESS}/1/4: unknown bioguides Z959999`,
+      result: { vote_date: `${YEAR}-01-22` }, // what the nightly re-check reads to re-arm it while it is recent
+    });
     expect((await items(s)).filter((i) => i.status === 'succeeded')).toHaveLength(SESSION_ROLLS - 1);
     expect((await rolls()).map((r) => r.roll)).toEqual([1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12]);
+    // The run fails at once, naming the roll, instead of waiting out 6 h defers.
+    await finalize(s);
+    expect(await getRun(admin, planned.runId)).toMatchObject({
+      status: 'failed', phase: 'votes', error: `dead items in phase votes: ${s.cfg.kind} house/${CONGRESS}/1/4`,
+    });
+
+    // Weeks later (3589-05-03, a Wednesday) the roll is no longer recent: the next run leaves it dead (an older dead
+    // roll needs IngestAdmin redrive) and fails naming it again.
+    expect((await fullRun(s, server)).error).toBe(`dead items in phase votes: ${s.cfg.kind} house/${CONGRESS}/1/4`);
+    expect(await itemOf(s, 4)).toMatchObject({ status: 'dead', version: 'p1' });
+
+    // Within 14 days of the vote (3589-01-30, a Monday), once the member is loaded, the nightly re-check re-arms it
+    // with a new version and it is written.
+    await addMembers(['Z959999']);
+    const recent = new Date(`${YEAR}-01-30T09:00:00Z`);
+    expect(recent.getUTCDay()).toBe(1);
+    const recovered = await fullRun(s, server, recent);
+    expect([recovered.status, recovered.error]).toEqual(['succeeded', null]);
+    expect(await itemOf(s, 4)).toMatchObject({ status: 'succeeded', version: `p1/recheck-${YEAR}-01-30`, attempts: 1 });
+    expect((await rollRow(4))!.votes).toBe(parseHouseRoll(new TextEncoder().encode(synthetic(fixtureOf(4), 4))).recordedVotes);
   });
 
-  it('a member gone between the pre-check and the write defers only that roll; the batch is re-run without it', async () => {
+  it('a member gone between the pre-check and the write dead-letters only that roll; the batch is re-run without it', async () => {
     const s = await setup();
     // Roll 3 alone names Z959998, who exists at the pre-check and is deleted just before the batch's first write.
     await addMembers(['Z959998']);
@@ -603,7 +678,7 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
       });
     await drain(s, server.fetch, wrap);
     expect(await itemOf(s, 3)).toMatchObject({
-      status: 'pending', attempts: 1, last_error: `roll house/${CONGRESS}/1/3: 1 member(s) not loaded at write time`,
+      status: 'dead', attempts: 1, last_error: `HouseDataError: house/${CONGRESS}/1/3: unknown bioguides Z959998 at write time`,
     });
     // Never a partial roll call: roll 3 has no row at all; the other eleven are complete.
     expect((await rolls()).map((r) => [r.roll, r.votes])).toEqual(
@@ -760,6 +835,7 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
   });
 
   it('a listed roll answering the 65-byte body is retried, never stored; a roll whose XML is another roll dead-letters', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const s = await setup();
     const server = upstream({
       body: (roll, n) => {
@@ -776,6 +852,10 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
     expect(seven.status).toBe('pending');
     expect(seven.attempts).toBeGreaterThanOrEqual(1);
     expect((await itemOf(s, 7)).last_error).toMatch(/^ContentCheckError: content check rejected .*roll007\.xml \(HTTP 200, 65 B\) after 4 attempt/);
+    // One log line per failure: the ledger's work_item_failed, not a second house_roll_fetch_failed beside it.
+    const events = warn.mock.calls.map((c) => (JSON.parse(String(c[0])) as { event: string }).event);
+    expect(events).toContain('work_item_failed');
+    expect(events).not.toContain('house_roll_fetch_failed');
     expect(await itemOf(s, 8)).toMatchObject({
       status: 'dead',
       last_error: `HouseParseError: https://clerk.house.gov/evs/${YEAR}/roll008.xml holds congress ${CONGRESS} session 1 (year ${YEAR}) roll 9, not house/${CONGRESS}/1/8`,
@@ -837,5 +917,136 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
     }
     const { rows } = await admin.query('SELECT DISTINCT parser_version FROM ops.source_files WHERE source = $1', [s.cfg.source]);
     expect(rows).toEqual([{ parser_version: 2 }]);
+  });
+
+  it('a roll with an impossible time of day (24:30) dead-letters before the batch statement; the batch is written without it', async () => {
+    const s = await setup();
+    const server = upstream({
+      body: (roll) => (roll === 3 ? synthetic(fixtureOf(3), 3).replace(/time-etz="[^"]*"/, 'time-etz="24:30"') : null),
+    });
+    const { calls, wrap } = recorder();
+    await plan(s, server.fetch);
+    await drain(s, server.fetch, wrap);
+    expect(await itemOf(s, 3)).toMatchObject({
+      status: 'dead', attempts: 1, last_error: `HouseParseError: house/${CONGRESS}/1/3: action-time time-etz is not a time of day: "24:30"`,
+    });
+    expect((await rolls()).map((r) => r.roll)).toEqual([1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    // Never sent to the database: two batch statements, neither with roll 3.
+    const batches = calls.filter((q) => q.text.includes('INSERT INTO voting.roll_calls'));
+    const sent = batches.map((q) => q.params[2] as number[]);
+    expect(sent).toHaveLength(2); // one per claimed batch (which batch roll 3 was claimed in is the ledger's choice)
+    expect(sent.flat().sort((a, b) => a - b)).toEqual([1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  });
+
+  it('a class 22/23 refusal of the batch statement is isolated roll by roll (savepoints): only the bad roll dead-letters', async () => {
+    // Roll 5's parsed time is made impossible after the parser's checks (the parser alone would refuse it), so the
+    // database refuses the whole batch statement.
+    const s = await setup({
+      parse: (bytes) => {
+        const roll = parseHouseRoll(bytes);
+        if (roll.rollCallNumber === 5) roll.voteTime = '24:30';
+        return roll;
+      },
+    });
+    const server = upstream();
+    await plan(s, server.fetch);
+    await drain(s, server.fetch);
+    const five = await itemOf(s, 5);
+    expect(five).toMatchObject({ status: 'dead', attempts: 1 });
+    expect(five.last_error).toMatch(new RegExp(`^HouseDataError: roll house/${CONGRESS}/1/5: SQLSTATE 22008: `));
+    expect((await items(s)).filter((i) => i.status === 'succeeded')).toHaveLength(SESSION_ROLLS - 1);
+    expect((await rolls()).map((r) => r.roll)).toEqual([1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12]);
+  });
+
+  it('without a usable CONGRESS_API_KEY the enqueue fails the run before any Clerk request', async () => {
+    const s = await setup();
+    for (const key of [undefined, 'DEMO_KEY']) {
+      const server = upstream();
+      const [result] = await runPlanner(
+        admin,
+        deps({ fetch: server.fetch, env: { ...env, CONGRESS_API_KEY: key } as unknown as Env }),
+        s.registry,
+        { groups: [s.cfg.group] }
+      );
+      expect(result.failed).toBe(
+        key ? 'CONGRESS_API_KEY is DEMO_KEY: never from Workers (Spike S1)' : 'CONGRESS_API_KEY is not set: the House count cross-check cannot run'
+      );
+      expect(server.total()).toBe(0);
+      expect(server.apiCalls()).toBe(0);
+    }
+    expect(await items(s)).toEqual([]);
+  });
+
+  it('a roll larger than the per-roll ceiling dead-letters at once (ResponseTooLargeError is final), fetched once', async () => {
+    const s = await setup();
+    // Roll 6 padded past 2 MB with an XML comment (the real rolls are about 100 KB).
+    const server = upstream({
+      body: (roll) => (roll === 6 ? `${synthetic(fixtureOf(6), 6)}<!--${'x'.repeat(3 * 1024 * 1024)}-->` : null),
+    });
+    await plan(s, server.fetch);
+    await drain(s, server.fetch);
+    expect(await itemOf(s, 6)).toMatchObject({
+      status: 'dead', attempts: 1,
+      last_error: `ResponseTooLargeError: response from https://clerk.house.gov/evs/${YEAR}/roll006.xml is larger than 2097152 B`,
+    });
+    expect(server.fullFetches(6)).toBe(1);
+    expect((await rolls()).map((r) => r.roll)).toEqual([1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12]);
+  });
+
+  it('the link and normalizeQuestion collapse the same whitespace: ASCII only, never U+00A0 or U+2003', async () => {
+    const s = await setup();
+    const server = upstream();
+    expect(await fullRun(s, server)).toMatchObject({ status: 'succeeded' });
+    // A question with an em space and a no-break space inside: the map's key keeps both (normalizeQuestion leaves
+    // them), and so must the link, whatever the database's locale counts as \s.
+    const question = `it.${crypto.randomUUID()} On Agreeing to the Amendment`;
+    expect(normalizeQuestion(`  ${question}\n`)).toBe(question);
+    testMap.house[question] = 'amendment';
+    mapRows.push(...(await syncVoteTypes(admin, testMap)).inserted);
+    await admin.query(
+      `UPDATE voting.roll_calls SET vote_question = $2, vote_type_code = NULL WHERE chamber = 'house' AND congress = $1 AND roll_call_number = 2`,
+      [CONGRESS, `\n ${question}\t`]
+    );
+    expect(await linkVoteTypes(admin)).toBe(1);
+    expect((await rollRow(2))!.vote_type_code).toBe('amendment');
+  });
+
+  it('a batch fetches only while the lane has wall time left: the rest are deferred at once, their attempt given back', async () => {
+    const s = await setup();
+    const server = upstream();
+    await plan(s, server.fetch);
+    // The lane's clock: every full GET of a roll takes 100 s. The lane lease is 8 minutes, so the lane must be done
+    // fetching by 6 minutes (2 minutes kept for the writes): rolls start at 0, 100, 200 and 300 s; at 400 s the 6
+    // left are deferred, not failed.
+    let clock = Date.parse(`${YEAR}-05-03T09:00:00Z`);
+    const slow = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!new Headers(init?.headers).has('range')) clock += 100_000;
+      return server.fetch(input, init);
+    }) as typeof fetch;
+    const c = await connect();
+    try {
+      const result = await runLaneTick(c, env, {
+        pool: s.pool, lanes: 1, reapKinds: [s.cfg.kind], laneLeaseSeconds: 8 * 60, now: () => new Date(clock),
+        handlersForLane: () => [s.registry.handler(s.cfg.kind)], fetch: slow,
+      });
+      expect(result).toMatchObject({ batches: 1, items: 10 });
+    } finally {
+      await endClient(c);
+    }
+    // Which 10 of the 12 are claimed is the ledger's choice; the 2 left unclaimed are untouched.
+    const after = await items(s);
+    const written = after.filter((i) => i.status === 'succeeded');
+    const deferred = after.filter((i) => i.last_error !== null);
+    expect([written.length, deferred.length]).toEqual([4, 6]);
+    expect(FETCH_DEADLINE_PASSED).toBe("the batch's fetch deadline passed before this roll was fetched");
+    for (const i of deferred) {
+      expect(i, i.natural_key).toMatchObject({ status: 'pending', attempts: 0, last_error: FETCH_DEADLINE_PASSED });
+      expect(i.secs, i.natural_key).toBeLessThanOrEqual(1);
+    }
+    expect(after.filter((i) => i.status === 'pending' && i.last_error === null).map((i) => i.attempts)).toEqual([0, 0]);
+    const rollOf = (key: string) => Number(key.split('/')[3]);
+    expect((await rolls()).map((r) => r.roll)).toEqual(written.map((i) => rollOf(i.natural_key)));
+    expect(Array.from({ length: SESSION_ROLLS }, (_, i) => server.fullFetches(i + 1)))
+      .toEqual(Array.from({ length: SESSION_ROLLS }, (_, i) => (written.some((w) => rollOf(w.natural_key) === i + 1) ? 1 : 0)));
   });
 });

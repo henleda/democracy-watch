@@ -151,6 +151,26 @@ describe('a body it cannot parse is a HouseParseError (the item dead-letters), n
     expect(() => parseHouseRoll(variant('name-id="A000055"', 'name-id="A000370"'))).toThrow(/A000370 twice/);
   });
 
+  it('values the database would refuse for the whole batch are parse errors: a time of day, an integer, U+0000', () => {
+    const time = (etz: string) => variant('time-etz="14:28"', `time-etz="${etz}"`);
+    for (const bad of ['24:30', '23:60', '99:00', '', '2:28 PM', '14:28:00']) {
+      expect(() => parseHouseRoll(time(bad)), bad).toThrow(new HouseParseError(`action-time time-etz is not a time of day: ${JSON.stringify(bad)}`));
+    }
+    expect(parseHouseRoll(time('0:00')).voteTime).toBe('00:00');
+    expect(parseHouseRoll(time('23:59')).voteTime).toBe('23:59');
+    expect(parseHouseRoll(time('7:05')).voteTime).toBe('07:05');
+    // No time-etz at all is no time (null), not an error.
+    expect(parseHouseRoll(variant(' time-etz="14:28"', '')).voteTime).toBeNull();
+    // Postgres integer.
+    expect(() => parseHouseRoll(variant('<rollcall-num>10</rollcall-num>', '<rollcall-num>2147483648</rollcall-num>')))
+      .toThrow(/rollcall-num is out of range/);
+    expect(() => parseHouseRoll(variant('<yea-total>426</yea-total>', '<yea-total>99999999999</yea-total>')))
+      .toThrow(/yea-total is out of range/);
+    // A NUL byte in the body (the parser keeps it): text columns refuse U+0000.
+    expect(() => parseHouseRoll(variant('<vote-question>On Motion to Suspend the Rules and Pass</vote-question>', '<vote-question>On\u0000 Passage</vote-question>')))
+      .toThrow(/vote-question contains U\+0000/);
+  });
+
   it('a value too long for its column', () => {
     expect(() => parseHouseRoll(variant('<vote-result>Passed</vote-result>', `<vote-result>${'x'.repeat(51)}</vote-result>`))).toThrow(
       /vote-result/

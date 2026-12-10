@@ -58,6 +58,8 @@ export class HouseParseError extends Error {
 
 /** Column widths in voting.roll_calls (004): a longer value is refused by the database, so refuse it here. */
 const MAX_CHARS = { voteType: 50, voteResult: 50 } as const;
+/** Postgres `integer`: a larger number is refused by the database (22003), so refuse it here. */
+const MAX_INT = 2_147_483_647;
 
 const MONTHS: Record<string, string> = {
   Jan: '01', Feb: '02', Mar: '03', Apr: '04', May: '05', Jun: '06',
@@ -97,7 +99,31 @@ function text(node: unknown): string {
 
 function integer(value: string, what: string): number {
   if (!/^\d+$/.test(value)) throw new HouseParseError(`${what} is not a number: ${JSON.stringify(value.slice(0, 40))}`);
-  return Number(value);
+  const n = Number(value);
+  if (n > MAX_INT) throw new HouseParseError(`${what} is out of range: ${value.slice(0, 40)}`);
+  return n;
+}
+
+/**
+ * action-time/@time-etz as `HH:MM`: hours 00–23 and minutes 00–59, or a HouseParseError (Postgres would refuse
+ * '24:30' for the whole batch). No action-time or no time-etz is null.
+ */
+function timeOfDay(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  const m = typeof value === 'string' ? /^(\d{1,2}):(\d{2})$/.exec(value) : null;
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) {
+    throw new HouseParseError(`action-time time-etz is not a time of day: ${JSON.stringify(String(value).slice(0, 20))}`);
+  }
+  return `${m[1].padStart(2, '0')}:${m[2]}`;
+}
+
+/**
+ * Every string bound for a text column: Postgres refuses U+0000 in text (22021), and an XML character reference
+ * can produce one, so refuse it here rather than in the batch statement.
+ */
+function noNul(value: string, what: string): string {
+  if (value.includes('\u0000')) throw new HouseParseError(`${what} contains U+0000`);
+  return value;
 }
 
 /** `3-Jan-2025` → `2025-01-03`. */
@@ -131,6 +157,7 @@ export function parseLegisNum(value: string | null, congress: number): string | 
 /** An optional value that must fit its column. */
 function bounded(value: string, what: keyof typeof MAX_CHARS, element: string): string | null {
   if (value === '') return null;
+  noNul(value, element);
   if (value.length > MAX_CHARS[what]) throw new HouseParseError(`${element} is longer than ${MAX_CHARS[what]} characters`);
   return value;
 }
@@ -172,22 +199,22 @@ export function parseHouseRoll(bytes: Uint8Array): HouseRoll {
   const session = sessionText === '1st' ? 1 : sessionText === '2nd' ? 2 : null;
   if (session === null) throw new HouseParseError(`session is neither 1st nor 2nd: ${JSON.stringify(sessionText.slice(0, 20))}`);
   const rollCallNumber = integer(text(meta['rollcall-num']), 'rollcall-num');
-  const voteQuestion = text(meta['vote-question']);
+  const voteQuestion = noNul(text(meta['vote-question']), 'vote-question');
   if (voteQuestion === '') throw new HouseParseError('no vote-question');
-  const time = (meta['action-time'] as Node | undefined)?.['@_time-etz'];
-  const voteTime = typeof time === 'string' && /^\d{1,2}:\d{2}$/.test(time) ? time.padStart(5, '0') : null;
+  const actionTime = meta['action-time'];
+  const voteTime = timeOfDay(typeof actionTime === 'object' && actionTime !== null ? (actionTime as Node)['@_time-etz'] : undefined);
 
   const recorded = ((root['vote-data'] as Node | undefined)?.['recorded-vote'] as Node[] | undefined) ?? [];
   const seen = new Set<string>();
   const votes = recorded.map((rv, i): HouseVoteRow => {
     const legislator = rv.legislator as Node | undefined;
-    const bioguide = String(legislator?.['@_name-id'] ?? '').trim();
+    const bioguide = noNul(String(legislator?.['@_name-id'] ?? '').trim(), `recorded vote ${i + 1}'s name-id`);
     if (bioguide === '') throw new HouseParseError(`recorded vote ${i + 1} has no legislator name-id`);
     if (seen.has(bioguide)) throw new HouseParseError(`recorded votes list ${bioguide} twice`);
     seen.add(bioguide);
-    const party = String(legislator?.['@_party'] ?? '').trim();
+    const party = noNul(String(legislator?.['@_party'] ?? '').trim(), `recorded vote of ${bioguide}'s party`);
     if (party === '') throw new HouseParseError(`recorded vote of ${bioguide} has no party`);
-    const positionRaw = text(rv.vote);
+    const positionRaw = noNul(text(rv.vote), `recorded vote of ${bioguide}`);
     if (positionRaw === '') throw new HouseParseError(`recorded vote of ${bioguide} has no vote`);
     return { bioguide, position: POSITIONS[positionRaw] ?? 'Other', positionRaw, party };
   });

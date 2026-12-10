@@ -37,11 +37,19 @@ export type VoteTypeMap = Record<Chamber, Record<string, string>>;
 export const VOTE_TYPE_MAP: VoteTypeMap = mapJson;
 
 /**
- * A question as the map keys it: runs of whitespace collapsed to one space, then trimmed. LINK_VOTE_TYPES_SQL does
- * the same in Postgres. Only ASCII whitespace, so both sides agree.
+ * The whitespace a question's normalization collapses, as an explicit class in both languages: ASCII space, tab, line
+ * feed, carriage return, form feed and vertical tab, never U+00A0, U+2003 or any other Unicode space. Postgres' `\s`
+ * is the locale's [[:space:]] (en_US.utf8 counts U+2003 and U+3000, C counts neither) and JavaScript's `\s` and
+ * String.prototype.trim are Unicode-wide, so neither may be used on either side.
+ */
+const QUESTION_WHITESPACE = '[ \\t\\n\\r\\f\\v]';
+
+/**
+ * A question as the map keys it: runs of QUESTION_WHITESPACE collapsed to one space, then that space trimmed from
+ * either end. LINK_VOTE_TYPES_SQL does exactly the same in Postgres.
  */
 export function normalizeQuestion(question: string): string {
-  return question.replace(/[ \t\n\r\f\v]+/g, ' ').trim();
+  return question.replace(new RegExp(`${QUESTION_WHITESPACE}+`, 'g'), ' ').replace(/^ | $/g, '');
 }
 
 /** Throws for a key that isn't normalized or a code that isn't a vote type: a broken map must never ship. */
@@ -100,13 +108,14 @@ export async function syncVoteTypes(c: Queryable, map: VoteTypeMap = VOTE_TYPE_M
 /**
  * The congress link phase: every roll call whose (normalized) question the map knows gets that code. The plan's
  * statement trimmed before collapsing; Postgres' btrim removes only spaces, so a question starting with a newline
- * would keep a leading space. Collapsing first makes it agree with normalizeQuestion.
+ * would keep a leading space. Collapsing first makes it agree with normalizeQuestion; the class is
+ * QUESTION_WHITESPACE, not `\s`, whose meaning depends on the database's locale.
  */
 export const LINK_VOTE_TYPES_SQL = `
   UPDATE voting.roll_calls r SET vote_type_code = m.code
     FROM voting.vote_type_map m
    WHERE m.chamber = r.chamber
-     AND m.raw_value = btrim(regexp_replace(r.vote_question, '\\s+', ' ', 'g'))
+     AND m.raw_value = btrim(regexp_replace(r.vote_question, '${QUESTION_WHITESPACE}+', ' ', 'g'), ' ')
      AND r.vote_type_code IS DISTINCT FROM m.code`;
 
 /** Run the link statement; the number of roll calls whose code changed. */

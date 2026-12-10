@@ -31,7 +31,17 @@ export interface Deps {
    * (drills and resume tests only); otherwise it does nothing.
    */
   faultPoint: () => void;
+  /**
+   * In a lane: the time (epoch ms on `now`'s clock) by which a handler must have finished its upstream requests, so
+   * its writes still end inside the lane's lease (the lease less LANE_WRITE_RESERVE_MS). A handler that fetches
+   * item by item checks it before each fetch and defers what it can't reach (refunding the attempt). Absent outside
+   * a lane (planner, finalizer, admin).
+   */
+  fetchDeadline?: number;
 }
+
+/** What a lane keeps of its lease for a batch's writes after its last fetch. */
+export const LANE_WRITE_RESERVE_MS = 2 * 60_000;
 
 export interface KindHandler {
   kind: string;
@@ -132,6 +142,8 @@ export async function runLaneTick(c: Client, env: Env, opts: LaneTickOptions): P
   if (lane === null) return { lane: null, batches: 0, items: 0 };
 
   const workerId = `lane-${lane}-${invocation}`;
+  const started = now().getTime();
+  const fetchDeadline = started + (opts.laneLeaseSeconds ?? 14 * 60) * 1000 - LANE_WRITE_RESERVE_MS;
   const log = createLogger({ pool: opts.pool, lane, workerId });
   const faultAfter = Number(env.INGEST_FAULT_AFTER) || 0;
   let faultCalls = 0;
@@ -145,6 +157,7 @@ export async function runLaneTick(c: Client, env: Env, opts: LaneTickOptions): P
     log,
     workerId,
     now,
+    fetchDeadline,
     faultPoint: () => {
       faultCalls++;
       if (faultAfter > 0 && faultCalls === faultAfter) {
@@ -154,12 +167,13 @@ export async function runLaneTick(c: Client, env: Env, opts: LaneTickOptions): P
     },
   };
 
-  const started = now().getTime();
   const handlers = opts.handlersForLane(lane);
   let batches = 0;
   let items = 0;
   try {
-    while (now().getTime() - started < wallMs) {
+    // Past the fetch deadline a batch could only defer what it claims: stop claiming then too (with the defaults,
+    // 9 minutes of wall time come first).
+    while (now().getTime() - started < wallMs && now().getTime() < fetchDeadline) {
       await reapExpiredLeases(c, { log, kinds: opts.reapKinds });
       const late = now().getTime() - started >= lateStartMs;
 
