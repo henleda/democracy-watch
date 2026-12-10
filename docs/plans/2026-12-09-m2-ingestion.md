@@ -47,7 +47,8 @@ infrastructure this plan builds on, and `packages/edge-health` is the template f
 - **Members:** everyone with a term ending after 2023-01-03, the start of the earliest configured congress
   (everyone who served in the 118th or later; Daniel, 2026-12-09), from `congress-legislators` (current +
   historical). It is also the ID crosswalk (bioguide, LIS, FEC, ICPSR). Members-elect of the 120th appear when
-  that dataset commits them; votes that reference someone not yet loaded are deferred, never dropped.
+  that dataset commits them; a vote that references someone not yet loaded dead-letters at once (never dropped, never
+  partly written) and is re-armed by the re-check once they are (Architecture › Outcomes per item).
 - **FEC:** cycles 2024 and 2026. Files `cn`, `cm`, `ccl`, `weball`, `webl`, `webk`, `pas2`, the independent
   expenditures CSV, and itemized individual receipts (`indiv`) filtered to **scope S5**: principal and
   authorized committees of every House and Senate candidate, plus members' leadership PACs. About 22M rows,
@@ -175,8 +176,14 @@ claim (lane, kinds, batch) ─► take tokens for the host ─► fetch (conditi
   `claimed_by`. If it updates fewer rows than were claimed, the lease was lost: ROLLBACK.
 - **No network I/O inside a transaction** (idle-in-transaction is 60 s).
 - **Outcomes per item:** `succeed`; `fail` (transient: retried with jittered backoff); `failPermanent` (dead
-  now: a parse error, a URL/content mismatch); `defer` (a dependency isn't loaded yet, such as an unknown
-  bioguide: `run_after` +6 h, counts an attempt; vote kinds get `max_attempts` 10 ≈ 2.5 days).
+  now: a parse error, a URL/content mismatch); `defer` (a dependency isn't loaded yet, such as the committee
+  membership file waiting for the other legislators files: `run_after` + the delay, counts an attempt).
+- **An unknown bioguide on a vote is not deferred.** The members phase of the same run has already loaded everyone
+  the source lists, so the roll dead-letters at once, naming the bioguides (and recording its vote date in the
+  item's `result`), and the run fails in the `votes` phase. Recovery is the re-check (Task 12): the nightly one
+  re-arms dead rolls whose stored vote date is within 14 days, and the Sunday whole-session one re-arms every roll
+  of the current session, dead ones included, so the roll is written once the member is loaded. A dead roll
+  outside the current session and older than 14 days needs `IngestAdmin redrive vote.house`.
 
 ### Rate limits (one bucket per host, in `ops.rate_limit_buckets`)
 
@@ -1172,7 +1179,9 @@ batch 10):
   Senate vote question at the bucket rates, so Task 15 fails only on genuinely new questions.
 - **Before BEGIN**, one query finds the batch's unknown members:
   `SELECT b FROM UNNEST($1::text[]) b WHERE NOT EXISTS (SELECT 1 FROM members.members WHERE bioguide_id = b)`.
-  Exactly the items that reference one are `defer`red (a member not loaded yet); the rest proceed.
+  Exactly the items that reference one dead-letter at once (`HouseDataError: house/{c}/{s}/{roll}: unknown
+  bioguides …`, with the roll's vote date in the item's `result`); the rest proceed. The run then fails in the
+  `votes` phase; recovery is the re-check below (Architecture › Outcomes per item).
 - **One transaction per batch:** upsert `roll_calls` on (congress, chamber, session, roll_call_number) with
   `DO UPDATE … WHERE (cols…) IS DISTINCT FROM (EXCLUDED.cols…)`. **Then read the ids by natural key**, because
   `RETURNING` gives nothing for an unchanged row:
@@ -1197,7 +1206,8 @@ batch 10):
   SELECT (SELECT n FROM unmatched) AS unmatched, (SELECT count(*) FROM ins) AS written
   ```
 
-  If `unmatched` > 0 anyway (a race with the pre-check), roll back, `defer` only the offending item, and re-run
+  If `unmatched` > 0 anyway (a race with the pre-check), roll back, dead-letter only the offending item
+  (`… unknown bioguides … at write time`), and re-run
   the rest in a new transaction; never a partial roll call. Then prune members the roll no longer lists:
   `DELETE FROM voting.votes WHERE roll_call_id = $1 AND member_id NOT IN (SELECT m.id FROM UNNEST($2::text[]) b
   JOIN members.members m ON m.bioguide_id = b)`; replace `roll_call_party_totals` with one grouped INSERT from the
@@ -1206,10 +1216,13 @@ batch 10):
   roll_call_id = $1` = number of `<recorded-vote>` elements = the XML totals sum. A mismatch throws and the batch
   rolls back.
 - **Re-check policy** (planner): rolls voted in the last 14 days are re-armed nightly (version
-  `recheck-{date}`); the whole current session weekly on Sundays; everything on a `PARSER_VERSION` bump.
+  `recheck-{date}`), and so are dead rolls whose recorded vote date is that recent; the whole current session
+  weekly on Sundays, dead rolls included; everything on a `PARSER_VERSION` bump. A dead roll outside the current
+  session and older than 14 days needs `IngestAdmin redrive vote.house`.
 
-**Tests:** each fixture's mapping; in a batch where one roll references an unknown bioguide, only that item is
-deferred and the others are written; v2 of a roll with one member removed leaves exactly v2's rows; a forced
+**Tests:** each fixture's mapping; in a batch where one roll references an unknown bioguide, only that item
+dead-letters (naming the bioguide) and the others are written, and the nightly re-check re-arms it once the member
+is loaded; v2 of a roll with one member removed leaves exactly v2's rows; a forced
 reparse that changes only positions rewrites the votes while the `roll_calls` row's `xmin` is unchanged; a map
 addition fixes a NULL `vote_type_code` on the next link phase without a reparse; a 432-row roll written in one
 statement; the in-item assertion catches a dropped row (mutate the
@@ -1231,7 +1244,8 @@ file, labelled as such), an en-bloc entry in a menu.
   makes it fetchSource's default and refuses an explicit `'follow'`, Task 9); a 301 for a listed
   vote is transient (`fail`); members by `lis_member_id`; party from `<party>`; positions include `Guilty` and
   `Not Guilty`; `majority_requirement` from the XML; same transaction shape and unmatched-member rule as the
-  House (pre-check and defer by `lis_member_id`; ids read by natural key; unlisted members pruned).
+  House (pre-check by `lis_member_id`, and a vote naming an unknown one dead-letters at once, as in Task 12; ids
+  read by natural key; unlisted members pruned).
   `document_ref` from `<document><document_type>` + `<document_number>`.
 - **In-item assertion:** stored rows for the vote = `<member>` elements = the XML `count` block's sum. **Never
   assert 100.**
@@ -1268,6 +1282,12 @@ transaction for test 1). **Commit.**
 
 ### Task 15: Deploy M2a, members and votes (**[Daniel]**, ~2 h)
 
+0. **Admin window for migration 018** (`018_roll_call_vote_desc.sql`, from the Tasks 11–12 review fix pass; RDS
+   is at 017). Apply it in an admin window as Task 5 did, steps 1–4 for 018 alone: open the operator /32; migrate
+   as `dw_admin` over verify-full (expect `Running 018_roll_call_vote_desc` and nothing on a second run; the seed
+   is already applied); verify as `dw_app` that `SELECT vote_desc FROM voting.roll_calls LIMIT 0` succeeds; close
+   the /32 and confirm the security group again holds only the 15 CIDRs. **It must be applied before the House
+   writer runs on RDS:** the writer writes `vote_desc`, so without it every House batch fails. Record it in Results.
 1. Set the Hyperdrive id in `wrangler.jsonc`; regenerate types; `pnpm --filter @democracy-watch/ingest run deploy`
    with the crons **paused** (`INGEST_PAUSE=1`). Deploying first creates the Worker with workers.dev and preview
    URLs off; a `secret put` against a Worker that doesn't exist yet would create a placeholder without them.
@@ -1333,14 +1353,15 @@ including one withdrawn, a simple resolution, a bill whose sponsor is not in the
    earlier rows can be transient retries); no item is dead; the faulted batches show one extra attempt.
 4. Record wall time, counts and CPU-credit behaviour. **M2b ships.**
 
-### Task 18: Migrations 018–019, finance and geography (~4 h; needs Tasks 6 and 8)
+### Task 18: Migrations 019–020, finance and geography (~4 h; needs Tasks 6 and 8)
 
-**Files:** `packages/database/src/migrations/018_finance_bulk.sql`, `019_geo.sql`, an integration test like
+**Files:** `packages/database/src/migrations/019_finance_bulk.sql`, `020_geo.sql` (018 is
+`018_roll_call_vote_desc.sql`, Task 12), an integration test like
 Task 3's; `packages/infrastructure/src/stacks/data-stack.ts` (+ its test): a CloudWatch alarm on the instance's
 `FreeStorageSpace` < 6 GB, notifying the budget-alert address read from SSM `/democracy-watch/alerts/email` at
 deploy time (never committed). It deploys with Task 19's window.
 
-**`018_finance_bulk.sql`.** Replaces the never-populated legacy finance tables with tables shaped like the FEC
+**`019_finance_bulk.sql`.** Replaces the never-populated legacy finance tables with tables shaped like the FEC
 bulk files. `ref_sectors`, `ref_industries` and `classification_cache` stay (the taxonomy seed uses them).
 
 ```sql
@@ -1507,7 +1528,7 @@ CREATE INDEX idx_fec_pas2_cand ON finance.fec_pas2 (cycle, cand_id);
 ```
 
 **`ANALYZE` as `dw_app`:** PostgreSQL 17's `MAINTAIN` privilege allows it (verified on PG 17.12). Don't put the
-grant in 018: CI migrates before `dw_app` exists. Add it to `packages/database/src/roles/app-role.sql`:
+grant in 019: CI migrates before `dw_app` exists. Add it to `packages/database/src/roles/app-role.sql`:
 
 ```sql
 DO $$ BEGIN
@@ -1519,7 +1540,7 @@ END $$;
 
 CI already applies the app role after migrating; production re-runs it in Task 19.
 
-**`019_geo.sql`.** One ZIP table. The two existing ones conflict, and `get_representatives_for_zip()` references
+**`020_geo.sql`.** One ZIP table. The two existing ones conflict, and `get_representatives_for_zip()` references
 columns that don't exist, so it fails when called.
 
 ```sql
@@ -1545,7 +1566,7 @@ CREATE TABLE public.zip_districts (
 
 ### Task 19: Admin window 2 (**[Daniel]**, ~1.5 h)
 
-As Task 5 steps 1–4 for 018–019. Before closing the /32, re-run `pnpm --filter @democracy-watch/database app-role`
+As Task 5 steps 1–4 for 019–020. Before closing the /32, re-run `pnpm --filter @democracy-watch/database app-role`
 as `dw_admin` with `DW_APP_PASSWORD` read from Secrets Manager `democracy-watch/dw_app` into a shell variable (the
 **same** value, so Hyperdrive keeps working), which adds the `MAINTAIN` grant. Verify
 `SELECT has_table_privilege('dw_app', 'finance.fec_indiv', 'MAINTAIN')` is true. Record in Results.
@@ -1787,7 +1808,7 @@ writes production `dw-raw` over a read-write remote binding (writes only under `
 3. **The drill:** `npx wrangler dev -c wrangler.rebuild.jsonc`, a copy of `wrangler.jsonc` whose `r2_buckets` entry
    has `"remote": true` (production `dw-raw`, read-write) and whose vars set `INGEST_OFFLINE=1`. Point
    `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_INGEST` at a fresh scratch database on `dw-pg-test`
-   (`127.0.0.1:54329`), set up as in Task 3's CI step 1 (create the roles only if missing), migrated to 019,
+   (`127.0.0.1:54329`), set up as in Task 3's CI step 1 (create the roles only if missing), migrated to 020,
    seeded, and with the app role applied using the CI password. Crons don't fire in local dev:
    drive the lanes with repeated `curl 'http://localhost:8787/cdn-cgi/local/scheduled?cron=*+*+*+*+*'` (and
    `*/10+*+*+*+*` for the finalizer) until `stats` shows nothing pending. Trigger the admin ops against the
@@ -2676,7 +2697,9 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
       roll 4 dead and the run failed; a run weeks later leaves it dead (`p1`) and fails again; once the member is
       loaded, a run within 14 days of the vote re-arms it as `p1/recheck-{date}` and writes it (mutation "no
       recent-dead re-arm" fails it). **An older dead roll stays dead** (and fails every congress run, which adopts
-      it) **until `IngestAdmin redrive vote.house`.** `UNKNOWN_MEMBER_DEFER_SECONDS` is gone.
+      it) **until `IngestAdmin redrive vote.house`.** `UNKNOWN_MEMBER_DEFER_SECONDS` is gone. *Correction (follow-up,
+      below): the Sunday whole-session re-check also re-arms the current session's dead rolls, whatever their age;
+      only a dead roll outside the current session and older than 14 days needs the redrive.*
     - **T12-2. Strict fields before the batch statement.** The parser refuses `time-etz` outside 00:00–23:59 (and
       anything not `H:MM`/`HH:MM`; no `time-etz` at all is still null), integers past Postgres `integer`, and
       U+0000 in any text bound for a text column. If the batch `roll_calls` statement is still refused (class 22
@@ -2772,3 +2795,12 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
       `it.%` items, runs, source files, lanes, fetch log, raw objects: all 0).
   - **[Daniel] before Task 15:** apply migration 018 to RDS (an admin window like Task 5): the House writer now
     writes `vote_desc`, so without it every House batch fails. Task 18's migrations become 019–020.
+  - **Follow-up (same evening, local, not pushed):** the plan body now names Task 18's migrations `019_finance_bulk.sql`
+    and `020_geo.sql` (Tasks 18, 19 and the rebuild drill's "migrated to 020"), and Task 15 gained step 0, the admin
+    window for 018. The Architecture, Decided, Task 12 and Task 13 texts now describe an unknown bioguide on a vote
+    as an immediate dead-letter with re-check recovery, not a 6 h defer. House `PARSER_VERSION` is now 2 (`voteDesc`
+    and the strict checks), so every roll written by parser 1 is re-armed forced from R2 and rewritten; a new
+    `house.test.ts` case writes the session under parser 1 without descriptions, then shows the shipped parser
+    rewrites every roll as `p2` with no upstream request, `vote_desc` filled and H RES 53 re-linked `procedural`
+    (red with `PARSER_VERSION` 1). Integration tests use `p${PARSER_VERSION}`; ingest 222 (+1). Whole repo with
+    `CI=true` on a fresh CI-style scratch database: exit 0, 17/17 tasks, 0 cached.
