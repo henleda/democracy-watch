@@ -2632,3 +2632,143 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
       run's year. A parser bump re-arms every applied roll forced from its archived bytes.
   - **[Daniel], Task 15:** set the Worker secret `CONGRESS_API_KEY` (`wrangler secret put CONGRESS_API_KEY`) before
     the first run. Without it every congress run fails at the House cross-check.
+- **2026-12-10 (about 04:45–05:20 UTC; 2026-12-09 evening local): Tasks 11–12 review fix pass, done locally, not
+  pushed.** Commits a6885ea (04:53:23 UTC, the ledger test), 9353ce9 (04:53:23, legislators), c6fdcba (05:04:08, the
+  House fixes T12-1 to T12-7), 1424dcb (05:10:40, the special-rule refinement and migration 018) and this
+  entry. Nothing pushed or deployed, no cloud resource touched. Verified on a scratch database (`dw_t1112_fix`, set
+  up as CI does: `dw_admin` owner with CREATEROLE CREATEDB, extensions, migrations as `dw_admin` (a second run all
+  skips), seed, app-role with the CI `dw_app` password), dropped afterwards with the `dw_admin`/`dw_app` roles
+  (absent before); `democracy_watch` not used. No test reached the network (upstream injected through `deps.fetch`).
+  - **Task 11 (from the independent review of the third fix pass):**
+    - **T11-I1.** The "refund even on the last attempt" case never ran: every claim started at attempts 0. The test
+      now sets `attempts = max_attempts - 1` before claiming, so the claim reaches `max_attempts`; a refunding defer
+      must leave the item `pending` at `max_attempts - 1`. Red first: with `NOT $5 AND` dropped from `defer`, the
+      new test fails (`expected 'dead' to be 'pending'`); the old test passed against the same mutation.
+    - **T11-M1. The membership file is never skipped as unchanged.** The skip could keep a stale roster when the
+      roster congress moves back: A on 901, the current file shows 902 and B is written to 902, the current file
+      shows only 901 again, and B was skipped because 901 had A's rows (the assertion then failed on every run).
+      Its write is an idempotent upsert plus prune (about 3,900 rows), so it now always runs; `congressWritten` is
+      gone. Test: that sequence with B moving one assignment to another committee (a key A doesn't have). Red
+      before: the third run `failed` in phase `assert`; after: succeeded, 901 holds B's 51 rows, the same keys as 902.
+    - **T11-M2. A dead dependency dead-letters the membership file at once** (`LegisDependencyError:
+      committee-membership-current.json: a dependency is dead: legislators-current.json (re-armed with it: a new
+      version or a redrive)`) instead of polling with refunds. Its own version doesn't change when the dependency
+      is re-armed, so the members enqueue now re-arms a membership item that died this way once none of its
+      dependencies is dead (an `IngestAdmin redrive` of the kind re-drives both anyway). Dependency waits refund
+      only while the arming run is still `running` (and younger than 6 h); otherwise they count, with `(the run
+      that armed it is no longer running: waits now count)`. Tests: the dead dependency (red before: `pending`,
+      not `dead`), then a new ETag for the current file makes the next run write both (mutation "no re-arm" fails
+      it); a failed run's waits count (red before: `attempts` 0).
+    - **T11-M3. `rosterCongress` refuses a file ahead of the configuration:** a current term starting on or after
+      the start of (newest configured congress + 1) throws `LegisParseError: legislators-current.json: file
+      reflects an unconfigured congress 120 (a term starts 2027-01-03)`; the enqueue turns it into a RunFailure.
+      Red before: filed under the 119th. **Behaviour change:** the earlier test case "members-elect listed early
+      while only the 118th–119th are configured: still the 119th" now expects the refusal, so congress runs fail
+      (visibly) if upstream lists 120th terms before 2027-01-03 UTC.
+  - **Task 12 (from its final reviews):**
+    - **T12-1. An unknown member dead-letters the roll at once,** naming the bioguides
+      (`HouseDataError: house/{c}/{s}/{roll}: unknown bioguides …`; `… at write time` for the race with the
+      pre-check), and records the roll's vote date in the item's `result` (`{vote_date}`). The run then fails at
+      the next finalizer pass naming the item (`dead items in phase votes: vote.house house/…`; the finalizer fails
+      a run on a dead item in its current phase, so this is the votes phase, not assert). **Recovery:** the nightly
+      re-check now also re-arms dead rolls whose recorded vote date is within the 14 days (before, it read only
+      `voting.roll_calls`, which has no row for a roll never written, so a dead roll was never re-armed). Test:
+      roll 4 dead and the run failed; a run weeks later leaves it dead (`p1`) and fails again; once the member is
+      loaded, a run within 14 days of the vote re-arms it as `p1/recheck-{date}` and writes it (mutation "no
+      recent-dead re-arm" fails it). **An older dead roll stays dead** (and fails every congress run, which adopts
+      it) **until `IngestAdmin redrive vote.house`.** `UNKNOWN_MEMBER_DEFER_SECONDS` is gone.
+    - **T12-2. Strict fields before the batch statement.** The parser refuses `time-etz` outside 00:00–23:59 (and
+      anything not `H:MM`/`HH:MM`; no `time-etz` at all is still null), integers past Postgres `integer`, and
+      U+0000 in any text bound for a text column. If the batch `roll_calls` statement is still refused (class 22
+      or 23), it is rolled back to a savepoint and the rolls are written one by one, each in its own savepoint;
+      the refused roll dead-letters (`HouseDataError: roll …: SQLSTATE 22008: …`) and the batch re-runs without it.
+      Tests: `24:30` in the XML dead-letters roll 3 as `HouseParseError … time-etz is not a time of day: "24:30"`
+      and no batch statement carries it (red before: all ten claimed items failed transiently, `pending`); a parse
+      override that sets `24:30` after the parser is isolated to roll 5 (red before: `pending`); parser unit tests
+      (red before at `24:30`).
+    - **T12-3.** The House enqueue checks `CONGRESS_API_KEY` (missing or DEMO_KEY: RunFailure) before any Clerk
+      request. Test: no key and DEMO_KEY each fail the run with 0 Clerk and 0 API requests (red before: 9 probes).
+    - **T12-4.** A Congress.gov 404, or a count of 0, inside the session's empty-is-OK window (`emptyIsOk`: until
+      Feb 15 of the session's year) is "zero so far": warning `house_count_zero_so_far` and 0. After the window a
+      404 fails the run: `house-vote/120/1: Congress.gov answered 404 after the session's empty-is-OK window closed
+      (2027-02-15): the House count cross-check cannot run`. A 0 after the window is not special (below the probe
+      it warns `house_count_api_behind`; an empty session is the assertion's to judge). Red before: a plain
+      `HttpError` in both cases.
+    - **T12-5.** `ResponseTooLargeError` and `RangeNotHonouredError` are final: an item dead-letters with the error,
+      and the probe fails the run (`house probe 901/1: RangeNotHonouredError: …`). A roll is now capped at 2 MB
+      (`ROLL_MAX_BYTES`; real rolls are about 100 KB), not the 64 MB default. The `house_roll_fetch_failed` log is
+      gone; the ledger's `work_item_failed` (with the error class) is the one line. Tests: a 3 MB roll dead on its
+      first fetch (red before: `succeeded`; mutation "retry it" leaves it `pending`); the probe (red before: the
+      raw error); the 65-byte test asserts the single log line (red before).
+    - **T12-6.** `normalizeQuestion` and the link use one explicit class, `[ \t\n\r\f\v]`, and trim only the
+      collapsed space (no `String.prototype.trim`, no `\s`): this database's `\s` (`en_US.utf8`) matches U+2003 and
+      U+3000 but not U+00A0, and JavaScript's `trim()` strips all three. Test: a question with U+2003 and U+00A0
+      inside links through a map key with both (red before: 0 rows linked).
+    - **T12-7. A batch's fetch deadline.** Lanes give handlers `deps.fetchDeadline` = lane start + lane lease −
+      2 min (12 min by default), and stop claiming once it has passed. A House batch fetches until the earlier of
+      that and claim + 720 s − 120 s; a roll it would fetch with under 30 s left is deferred with 0 delay and its
+      attempt refunded (`the batch's fetch deadline passed before this roll was fetched`), and each fetch's budget is
+      cut to the time left. Test with an injected clock (100 s per roll, an 8-minute lane lease): 4 rolls written,
+      6 deferred at attempts 0, the 2 unclaimed untouched (red before: all fetched).
+    - **T12-8. Special rules.** "On Agreeing to the Resolution" (and ", as Amended") on an `hres` whose normalized
+      description starts "Providing for consideration" or "Providing for further consideration" links as
+      `procedural`; every other resolution stays `passage`. The description is new: **migration
+      `018_roll_call_vote_desc.sql`** adds `voting.roll_calls.vote_desc` (the parser reads `<vote-desc>`; the upsert
+      writes and compares it, and a changed question, document or description drops `vote_type_code` until the
+      link sets it). The rules live in `vote-type-map.json` under `refinements` (validated with the map; the link
+      applies the first match). Fixtures: 2025 roll 21 (H RES 53, already captured; a real rule vote) and 2025
+      roll 62 (H RES 189, "Censuring Representative Al Green of Texas", downloaded once with the project UA). Red
+      first: the full-run test's roll 21 was `passage`; the new DB test covers censure → passage, a changed
+      description re-linking, and whitespace in the description.
+    - **T12-9. Every House roll of 2023–2026, offline.** Downloaded once into the scratchpad (not committed) with
+      the project UA at 2 requests/s at most: 724, 517, 362 and 346 rolls (1,949 files, 180 MB). Each year ended on
+      three 65-byte misses after its last roll, and no roll was missing in the middle of a session. A script ran
+      the real parser (`parseHouseRoll`, with the strict checks above) over every file and checked the URL/XML
+      match and the in-item invariant (rows = `<recorded-vote>` elements = totals sum). **0 of 1,949 would
+      dead-letter**: no parse error, no impossible time (every roll has a valid `time-etz`), no int or U+0000
+      problem, no URL mismatch, no invariant mismatch (845,837 rows), and every question is in the map. No parser
+      fix was needed. Under the refinement, 132 resolution votes link as procedural (125 "On Agreeing to the
+      Resolution" and 7 ", as Amended", all `hres` "Providing for (further) consideration …") and 65 stay passage.
+      No description starting "Providing for consideration" appears on anything but an `hres`. Four more rolls carry
+      a rule's description under "On Consideration of the Resolution", which the map already makes procedural.
+  - **Map judgments for Daniel to review** (the shipped `vote-type-map.json`; House 40 questions plus the
+    refinements, Senate 33):
+    - House **passage** (15): On Passage; On Agreeing to the Resolution (and ", as Amended"), except special
+      rules; On Motion to Concur in the Senate Amendment(s); every On Motion to Suspend the Rules and Pass / Agree /
+      Concur variant (10).
+    - House **procedural** (5, plus the special rules): On Ordering the Previous Question; On Consideration of the
+      Resolution; On Closing Portions of the Conference; On Retaining Division A; On Retaining Divisions B and C.
+    - House **motion** (12): Adjourn, Commit, Commit with Instructions, Discharge, Instruct Conferees, Recommit,
+      Reconsider, Refer, Table, Table the Motion to Discharge Committee, go to Conference, Table Motion to Reconsider.
+    - House **amendment** (3): On Agreeing to the Amendment (and ", as Modified"); **On Motion to Concur in the
+      Senate Amendment with an Amendment** (arguably passage).
+    - House **quorum** (3): Call by States, Call By States, Call of the House. **election**: Election of the
+      Speaker. **veto_override**: Passage, Objections of the President To The Contrary Notwithstanding.
+    - Senate: passage (On Passage of the Bill; On the Concurrent Resolution; On the Conference Report; On the Joint
+      Resolution; On the Resolution), cloture (2), motion (18, including the court-of-impeachment adjournments and
+      the generic "On the Motion"), procedural (On the Decision of the Chair; On the Point of Order and the two
+      Schumer points of order), amendment, nomination, treaty (On the Resolution of Ratification), veto_override
+      (On Overriding the Veto).
+    - Resolutions left as **passage** that look like Rules Committee resolutions under other wording (Daniel: add
+      a refinement for each he agrees with): 2025 "Relating to consideration of the Senate amendment to the bill
+      …"; 2026 "Providing for disposition of the Senate amendment to the bill …"; 2026 "Waiving a requirement of
+      clause 6(a) of rule XIII …" (same-day authority); 2026 "Providing that section 11 of House Resolution 1224
+      shall have …".
+    - Also passage, possibly worth another code: H RES 5 "Adopting the Rules of the House" (2023, 2025);
+      "Declaring the office of Speaker … vacant" (2023); "Providing for the expulsion of …" (2023, twice; note the
+      prefix "Providing for" alone would wrongly catch these); "Relating to the resolution (H. Res. 503)
+      impeaching …" (2023); "Impeaching Alejandro Nicholas Mayorkas …" (2024, twice: `conviction` is for the
+      Senate, there is no `impeachment` code); censures, condemnations and war-powers concurrent resolutions.
+      `conviction` is unused (no Senate article-of-impeachment vote in 2023–2026).
+  - **Tests:** ingest 221 (was 204): `legislators` 31 (+4), `house` 36 (+10), `house-clerk` 15 (+1),
+    `vote-types` 5 (+2); shared 172 (the refund test changed, none added).
+    - **Whole repo** with `CI=true` (install `--frozen-lockfile`, build, `pnpm -r exec tsc --noEmit`,
+      `pnpm exec turbo run test --force`, superuser `DATABASE_URL`, `dw_app` Hyperdrive string): exit 0, 17/17
+      tasks, 0 cached. `wrangler types --check` and `--strict-vars=false --check`: up to date.
+    - One unexplained failure: in one run of `house.test.ts` the full-run test saw 1 `roll_calls` statement where
+      it expects 2; it passed in that file 3 times and in the whole suite 4 times afterwards, and in the final
+      gate. Not explained; watch for it in CI.
+    - No test rows left before the drop (Z9/Z95 members, committees, congress 900+ roll calls and assignments,
+      `it.%` items, runs, source files, lanes, fetch log, raw objects: all 0).
+  - **[Daniel] before Task 15:** apply migration 018 to RDS (an admin window like Task 5): the House writer now
+    writes `vote_desc`, so without it every House batch fails. Task 18's migrations become 019–020.
