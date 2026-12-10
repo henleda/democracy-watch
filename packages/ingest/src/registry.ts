@@ -7,6 +7,7 @@ import type { Deps, KindHandler } from './lanes';
 import { getRun, type Run } from './runs';
 import { HOUSE, houseEnqueue, registerHouse } from './sources/house';
 import { LEGIS, legisEnqueue, registerLegislators } from './sources/legislators';
+import { registerSenate, SENATE, senateEnqueue } from './sources/senate';
 import { linkVoteTypes, syncVoteTypes } from './vote-types';
 
 /** The phase every group may end with: its enqueue step arms one assert.chunk item per manifest chunk and check. */
@@ -287,7 +288,7 @@ function phaseStepHandler(registry: Registry): KindHandler {
 
 /**
  * The production registry. Task 11 adds the members phase (legis.file), Task 12 the House (vote.house, the vote-type
- * map and the link step); Task 13 adds vote.senate; Tasks 20–22 define the fec-2024 and fec-2026 groups, Task 24 geo.
+ * map and the link step), Task 13 the Senate (vote.senate); Tasks 20–22 define the fec-2024 and fec-2026 groups, Task 24 geo.
  * registry.test.ts runs validate() on it.
  */
 export const registry = new Registry();
@@ -300,12 +301,20 @@ registry.defineGroup({
   // vote types. Phase names never change, so runs in flight survive a deploy.
   phases: [
     { name: 'members', enqueue: legisEnqueue(LEGIS) },
-    { name: 'votes', enqueue: houseEnqueue(HOUSE) },
+    {
+      name: 'votes',
+      // Both chambers' enqueues; a retry (the finalizer's, after a throw) runs both again, and each is idempotent.
+      enqueue: async (c, run, ctx) => {
+        await houseEnqueue(HOUSE)(c, run, ctx);
+        await senateEnqueue(SENATE)(c, run, ctx);
+      },
+    },
     { name: 'link', step: async (c) => void (await linkVoteTypes(c)) },
     { name: ASSERT_PHASE },
   ],
   config: (now) => ({ congresses: configuredCongresses(now) }),
-  sources: [LEGIS.source, HOUSE.source],
+  sources: [LEGIS.source, HOUSE.source, SENATE.source],
 });
 registerLegislators(registry, LEGIS);
 registerHouse(registry, HOUSE);
+registerSenate(registry, SENATE);

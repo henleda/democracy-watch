@@ -282,11 +282,11 @@ export async function crossCheckCount(
   return count;
 }
 
-/** A run's pinned congresses. */
-function runCongresses(run: Run): number[] {
+/** A run's pinned congresses (the House and Senate enqueues). */
+export function runCongresses(run: Run): number[] {
   const congresses = run.config.congresses;
   if (!Array.isArray(congresses) || congresses.length === 0 || !congresses.every((c) => Number.isInteger(c))) {
-    throw new RunFailure(`run ${run.run_id} has no pinned congresses; the House enqueue needs them`);
+    throw new RunFailure(`run ${run.run_id} has no pinned congresses; the vote enqueues need them`);
   }
   return congresses as number[];
 }
@@ -456,7 +456,7 @@ async function deadLetter(c: Client, deps: Deps, l: Loaded, error: Error): Promi
 }
 
 /** A pg server error of SQLSTATE class 22 or 23: the data itself was refused. */
-function dataRefusal(e: unknown): { code: string; message: string; constraint?: string } | null {
+export function dataRefusal(e: unknown): { code: string; message: string; constraint?: string } | null {
   const code = e instanceof Error ? (e as { code?: unknown }).code : undefined;
   return typeof code === 'string' && /^2[23][0-9A-Z]{3}$/.test(code)
     ? (e as unknown as { code: string; message: string; constraint?: string })

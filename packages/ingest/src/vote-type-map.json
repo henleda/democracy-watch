@@ -42,6 +42,7 @@
     "Table Motion to Reconsider": "motion"
   },
   "senate": {
+    "Guilty or Not Guilty": "conviction",
     "On Cloture on the Motion to Proceed": "cloture",
     "On Overriding the Veto": "veto_override",
     "On Passage of the Bill": "passage",
