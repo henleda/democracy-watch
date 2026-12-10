@@ -726,6 +726,7 @@ describe.skipIf(!DB_TESTS)('runs, phases, the planner and the finalizer against 
       ]);
       expect(sent(server, 1)).toEqual([server.etag, null]);
       expect(await current(source)).toBe(await sha(server.cut));
+      await sha(server.whole); // archived in the pg case: its raw_objects row is cleaned up with the rest
     });
   });
 

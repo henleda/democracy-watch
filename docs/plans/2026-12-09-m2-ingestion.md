@@ -3095,3 +3095,11 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
       created, one `senate.test.ts` test (*v2 of a vote with one member removed …*) hit vitest's 5 s timeout
       (5024 ms; it normally takes about 230 ms). It passed in every one of the 6 later runs, and it is not on
       the changed path.
+    - **Leftover check (a follow-up commit).** After those runs the scratch database still held 10
+      `ops.raw_objects` rows. The new pg-case test archives the whole menu but did not register its sha for
+      cleanup: one row per run, confirmed by removing the line once (1 row after a single `runs` run). The test
+      now registers it. The 8 runs of `runs.test.ts` account for 8 rows. The other 2 most likely came from the
+      senate test that timed out, which kept writing after `afterAll`; that is not reproduced. On a rebuilt
+      scratch database, `runs`, `senate`, `house` and `resume.integration`, then the whole ingest suite
+      (277/277), shared (172) and database (8), leave 0 raw objects, `it.%` items, runs, source files and
+      lanes, and 0 Z9 members.
