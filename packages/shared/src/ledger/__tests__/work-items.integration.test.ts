@@ -351,6 +351,15 @@ describe.skipIf(!DATABASE_URL)('ops.work_items on real Postgres', () => {
     }
     expect(await queryOne('SELECT status, attempts, last_error FROM ops.work_items WHERE kind = $1', [kind]))
       .toEqual({ status: 'pending', attempts: 0, last_error: 'waiting for x' });
+    // The last attempt itself: attempts one short of the budget, so this claim reaches max_attempts. A counting
+    // defer would dead-letter here; a refunding one must leave the item pending, one short of the budget again.
+    await query('UPDATE ops.work_items SET run_after = NOW(), attempts = max_attempts - 1 WHERE kind = $1', [kind]);
+    const [onLast] = await claim(db, kind, 'worker-A');
+    expect(onLast.attempts).toBe(2);
+    expect(await defer(db, onLast.id, 'worker-A', 'waiting for y', 60, { refundAttempt: true })).toBe('pending');
+    expect(await queryOne('SELECT status, attempts, last_error FROM ops.work_items WHERE kind = $1', [kind]))
+      .toEqual({ status: 'pending', attempts: 1, last_error: 'waiting for y' });
+    await query('UPDATE ops.work_items SET attempts = 0 WHERE kind = $1', [kind]);
     // Fenced like the counting defer.
     await query('UPDATE ops.work_items SET run_after = NOW() WHERE kind = $1', [kind]);
     const [item] = await claim(db, kind, 'worker-A');
