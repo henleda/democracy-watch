@@ -10,22 +10,24 @@ import { Registry } from '../src/registry';
 import { failRun, getRun } from '../src/runs';
 import {
   LEGIS_BASE_URL,
-  LEGIS_FILES,
   LEGIS_MAX_ATTEMPTS,
   legisChecks,
   legisEnqueue,
-  LegisParseError,
   legisManifests,
   manifestKeys,
-  mapPerson,
   PARSER_VERSION,
+  registerLegislators,
+  type LegisConfig,
+} from '../src/sources/legislators';
+import {
+  LEGIS_FILES,
+  LegisParseError,
+  mapPerson,
   parseCommittees,
   parseLegislators,
   parseMemberships,
-  registerLegislators,
-  type LegisConfig,
   type LegisFile,
-} from '../src/sources/legislators';
+} from '../src/sources/legislators-parse';
 import committeesText from './fixtures/unitedstates.github.io/congress-legislators/committees-current.json?raw';
 import membershipText from './fixtures/unitedstates.github.io/congress-legislators/committee-membership-current.json?raw';
 import currentText from './fixtures/unitedstates.github.io/congress-legislators/legislators-current.json?raw';
