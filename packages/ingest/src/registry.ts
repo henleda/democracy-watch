@@ -5,7 +5,9 @@ import { configuredCongresses } from './calendar';
 import { inTransaction } from './db';
 import type { Deps, KindHandler } from './lanes';
 import { getRun, type Run } from './runs';
+import { HOUSE, houseEnqueue, registerHouse } from './sources/house';
 import { LEGIS, legisEnqueue, registerLegislators } from './sources/legislators';
+import { linkVoteTypes, syncVoteTypes } from './vote-types';
 
 /** The phase every group may end with: its enqueue step arms one assert.chunk item per manifest chunk and check. */
 export const ASSERT_PHASE = 'assert';
@@ -55,6 +57,13 @@ export interface GroupDef {
   kindGroup?: string;
   /** In order; 'done' follows the last. */
   phases: PhaseDef[];
+  /**
+   * Runs at the start of every planner run for the group, before its run is started or found running (the congress
+   * group upserts the vote-type map here, so a reviewed map change needs no migration window). Outside any
+   * transaction. A failure is logged as `ingest_prepare_failed` and reported in the planner's PlannerError; the group
+   * is still planned.
+   */
+  prepare?: (c: Client, ctx: PhaseContext) => Promise<void>;
   /** The config pinned on a new run. Default {}. */
   config?: (now: Date) => Record<string, unknown>;
   /** Sources (ops.source_files.source) whose rebuild index the finalizer writes when a run finishes. */
@@ -277,23 +286,26 @@ function phaseStepHandler(registry: Registry): KindHandler {
 }
 
 /**
- * The production registry. Task 11 adds the members phase (legis.file); Tasks 12–13 add the vote kinds, enqueue
- * steps and checks; Tasks 20–22 define the fec-2024 and fec-2026 groups, Task 24 geo. registry.test.ts runs
- * validate() on it.
+ * The production registry. Task 11 adds the members phase (legis.file), Task 12 the House (vote.house, the vote-type
+ * map and the link step); Task 13 adds vote.senate; Tasks 20–22 define the fec-2024 and fec-2026 groups, Task 24 geo.
+ * registry.test.ts runs validate() on it.
  */
 export const registry = new Registry();
 
 registry.defineGroup({
   name: 'congress',
+  // The vote-type map is upserted at the start of every planner run, so a reviewed addition needs no migration.
+  prepare: async (c) => void (await syncVoteTypes(c)),
   // The votes phase holds vote.house and vote.senate (Task 16 adds bill.status); until Task 16, link only resolves
   // vote types. Phase names never change, so runs in flight survive a deploy.
   phases: [
     { name: 'members', enqueue: legisEnqueue(LEGIS) },
-    { name: 'votes' },
-    { name: 'link' },
+    { name: 'votes', enqueue: houseEnqueue(HOUSE) },
+    { name: 'link', step: async (c) => void (await linkVoteTypes(c)) },
     { name: ASSERT_PHASE },
   ],
   config: (now) => ({ congresses: configuredCongresses(now) }),
-  sources: [LEGIS.source],
+  sources: [LEGIS.source, HOUSE.source],
 });
 registerLegislators(registry, LEGIS);
+registerHouse(registry, HOUSE);

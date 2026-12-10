@@ -676,4 +676,39 @@ describe.skipIf(!DB_TESTS)('runs, phases, the planner and the finalizer against 
     await enqueuePhase(admin, run, { deps: deps(), registry });
     expect((await items(kind)).map((i) => i.status)).toEqual(['succeeded', 'pending']);
   });
+
+  it("a group's prepare runs at the start of every planner run, before the run starts, even with a run already running", async () => {
+    const registry = newRegistry();
+    const group = newGroup();
+    const kind = newKind('prepared');
+    const seen: string[] = [];
+    let failing = false;
+    registry.defineGroup({
+      name: group,
+      prepare: async (c) => {
+        const { rows } = await c.query('SELECT count(*)::int AS n FROM ops.ingest_runs WHERE source_group = $1', [group]);
+        seen.push(`prepare with ${rows[0].n} run(s)`);
+        if (failing) throw new Error('map refused');
+      },
+      phases: [{ name: 'files', enqueue: async (c, run) => (seen.push('enqueue'), arm(kind, ['p1'])(c, run)) }],
+    });
+    registry.registerKind(handler(kind, group, 'files'));
+    const log = recordingLogger();
+    const [first] = await runPlanner(admin, deps({ log }), registry);
+    expect(first.created).toBe(true);
+    // The run is still running: the planner leaves it alone, but prepares the group again.
+    const [second] = await runPlanner(admin, deps({ log }), registry);
+    expect(second).toMatchObject({ created: false, runId: first.runId });
+    expect(seen).toEqual(['prepare with 0 run(s)', 'enqueue', 'prepare with 1 run(s)']);
+
+    // A failed prepare is logged and reported, and the group is still planned.
+    failing = true;
+    await failRun(admin, first.runId, 'make room for the next run');
+    const error = await runPlanner(admin, deps({ log }), registry).catch((e: unknown) => e);
+    expect((error as Error).message).toBe(`planner failed for 1 group(s): ${group}`);
+    expect(seen.slice(3)).toEqual(['prepare with 1 run(s)', 'enqueue']);
+    expect(log.lines.find((l) => l.event === 'ingest_prepare_failed')).toMatchObject({
+      level: 'error', fields: { group, errorClass: 'Error', errorKind: 'other' },
+    });
+  });
 });

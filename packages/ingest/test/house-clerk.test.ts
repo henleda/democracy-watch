@@ -1,0 +1,159 @@
+import { describe, expect, it } from 'vitest';
+import { HouseParseError, parseHouseRoll, parseLegisNum } from '../src/parse/house-clerk';
+import { VOTE_TYPE_MAP } from '../src/vote-types';
+import quorumText from './fixtures/clerk.house.gov/evs/2025/roll001.xml?raw';
+import speakerText from './fixtures/clerk.house.gov/evs/2025/roll002.xml?raw';
+import suspensionText from './fixtures/clerk.house.gov/evs/2025/roll010.xml?raw';
+import fullText from './fixtures/clerk.house.gov/evs/2025/roll018.xml?raw';
+import ayeNoText from './fixtures/clerk.house.gov/evs/2025/roll021.xml?raw';
+import amendmentText from './fixtures/clerk.house.gov/evs/2025/roll079.xml?raw';
+
+const bytes = (text: string) => new TextEncoder().encode(text);
+
+describe('House Clerk roll XML (real files)', () => {
+  it('2025 roll 2, the Speaker election: candidates are Other with the name kept; totals by candidate', () => {
+    const roll = parseHouseRoll(bytes(speakerText));
+    const { votes, ...meta } = roll;
+    expect(meta).toEqual({
+      congress: 119,
+      session: 1,
+      rollCallNumber: 2,
+      voteDate: '2025-01-03',
+      voteTime: '14:33',
+      voteQuestion: 'Election of the Speaker',
+      voteType: 'YEA-AND-NAY',
+      voteResult: 'Johnson (LA)',
+      documentRef: null, // no legis-num
+      totals: { yea: null, nay: null, present: 0, notVoting: 0, sum: 434 },
+      recordedVotes: 434,
+    });
+    expect(votes).toHaveLength(434);
+    expect(votes[0]).toEqual({ bioguide: 'A000370', position: 'Other', positionRaw: 'Jeffries', party: 'D' });
+    expect(votes[1]).toEqual({ bioguide: 'A000055', position: 'Other', positionRaw: 'Johnson (LA)', party: 'R' });
+    const tally = (raw: string) => votes.filter((v) => v.positionRaw === raw).length;
+    expect([tally('Johnson (LA)'), tally('Jeffries'), tally('Emmer')]).toEqual([218, 215, 1]);
+    expect(votes.every((v) => v.position === 'Other')).toBe(true);
+  });
+
+  it('2025 roll 10, a suspension vote: Yea and Not Voting, totals by vote, legis-num H R 153 → 119/hr/153', () => {
+    const roll = parseHouseRoll(bytes(suspensionText));
+    expect(roll).toMatchObject({
+      congress: 119, session: 1, rollCallNumber: 10, voteDate: '2025-01-14', voteTime: '14:28',
+      voteQuestion: 'On Motion to Suspend the Rules and Pass', voteType: '2/3 YEA-AND-NAY', voteResult: 'Passed',
+      documentRef: '119/hr/153',
+      totals: { yea: 426, nay: 0, present: 0, notVoting: 8, sum: 434 },
+      recordedVotes: 434,
+    });
+    const positions = new Map<string, number>();
+    for (const v of roll.votes) positions.set(`${v.position}/${v.positionRaw}`, (positions.get(`${v.position}/${v.positionRaw}`) ?? 0) + 1);
+    expect(Object.fromEntries(positions)).toEqual({ 'Yea/Yea': 426, 'Not Voting/Not Voting': 8 });
+    expect(new Set(roll.votes.map((v) => v.party))).toEqual(new Set(['R', 'D']));
+  });
+});
+
+const tally = (votes: { position: string; positionRaw: string }[]) => {
+  const counts: Record<string, number> = {};
+  for (const v of votes) counts[`${v.position}/${v.positionRaw}`] = (counts[`${v.position}/${v.positionRaw}`] ?? 0) + 1;
+  return counts;
+};
+
+describe('House Clerk roll XML (real files), continued', () => {
+  it('2025 roll 1, the quorum call: Present and Not Voting, no measure', () => {
+    const roll = parseHouseRoll(bytes(quorumText));
+    expect(roll).toMatchObject({
+      rollCallNumber: 1, voteDate: '2025-01-03', voteQuestion: 'Call by States', voteType: 'QUORUM', voteResult: 'Passed',
+      documentRef: null, totals: { yea: 0, nay: 0, present: 433, notVoting: 2, sum: 435 }, recordedVotes: 435,
+    });
+    expect(tally(roll.votes)).toEqual({ 'Present/Present': 433, 'Not Voting/Not Voting': 2 });
+  });
+
+  it('2025 roll 21, a recorded vote: Aye → Yea and No → Nay, the raw word kept', () => {
+    const roll = parseHouseRoll(bytes(ayeNoText));
+    expect(roll).toMatchObject({
+      rollCallNumber: 21, voteQuestion: 'On Agreeing to the Resolution', voteType: 'RECORDED VOTE', documentRef: '119/hres/53',
+      totals: { yea: 213, nay: 204, present: 0, notVoting: 16, sum: 433 }, recordedVotes: 433,
+    });
+    expect(tally(roll.votes)).toEqual({ 'Yea/Aye': 213, 'Nay/No': 204, 'Not Voting/Not Voting': 16 });
+  });
+
+  it('2025 roll 79, an amendment in the Committee of the Whole: 436 rows (delegates vote), the bill as document', () => {
+    const roll = parseHouseRoll(bytes(amendmentText));
+    expect(roll).toMatchObject({
+      rollCallNumber: 79, voteDate: '2025-03-27', voteQuestion: 'On Agreeing to the Amendment', voteResult: 'Failed',
+      documentRef: '119/hr/1048', totals: { yea: 199, nay: 214, present: 0, notVoting: 23, sum: 436 }, recordedVotes: 436,
+    });
+    expect(tally(roll.votes)).toEqual({ 'Yea/Aye': 199, 'Nay/No': 214, 'Not Voting/Not Voting': 23 });
+  });
+
+  it('2025 roll 18: 432 recorded votes, all of them rows', () => {
+    const roll = parseHouseRoll(bytes(fullText));
+    expect(roll).toMatchObject({ rollCallNumber: 18, documentRef: '119/hr/186', recordedVotes: 432, totals: { sum: 432 } });
+    expect(roll.votes).toHaveLength(432);
+    expect(new Set(roll.votes.map((v) => v.bioguide)).size).toBe(432);
+  });
+
+  it("each fixture's question has its vote type in the shipped map", () => {
+    const codes = [speakerText, suspensionText, quorumText, ayeNoText, amendmentText, fullText].map(
+      (t) => VOTE_TYPE_MAP.house[parseHouseRoll(bytes(t)).voteQuestion]
+    );
+    expect(codes).toEqual(['election', 'passage', 'quorum', 'passage', 'amendment', 'passage']);
+  });
+});
+
+describe('legis-num → document_ref', () => {
+  it('normalizes every bill and resolution type to {congress}/{type}/{number}', () => {
+    expect(parseLegisNum('H R 153', 119)).toBe('119/hr/153');
+    expect(parseLegisNum('H RES 5', 119)).toBe('119/hres/5');
+    expect(parseLegisNum('H J RES 7', 118)).toBe('118/hjres/7');
+    expect(parseLegisNum('H CON RES 14', 118)).toBe('118/hconres/14');
+    expect(parseLegisNum('S 5', 119)).toBe('119/s/5');
+    expect(parseLegisNum('S J RES 11', 119)).toBe('119/sjres/11');
+    expect(parseLegisNum('S CON RES 7', 119)).toBe('119/sconres/7');
+    expect(parseLegisNum('S RES 1', 119)).toBe('119/sres/1');
+  });
+
+  it('a roll about no measure has no document_ref; anything else unrecognised is a parse error', () => {
+    expect(parseLegisNum(null, 119)).toBeNull();
+    expect(parseLegisNum('', 119)).toBeNull();
+    expect(parseLegisNum('QUORUM', 119)).toBeNull();
+    expect(parseLegisNum('JOURNAL', 119)).toBeNull();
+    expect(() => parseLegisNum('H AMDT 12', 119)).toThrow(HouseParseError);
+  });
+});
+
+describe('a body it cannot parse is a HouseParseError (the item dead-letters), never a guess', () => {
+  const variant = (from: string | RegExp, to: string) => bytes(suspensionText.replace(from, to));
+
+  it('the 65-byte missing-roll body', () => {
+    expect(() => parseHouseRoll(bytes('<xml>Error sanitizing file "roll999.xml". Please try again.</xml>'))).toThrow(
+      /no <rollcall-vote>/
+    );
+  });
+
+  it('an action date it cannot read: never "today"', () => {
+    expect(() => parseHouseRoll(variant('<action-date>14-Jan-2025</action-date>', '<action-date>Jan 14</action-date>'))).toThrow(
+      /action-date/
+    );
+    expect(() => parseHouseRoll(variant('<action-date>14-Jan-2025</action-date>', ''))).toThrow(/action-date/);
+  });
+
+  it('a session other than 1st or 2nd, a missing congress or roll number', () => {
+    expect(() => parseHouseRoll(variant('<session>1st</session>', '<session>3rd</session>'))).toThrow(/session/);
+    expect(() => parseHouseRoll(variant('<congress>119</congress>', ''))).toThrow(/congress/);
+    expect(() => parseHouseRoll(variant('<rollcall-num>10</rollcall-num>', '<rollcall-num>ten</rollcall-num>'))).toThrow(
+      /rollcall-num/
+    );
+  });
+
+  it('a recorded vote with no bioguide or party, or the same member twice', () => {
+    expect(() => parseHouseRoll(variant('name-id="A000370"', 'name-id=""'))).toThrow(/name-id/);
+    expect(() => parseHouseRoll(variant('party="D" state="NC"', 'party="" state="NC"'))).toThrow(/party/);
+    expect(() => parseHouseRoll(variant('name-id="A000055"', 'name-id="A000370"'))).toThrow(/A000370 twice/);
+  });
+
+  it('a value too long for its column', () => {
+    expect(() => parseHouseRoll(variant('<vote-result>Passed</vote-result>', `<vote-result>${'x'.repeat(51)}</vote-result>`))).toThrow(
+      /vote-result/
+    );
+  });
+});

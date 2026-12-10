@@ -30,8 +30,8 @@ describe('the kind registry', () => {
     expect(laneKinds(3)).toEqual(['phase.step', 'fec.part.load', 'fec.member.sweep', 'assert.chunk', ...light]);
     expect(laneKinds(4)).toEqual(['fec.member.fetch', 'fec.member.filter', ...laneKinds(3)]);
     // Only registered kinds are handed to the loop, in that order.
-    expect(registry.handlersForLane(3).map((h) => h.kind)).toEqual(['phase.step', 'assert.chunk', 'legis.file']);
-    expect(registry.handlersForLane(1).map((h) => h.kind)).toEqual(['legis.file']);
+    expect(registry.handlersForLane(3).map((h) => h.kind)).toEqual(['phase.step', 'assert.chunk', 'legis.file', 'vote.house']);
+    expect(registry.handlersForLane(1).map((h) => h.kind)).toEqual(['legis.file', 'vote.house']);
   });
 
   it('production: the members phase arms legis.file (20 attempts), checks its four manifests and indexes source legis', () => {
@@ -41,7 +41,19 @@ describe('the kind registry', () => {
     for (const source of ['legis.members', 'legis.committees', 'legis.subcommittees', 'legis.assignments']) {
       expect(registry.checksFor(source).map((c) => c.name)).toEqual([source]);
     }
-    expect(registry.group('congress').sources).toEqual(['legis']);
+    expect(registry.group('congress').sources).toEqual(['legis', 'house.clerk']);
+  });
+
+  it('production: the votes phase arms vote.house (batch 10, 10 attempts); link is a step; the vote-type map is prepared', () => {
+    expect(registry.kindsOf('congress', 'votes')).toEqual(['vote.house']);
+    expect(registry.handler('vote.house')).toMatchObject({
+      group: 'congress', phase: 'votes', bucket: 'clerk.house.gov', batch: 10, leaseSeconds: 720,
+    });
+    expect(registry.phase('congress', 'votes').enqueue).toBeTypeOf('function');
+    expect(registry.phase('congress', 'link').step).toBeTypeOf('function');
+    expect(registry.group('congress').prepare).toBeTypeOf('function');
+    // Every manifest roll stored, and every one with a vote type (the unmapped-vote-types assertion).
+    expect(registry.checksFor('house.clerk.rolls').map((c) => c.name)).toEqual(['house.clerk.rolls', 'house.clerk.unmapped_vote_types']);
   });
 
   it('maps a phase to the kinds of its group, an fec-YYYY group to the fec kinds, and assert to the chunk kind', () => {

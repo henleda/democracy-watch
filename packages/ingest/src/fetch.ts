@@ -343,6 +343,16 @@ export const checks = {
     return text.startsWith('<?xml') && text.includes('<rollcall-vote') ? 'ok' : 'retry';
   },
   /**
+   * The House planner's existence probe (a `Range: bytes=0-255` GET; the Clerk answers 206 for a roll and for the
+   * 65-byte body alike): a roll is 'ok', the 65-byte `<xml>Error sanitizing file …` body is 'missing', anything else
+   * (a challenge, a truncated body) is retried. A 'missing' may be transient, so the probe confirms an end twice.
+   */
+  houseProbe: ({ bytes }) => {
+    const text = head(bytes);
+    if (text.startsWith('<?xml') && text.includes('<rollcall-vote')) return 'ok';
+    return text.startsWith('<xml>Error sanitizing file') ? 'missing' : 'retry';
+  },
+  /**
    * A missing Senate vote (or menu) is a 301 to an HTML page. Anything else must be XML. Carries
    * `redirect: 'manual'`: followed, the 301 would be a 200 HTML page, retried as a challenge instead of 'missing'.
    */

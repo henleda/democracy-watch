@@ -83,10 +83,11 @@ export interface PlannerOptions {
 }
 
 /**
- * The planner (the 08:15 cron, and IngestAdmin `replan {group}`): for each group without a running run, start one
- * in its first phase with the group's config, and run that phase's enqueue (only that phase: later phases are
- * armed by the finalizer as the run advances). A group with a running run is left alone. A retryable failure of
- * one group's enqueue doesn't stop the others; the run stays, unmarked, and the finalizer enqueues it again.
+ * The planner (the 08:15 cron, and IngestAdmin `replan {group}`): for each group, run its `prepare`; then, if it has
+ * no running run, start one in its first phase with the group's config, and run that phase's enqueue (only that
+ * phase: later phases are armed by the finalizer as the run advances). A group with a running run is otherwise left
+ * alone. A retryable failure of one group's prepare or enqueue doesn't stop the others; the run stays, unmarked, and
+ * the finalizer enqueues it again.
  */
 export async function runPlanner(
   c: Client,
@@ -99,6 +100,14 @@ export async function runPlanner(
   const results: PlanResult[] = [];
   const failedGroups: string[] = [];
   for (const group of groups) {
+    if (group.prepare) {
+      try {
+        await group.prepare(c, { deps, registry });
+      } catch (error) {
+        failedGroups.push(group.name);
+        deps.log.error('ingest_prepare_failed', { group: group.name, ...describeError(error) });
+      }
+    }
     const { run, created } = await startRun(c, group.name, group.phases[0].name, group.config?.(deps.now()) ?? {});
     const result: PlanResult = { group: group.name, runId: run.run_id, created, phase: run.phase };
     results.push(result);
@@ -116,7 +125,7 @@ export async function runPlanner(
         deps.log.error('ingest_run_failed', { group: group.name, runId: run.run_id, phase: run.phase, reason: 'enqueue' });
         continue;
       }
-      failedGroups.push(group.name);
+      if (!failedGroups.includes(group.name)) failedGroups.push(group.name);
       deps.log.error('ingest_enqueue_failed', { group: group.name, runId: run.run_id, phase: run.phase, ...describeError(error) });
     }
   }

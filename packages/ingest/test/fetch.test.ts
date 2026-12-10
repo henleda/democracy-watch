@@ -429,6 +429,13 @@ describe('content checks', () => {
     expect(checks.house(res('<html><body>maintenance</body></html>'))).toBe('retry');
   });
 
+  it('houseProbe: a roll (or its first 256 bytes) exists; the 65-byte body is missing; HTML is retried', () => {
+    expect(checks.houseProbe(res(roll010.slice(0, 256), 206))).toBe('ok');
+    expect(checks.houseProbe(res(roll999, 206))).toBe('missing');
+    expect(checks.houseProbe(res('<html><body>maintenance</body></html>', 206))).toBe('retry');
+    expect(checks.houseProbe(res('', 206))).toBe('retry');
+  });
+
   it('senate: 301 is missing, XML is ok, an HTML challenge page is retried', () => {
     expect(checks.senate(res(senate301, 301))).toBe('missing');
     expect(checks.senate(res(senate00001))).toBe('ok');
