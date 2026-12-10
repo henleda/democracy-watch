@@ -75,5 +75,35 @@
     "On the Point of Order (Is the Schumer Constitutional Point of Order Against Article II Well Taken)": "procedural",
     "On the Resolution": "passage",
     "On the Resolution of Ratification": "treaty"
-  }
+  },
+  "refinements": [
+    {
+      "chamber": "house",
+      "question": "On Agreeing to the Resolution",
+      "documentType": "hres",
+      "descriptionPrefix": "Providing for consideration",
+      "code": "procedural"
+    },
+    {
+      "chamber": "house",
+      "question": "On Agreeing to the Resolution",
+      "documentType": "hres",
+      "descriptionPrefix": "Providing for further consideration",
+      "code": "procedural"
+    },
+    {
+      "chamber": "house",
+      "question": "On Agreeing to the Resolution, as Amended",
+      "documentType": "hres",
+      "descriptionPrefix": "Providing for consideration",
+      "code": "procedural"
+    },
+    {
+      "chamber": "house",
+      "question": "On Agreeing to the Resolution, as Amended",
+      "documentType": "hres",
+      "descriptionPrefix": "Providing for further consideration",
+      "code": "procedural"
+    }
+  ]
 }

@@ -21,6 +21,7 @@ describe('House Clerk roll XML (real files)', () => {
       voteDate: '2025-01-03',
       voteTime: '14:33',
       voteQuestion: 'Election of the Speaker',
+      voteDesc: null, // <vote-desc></vote-desc>
       voteType: 'YEA-AND-NAY',
       voteResult: 'Johnson (LA)',
       documentRef: null, // no legis-num
@@ -40,7 +41,7 @@ describe('House Clerk roll XML (real files)', () => {
     expect(roll).toMatchObject({
       congress: 119, session: 1, rollCallNumber: 10, voteDate: '2025-01-14', voteTime: '14:28',
       voteQuestion: 'On Motion to Suspend the Rules and Pass', voteType: '2/3 YEA-AND-NAY', voteResult: 'Passed',
-      documentRef: '119/hr/153',
+      voteDesc: 'Post-Disaster Assistance Online Accountability Act', documentRef: '119/hr/153',
       totals: { yea: 426, nay: 0, present: 0, notVoting: 8, sum: 434 },
       recordedVotes: 434,
     });
@@ -67,10 +68,11 @@ describe('House Clerk roll XML (real files), continued', () => {
     expect(tally(roll.votes)).toEqual({ 'Present/Present': 433, 'Not Voting/Not Voting': 2 });
   });
 
-  it('2025 roll 21, a recorded vote: Aye → Yea and No → Nay, the raw word kept', () => {
+  it('2025 roll 21, a recorded vote on a special rule: Aye → Yea and No → Nay, the raw word kept, the rule\'s description', () => {
     const roll = parseHouseRoll(bytes(ayeNoText));
     expect(roll).toMatchObject({
       rollCallNumber: 21, voteQuestion: 'On Agreeing to the Resolution', voteType: 'RECORDED VOTE', documentRef: '119/hres/53',
+      voteDesc: 'Providing for consideration of the bill (H.R. 471) the Fix Our Forests Act; and providing for consideration of the bill (S. 5) the Laken Riley Act',
       totals: { yea: 213, nay: 204, present: 0, notVoting: 16, sum: 433 }, recordedVotes: 433,
     });
     expect(tally(roll.votes)).toEqual({ 'Yea/Aye': 213, 'Nay/No': 204, 'Not Voting/Not Voting': 16 });

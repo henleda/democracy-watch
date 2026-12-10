@@ -32,6 +32,7 @@ import roll010 from './fixtures/clerk.house.gov/evs/2025/roll010.xml?raw';
 import fullText from './fixtures/clerk.house.gov/evs/2025/roll018.xml?raw';
 import ayeNoText from './fixtures/clerk.house.gov/evs/2025/roll021.xml?raw';
 import amendmentText from './fixtures/clerk.house.gov/evs/2025/roll079.xml?raw';
+import censureText from './fixtures/clerk.house.gov/evs/2025/roll062.xml?raw';
 import roll999 from './fixtures/clerk.house.gov/evs/2025/roll999.xml?raw';
 import { connect, DB_TESTS, endClient, fakeDb, fixtureServer, itName, recordingLogger, testDeps, type Route } from './helpers';
 
@@ -308,7 +309,7 @@ const YEAR = houseYear(CONGRESS, 1);
  * the synthetic session (rolls 1–12: the six fixtures twice, so the session spans a full batch of 10 and a part).
  */
 const REAL = [speakerText, suspensionText, quorumText, ayeNoText, amendmentText, fullText];
-const BIOGUIDES = [...new Set(REAL.flatMap((t) => [...t.matchAll(/name-id="([A-Z]\d{6})"/g)].map((m) => m[1])))].sort();
+const BIOGUIDES = [...new Set([...REAL, censureText].flatMap((t) => [...t.matchAll(/name-id="([A-Z]\d{6})"/g)].map((m) => m[1])))].sort();
 const Z = new Map(BIOGUIDES.map((b, i) => [b, `Z95${String(i + 1).padStart(4, '0')}`]));
 const SESSION_ROLLS = 12;
 
@@ -320,6 +321,14 @@ function synthetic(text: string, roll: number): string {
     .replace(/name-id="([A-Z]\d{6})"/g, (_, b: string) => `name-id="${Z.get(b)}"`);
 }
 const fixtureOf = (roll: number) => REAL[(roll - 1) % REAL.length];
+/**
+ * Each fixture's vote type after the link phase. Roll 21 asks "On Agreeing to the Resolution" on H RES 53, a special
+ * rule ("Providing for consideration of the bill (H.R. 471) …"): procedural, not passage (the map's refinement).
+ */
+const CODES = new Map([
+  [speakerText, 'election'], [suspensionText, 'passage'], [quorumText, 'quorum'], [ayeNoText, 'procedural'],
+  [amendmentText, 'amendment'], [fullText, 'passage'],
+]);
 
 describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
   const kinds: string[] = [];
@@ -589,7 +598,7 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
       const parsed = parseHouseRoll(new TextEncoder().encode(synthetic(fixtureOf(r.roll), r.roll)));
       expect(r.votes, `roll ${r.roll}`).toBe(parsed.recordedVotes);
       expect(r.vote_question).toBe(parsed.voteQuestion);
-      expect(r.vote_type_code).toBe(VOTE_TYPE_MAP.house[parsed.voteQuestion]);
+      expect(r.vote_type_code, `roll ${r.roll}`).toBe(CODES.get(fixtureOf(r.roll)));
       expect([r.yea_total, r.nay_total, r.present_total, r.not_voting_total]).toEqual([
         parsed.totals.yea, parsed.totals.nay, parsed.totals.present, parsed.totals.notVoting,
       ]);
@@ -1048,5 +1057,41 @@ describe.skipIf(!DB_TESTS)('House roll calls against Postgres', () => {
     expect((await rolls()).map((r) => r.roll)).toEqual(written.map((i) => rollOf(i.natural_key)));
     expect(Array.from({ length: SESSION_ROLLS }, (_, i) => server.fullFetches(i + 1)))
       .toEqual(Array.from({ length: SESSION_ROLLS }, (_, i) => (written.some((w) => rollOf(w.natural_key) === i + 1) ? 1 : 0)));
+  });
+
+  it('the link: a special rule is procedural, another resolution (a censure) stays passage; a new description re-links', async () => {
+    const s = await setup();
+    const server = upstream();
+    expect(await fullRun(s, server)).toMatchObject({ status: 'succeeded' });
+    // Roll 4 is 2025 roll 21: "On Agreeing to the Resolution" on H RES 53, "Providing for consideration of …".
+    expect(await rollRow(4)).toMatchObject({ document_ref: `${CONGRESS}/hres/53`, vote_type_code: 'procedural' });
+    const reparse = async (roll: number, text: string) => {
+      const sha = await archive(text);
+      await admin.query(
+        `UPDATE ops.work_items SET status = 'pending', version = $3, payload = jsonb_build_object('force', true, 'sha256', $4::text),
+                run_after = NOW() WHERE kind = $1 AND natural_key = $2`,
+        [s.cfg.kind, `house/${CONGRESS}/1/${roll}`, `it-${sha}`, sha]
+      );
+      await drain(s, server.fetch);
+      expect(await itemOf(s, roll)).toMatchObject({ status: 'succeeded' });
+    };
+
+    // Roll 2 replaced by 2025 roll 62 (the same question on H RES 189, censuring a member): passage.
+    await reparse(2, synthetic(censureText, 2));
+    expect(await rollRow(2)).toMatchObject({ document_ref: `${CONGRESS}/hres/189`, vote_type_code: null });
+    await linkVoteTypes(admin);
+    expect((await rollRow(2))!.vote_type_code).toBe('passage');
+
+    // Roll 4 with only its description changed (mechanically, to the censure's): the code is dropped with the
+    // upsert and the link makes it passage. The question alone never decides a resolution.
+    const desc = /<vote-desc>[^<]*<\/vote-desc>/;
+    await reparse(4, synthetic(fixtureOf(4), 4).replace(desc, censureText.match(desc)![0]));
+    expect((await rollRow(4))!.vote_type_code).toBeNull();
+    await linkVoteTypes(admin);
+    expect((await rollRow(4))!.vote_type_code).toBe('passage');
+    // ... and back: procedural again. A description with extra whitespace (normalized as questions are) still matches.
+    await reparse(4, synthetic(fixtureOf(4), 4).replace('<vote-desc>Providing for consideration', '<vote-desc>\n Providing  for\tconsideration'));
+    await linkVoteTypes(admin);
+    expect((await rollRow(4))!.vote_type_code).toBe('procedural');
   });
 });

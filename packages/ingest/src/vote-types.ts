@@ -1,7 +1,8 @@
 /**
  * Vote types are resolved in SQL, not at parse time, so fixing the map never needs a reparse. The planner upserts
  * voting.vote_types and then voting.vote_type_map from vote-type-map.json at the start of every run (no migration
- * window); the congress `link` phase sets each roll call's vote_type_code from the map. An unmapped question leaves
+ * window); the congress `link` phase sets each roll call's vote_type_code from the map, refined by the JSON's
+ * `refinements` (a question whose meaning depends on the measure: a House special rule). An unmapped question leaves
  * the code NULL, which fails the run's unmapped-vote-types assertion until a reviewed addition to the JSON lands.
  */
 import type { Queryable } from '@democracy-watch/shared/ledger';
@@ -34,7 +35,26 @@ export type Chamber = 'house' | 'senate';
 /** Per chamber: the vote question, whitespace-collapsed (normalizeQuestion), → a vote_types code. */
 export type VoteTypeMap = Record<Chamber, Record<string, string>>;
 
-export const VOTE_TYPE_MAP: VoteTypeMap = mapJson;
+export const VOTE_TYPE_MAP: VoteTypeMap = { house: mapJson.house, senate: mapJson.senate };
+
+/**
+ * A mapped question whose code depends on the measure: when the roll's document type (document_ref's middle part,
+ * e.g. `hres`) and the start of its normalized description match, the link uses `code` instead of the map's. The
+ * first matching refinement (in JSON order) wins. House "On Agreeing to the Resolution" on a special rule (an H RES
+ * "Providing for consideration of …" another measure) is procedural; on any other resolution it stays passage.
+ */
+export interface VoteTypeRefinement {
+  chamber: Chamber;
+  /** A question the map has (normalized). */
+  question: string;
+  /** document_ref's type (`hres`), or null for any. */
+  documentType: string | null;
+  /** The description must start with this (normalized, case-sensitive). */
+  descriptionPrefix: string;
+  code: string;
+}
+
+export const VOTE_TYPE_REFINEMENTS: VoteTypeRefinement[] = mapJson.refinements as VoteTypeRefinement[];
 
 /**
  * The whitespace a question's normalization collapses, as an explicit class in both languages: ASCII space, tab, line
@@ -52,8 +72,15 @@ export function normalizeQuestion(question: string): string {
   return question.replace(new RegExp(`${QUESTION_WHITESPACE}+`, 'g'), ' ').replace(/^ | $/g, '');
 }
 
-/** Throws for a key that isn't normalized or a code that isn't a vote type: a broken map must never ship. */
-export function validateVoteTypeMap(map: VoteTypeMap, types: VoteType[] = VOTE_TYPES): void {
+/**
+ * Throws for a key that isn't normalized, a code that isn't a vote type, or a refinement of a question the map
+ * doesn't have (or with an empty or unnormalized prefix): a broken map must never ship.
+ */
+export function validateVoteTypeMap(
+  map: VoteTypeMap,
+  types: VoteType[] = VOTE_TYPES,
+  refinements: VoteTypeRefinement[] = []
+): void {
   const codes = new Set(types.map((t) => t.code));
   for (const chamber of ['house', 'senate'] as const) {
     for (const [question, code] of Object.entries(map[chamber] ?? {})) {
@@ -62,6 +89,16 @@ export function validateVoteTypeMap(map: VoteTypeMap, types: VoteType[] = VOTE_T
       }
       if (!codes.has(code)) throw new Error(`vote-type map: ${chamber} ${JSON.stringify(question)} → unknown code ${code}`);
     }
+  }
+  for (const r of refinements) {
+    const what = `vote-type refinement ${r.chamber} ${JSON.stringify(r.question)} / ${JSON.stringify(r.descriptionPrefix)}`;
+    if (r.chamber !== 'house' && r.chamber !== 'senate') throw new Error(`${what}: unknown chamber`);
+    if (!Object.hasOwn(map[r.chamber] ?? {}, r.question)) throw new Error(`${what}: the map has no such question`);
+    if (r.descriptionPrefix === '' || normalizeQuestion(r.descriptionPrefix) !== r.descriptionPrefix) {
+      throw new Error(`${what}: the prefix is empty or not normalized`);
+    }
+    if (r.documentType !== null && !/^[a-z]+$/.test(r.documentType)) throw new Error(`${what}: bad document type`);
+    if (!codes.has(r.code)) throw new Error(`${what} → unknown code ${r.code}`);
   }
 }
 
@@ -105,21 +142,40 @@ export async function syncVoteTypes(c: Queryable, map: VoteTypeMap = VOTE_TYPE_M
   };
 }
 
+/** SQL: a text expression normalized as normalizeQuestion does. */
+const normalizedSql = (expr: string) => `btrim(regexp_replace(${expr}, '${QUESTION_WHITESPACE}+', ' ', 'g'), ' ')`;
+
 /**
- * The congress link phase: every roll call whose (normalized) question the map knows gets that code. The plan's
- * statement trimmed before collapsing; Postgres' btrim removes only spaces, so a question starting with a newline
- * would keep a leading space. Collapsing first makes it agree with normalizeQuestion; the class is
- * QUESTION_WHITESPACE, not `\s`, whose meaning depends on the database's locale.
+ * The congress link phase: every roll call whose (normalized) question the map knows gets that code, or the first
+ * refinement's ($1–$5, one array per field of VoteTypeRefinement, in order) whose question, document type and
+ * description prefix match. The plan's statement trimmed before collapsing; Postgres' btrim removes only spaces, so
+ * a question starting with a newline would keep a leading space. Collapsing first makes it agree with
+ * normalizeQuestion; the class is QUESTION_WHITESPACE, not `\s`, whose meaning depends on the database's locale.
  */
 export const LINK_VOTE_TYPES_SQL = `
-  UPDATE voting.roll_calls r SET vote_type_code = m.code
-    FROM voting.vote_type_map m
-   WHERE m.chamber = r.chamber
-     AND m.raw_value = btrim(regexp_replace(r.vote_question, '${QUESTION_WHITESPACE}+', ' ', 'g'), ' ')
-     AND r.vote_type_code IS DISTINCT FROM m.code`;
+  WITH f AS (
+    SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) WITH ORDINALITY
+      AS f(chamber, question, document_type, description_prefix, code, ord)
+  ), coded AS (
+    SELECT r.id, r.vote_type_code AS old,
+           COALESCE((SELECT f.code FROM f
+                      WHERE f.chamber = r.chamber AND f.question = m.raw_value
+                        AND (f.document_type IS NULL OR f.document_type = split_part(r.document_ref, '/', 2))
+                        AND left(${normalizedSql("COALESCE(r.vote_desc, '')")}, length(f.description_prefix)) = f.description_prefix
+                      ORDER BY f.ord LIMIT 1),
+                    m.code) AS code
+      FROM voting.roll_calls r
+      JOIN voting.vote_type_map m ON m.chamber = r.chamber AND m.raw_value = ${normalizedSql('r.vote_question')}
+  )
+  UPDATE voting.roll_calls r SET vote_type_code = coded.code
+    FROM coded
+   WHERE r.id = coded.id AND coded.old IS DISTINCT FROM coded.code`;
 
 /** Run the link statement; the number of roll calls whose code changed. */
-export async function linkVoteTypes(c: Queryable): Promise<number> {
-  const { rowCount } = await c.query(LINK_VOTE_TYPES_SQL);
+export async function linkVoteTypes(c: Queryable, refinements: VoteTypeRefinement[] = VOTE_TYPE_REFINEMENTS): Promise<number> {
+  const { rowCount } = await c.query(LINK_VOTE_TYPES_SQL, [
+    refinements.map((r) => r.chamber), refinements.map((r) => r.question), refinements.map((r) => r.documentType),
+    refinements.map((r) => r.descriptionPrefix), refinements.map((r) => r.code),
+  ]);
   return rowCount ?? 0;
 }

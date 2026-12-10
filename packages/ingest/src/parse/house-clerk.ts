@@ -38,6 +38,11 @@ export interface HouseRoll {
   /** action-time/@time-etz (`HH:MM`, Eastern), or null. */
   voteTime: string | null;
   voteQuestion: string;
+  /**
+   * vote-desc as printed (the measure's title, or for a special rule "Providing for consideration of …"), or null.
+   * The link phase reads it: see vote-type-map.json's refinements.
+   */
+  voteDesc: string | null;
   /** The raw vote-type: `YEA-AND-NAY`, `2/3 YEA-AND-NAY`, `RECORDED VOTE`, `QUORUM` … */
   voteType: string | null;
   voteResult: string | null;
@@ -226,6 +231,7 @@ export function parseHouseRoll(bytes: Uint8Array): HouseRoll {
     voteDate: actionDate(text(meta['action-date'])),
     voteTime,
     voteQuestion,
+    voteDesc: noNul(text(meta['vote-desc']), 'vote-desc') || null,
     voteType: bounded(text(meta['vote-type']), 'voteType', 'vote-type'),
     voteResult: bounded(text(meta['vote-result']), 'voteResult', 'vote-result'),
     documentRef: parseLegisNum(text(meta['legis-num']), congress),

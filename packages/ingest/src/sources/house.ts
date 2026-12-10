@@ -463,31 +463,34 @@ function dataRefusal(e: unknown): { code: string; message: string; constraint?: 
 const upsertRollCallsSql = `
   INSERT INTO voting.roll_calls (
     congress, chamber, session, roll_call_number, vote_date, vote_time, vote_question, vote_type, vote_result,
-    yea_total, nay_total, present_total, not_voting_total, document_ref, source_url, src_sha256)
+    yea_total, nay_total, present_total, not_voting_total, document_ref, source_url, src_sha256, vote_desc)
   SELECT t.congress, 'house', t.session, t.roll, t.vote_date, t.vote_time, t.question, t.vote_type, t.result,
-         t.yea, t.nay, t.present, t.not_voting, t.document_ref, t.url, t.sha256
+         t.yea, t.nay, t.present, t.not_voting, t.document_ref, t.url, t.sha256, t.vote_desc
     FROM UNNEST($1::int[], $2::int[], $3::int[], $4::date[], $5::time[], $6::text[], $7::text[], $8::text[],
-                $9::int[], $10::int[], $11::int[], $12::int[], $13::text[], $14::text[], $15::text[])
+                $9::int[], $10::int[], $11::int[], $12::int[], $13::text[], $14::text[], $15::text[], $16::text[])
       AS t(congress, session, roll, vote_date, vote_time, question, vote_type, result, yea, nay, present, not_voting,
-           document_ref, url, sha256)
+           document_ref, url, sha256, vote_desc)
   ON CONFLICT (congress, chamber, session, roll_call_number) DO UPDATE SET
     vote_date = EXCLUDED.vote_date, vote_time = EXCLUDED.vote_time, vote_question = EXCLUDED.vote_question,
     vote_type = EXCLUDED.vote_type, vote_result = EXCLUDED.vote_result, yea_total = EXCLUDED.yea_total,
     nay_total = EXCLUDED.nay_total, present_total = EXCLUDED.present_total,
     not_voting_total = EXCLUDED.not_voting_total, document_ref = EXCLUDED.document_ref,
-    source_url = EXCLUDED.source_url, src_sha256 = EXCLUDED.src_sha256, updated_at = NOW(),
-    -- A new question needs the link phase again: never keep the old question's code.
-    vote_type_code = CASE WHEN voting.roll_calls.vote_question IS DISTINCT FROM EXCLUDED.vote_question
+    source_url = EXCLUDED.source_url, src_sha256 = EXCLUDED.src_sha256, vote_desc = EXCLUDED.vote_desc,
+    updated_at = NOW(),
+    -- What the link phase reads changed (the question, or the measure and description a refinement reads): never
+    -- keep the old code; the link sets it again.
+    vote_type_code = CASE WHEN (voting.roll_calls.vote_question, voting.roll_calls.document_ref, voting.roll_calls.vote_desc)
+                               IS DISTINCT FROM (EXCLUDED.vote_question, EXCLUDED.document_ref, EXCLUDED.vote_desc)
                           THEN NULL ELSE voting.roll_calls.vote_type_code END
   -- src_sha256 isn't compared: a roll whose data didn't change keeps the (older) file it was last written from.
   WHERE (voting.roll_calls.vote_date, voting.roll_calls.vote_time, voting.roll_calls.vote_question,
          voting.roll_calls.vote_type, voting.roll_calls.vote_result, voting.roll_calls.yea_total,
          voting.roll_calls.nay_total, voting.roll_calls.present_total, voting.roll_calls.not_voting_total,
-         voting.roll_calls.document_ref, voting.roll_calls.source_url)
+         voting.roll_calls.document_ref, voting.roll_calls.source_url, voting.roll_calls.vote_desc)
         IS DISTINCT FROM
         (EXCLUDED.vote_date, EXCLUDED.vote_time, EXCLUDED.vote_question, EXCLUDED.vote_type, EXCLUDED.vote_result,
          EXCLUDED.yea_total, EXCLUDED.nay_total, EXCLUDED.present_total, EXCLUDED.not_voting_total,
-         EXCLUDED.document_ref, EXCLUDED.source_url)`;
+         EXCLUDED.document_ref, EXCLUDED.source_url, EXCLUDED.vote_desc)`;
 
 /** RETURNING gives nothing for an unchanged row, so the ids are read back by natural key (a batch can mix congresses). */
 const rollIdsSql = `
@@ -578,6 +581,7 @@ async function upsertRollCalls(c: Client, rolls: Loaded[]): Promise<void> {
     col((l) => l.roll.voteTime), col((l) => l.roll.voteQuestion), col((l) => l.roll.voteType), col((l) => l.roll.voteResult),
     col((l) => l.roll.totals.yea), col((l) => l.roll.totals.nay), col((l) => l.roll.totals.present),
     col((l) => l.roll.totals.notVoting), col((l) => l.roll.documentRef), col((l) => l.url), col((l) => l.sha256),
+    col((l) => l.roll.voteDesc),
   ]);
 }
 
