@@ -2567,8 +2567,9 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
       menu question equals its vote file's `<question>` once normalized, checked on 24 sampled vote files.
     - House: passage 15, motion 12, procedural 5, quorum 3, amendment 3, election 1, veto_override 1. Senate:
       motion 18, passage 5, procedural 4, cloture 2, and amendment, nomination, treaty, veto_override 1 each.
-    - The map is upserted at the start of every planner run by the group's new `prepare` hook. A failure fails
-      that group's planning; nothing is ever deleted from the map.
+    - The map is upserted at the start of every planner run by the group's new `prepare` hook. A failure is
+      logged (`ingest_prepare_failed`) and reported among the failed groups, and the run is still planned with the
+      map already in the database. Nothing is ever deleted from the map.
     - The other House shapes seen: legis-num `H R`, `H RES`, `H J RES`, `H CON RES`, `S`, `S J RES`,
       `S CON RES`, plus `QUORUM`, `ADJOURN` and empty. `vote-type` values reach 17 characters and `vote-result`
       values 12. The 20 Speaker elections are the only rolls with `totals-by-candidate`.
