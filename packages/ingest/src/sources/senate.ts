@@ -143,7 +143,8 @@ export function senateChecks(cfg: Pick<SenateConfig, 'source'>): AssertCheck[] {
 /**
  * A session's menu, fetched conditionally (on a 304, the stored body from R2), or null for "zero so far": a 301 while
  * emptyIsOk allows it. A 301 after the session's window, a menu that can't be read, or one for another session fails
- * the run: the menu is the manifest, so there is nothing to plan from.
+ * the run: the menu is the manifest, so there is nothing to plan from. A refused menu never becomes the stored one
+ * (fetchIndex parses before it moves the current pointer), so the next run asks again with the last good validators.
  */
 export async function loadMenu(
   deps: Deps,
@@ -154,10 +155,23 @@ export async function loadMenu(
   session: 1 | 2
 ): Promise<{ menu: SenateMenu; sha256: string } | null> {
   const url = menuUrl(congress, session);
+  const parse = (bytes: Uint8Array): SenateMenu => {
+    let menu: SenateMenu;
+    try {
+      menu = parseSenateMenu(bytes);
+    } catch (e) {
+      if (!(e instanceof SenateParseError)) throw e;
+      throw new RunFailure(`vote_menu_${congress}_${session}.xml: ${e.message}`);
+    }
+    if (menu.congress !== congress || menu.session !== session) {
+      throw new RunFailure(`vote_menu_${congress}_${session}.xml lists congress ${menu.congress} session ${menu.session}`);
+    }
+    return menu;
+  };
   const index = await fetchIndex(deps, c, {
     url, bucket: cfg.bucket, kind: cfg.kind, source: cfg.menuSource, naturalKey: `senate/${congress}/${session}`, runId,
     check: checks.senate, maxBytes: MENU_MAX_BYTES,
-  });
+  }, parse);
   if (index.status === 'missing') {
     if (emptyIsOk(congress, session, deps.now())) {
       deps.log.warn('senate_menu_zero_so_far', { congress, session });
@@ -167,17 +181,7 @@ export async function loadMenu(
       `vote_menu_${congress}_${session}.xml answered 301 (no menu) after the session's empty-is-OK window closed`
     );
   }
-  let menu: SenateMenu;
-  try {
-    menu = parseSenateMenu(index.bytes);
-  } catch (e) {
-    if (!(e instanceof SenateParseError)) throw e;
-    throw new RunFailure(`vote_menu_${congress}_${session}.xml: ${e.message}`);
-  }
-  if (menu.congress !== congress || menu.session !== session) {
-    throw new RunFailure(`vote_menu_${congress}_${session}.xml lists congress ${menu.congress} session ${menu.session}`);
-  }
-  return { menu, sha256: index.sha256 };
+  return { menu: index.parsed, sha256: index.sha256 };
 }
 
 /**

@@ -110,6 +110,23 @@ describe('the Senate vote parser', () => {
     for (const [text, message] of cases) expect(refused(text), message).toBe(message);
   });
 
+  it('refuses an element that holds another element where it reads text, rather than reading its leading text', () => {
+    // Mechanically: an element nested into fields the parser reads (the menus' <question> carries <measure> like this).
+    expect(refused(nominationText.replace('<question>On the Nomination</question>', '<question>On the Nomination <measure>PN12</measure></question>')))
+      .toBe('question holds an element, not text');
+    expect(refused(nominationText.replace('<vote_result>Nomination Confirmed</vote_result>', '<vote_result>Nomination <b>Confirmed</b></vote_result>')))
+      .toBe('vote_result holds an element, not text');
+    expect(refused(nominationText.replace('<party>D</party>', '<party><x/>D</party>'))).toBe("member S428's party holds an element, not text");
+  });
+
+  it('refuses a <count> with a field missing (absent, not empty): never read as 0', () => {
+    expect(refused(nominationText.replace(/\s*<present\/>/, ''))).toBe('count has no present');
+    expect(refused(nominationText.replace(/\s*<absent>15<\/absent>/, ''))).toBe('count has no absent');
+    expect(refused(nominationText.replace(/\s*<yeas>50<\/yeas>/, ''))).toBe('count has no yeas');
+    // An empty element is still 0.
+    expect(parse(nominationText).totals.present).toBe(0);
+  });
+
   it('a vote_cast it does not know is Other, kept as printed', () => {
     const v = parse(nominationText.replace('<vote_cast>Nay</vote_cast>', '<vote_cast>Present, Giving Live Pair</vote_cast>'));
     expect(v.votes[0]).toEqual({ lis: 'S428', position: 'Other', positionRaw: 'Present, Giving Live Pair', party: 'D' });
@@ -153,6 +170,36 @@ describe('the Senate vote menu', () => {
     // A one-member vote likewise.
     const one = nominationText.replace(/<\/member>[\s\S]*<\/members>/, '</member>\n  </members>');
     expect(parse(one).votes).toEqual([{ lis: 'S428', position: 'Nay', positionRaw: 'Nay', party: 'D' }]);
+  });
+
+  it('a second session running into January: entries after the December ones are dated the next year', () => {
+    // Mechanically: the real 119/2 menu with its last two votes (298, 299) re-dated 01-Jan and 02-Jan, as when a
+    // session sits until noon on January 3 (116/2's veto override on January 1, 2021).
+    const wrapped = menuText
+      .replace(/(<vote_number>00299<\/vote_number>\s*<vote_date>)09-Dec/, '$102-Jan')
+      .replace(/(<vote_number>00298<\/vote_number>\s*<vote_date>)08-Dec/, '$101-Jan');
+    expect(wrapped).not.toBe(menuText);
+    const menu = parseSenateMenu(bytes(wrapped));
+    const date = (n: number) => menu.votes.find((v) => v.voteNumber === n)!.voteDate;
+    expect([date(1), date(297), date(298), date(299)]).toEqual(['2026-01-05', '2026-12-08', '2027-01-01', '2027-01-02']);
+    // Dates that step backwards other than from December into January, or wrap twice, are not guessed at.
+    const backwards = menuText.replace(/(<vote_number>00299<\/vote_number>\s*<vote_date>)09-Dec/, '$109-Nov');
+    expect(() => parseSenateMenu(bytes(backwards))).toThrow('menu dates go backwards at vote 299 (09-Nov after 08-Dec)');
+    const twice = wrapped.replace(/(<vote_number>00002<\/vote_number>\s*<vote_date>)\d+-Jan/, '$131-Dec');
+    // (Vote 3 now reads as the wrap, so 298's step back from December is a second one.)
+    expect(() => parseSenateMenu(bytes(twice))).toThrow('menu dates go backwards at vote 298 (01-Jan after 08-Dec)');
+  });
+
+  it('refuses a menu whose vote numbers are not exactly 1..N, naming the missing numbers', () => {
+    // Mechanically: entries 150 and 151 removed from the real menu, then entry 7 as well.
+    const drop = (text: string, n: number) =>
+      text.replace(new RegExp(`\\s*<vote>\\s*<vote_number>${String(n).padStart(5, '0')}<\\/vote_number>[\\s\\S]*?<\\/vote>`), '');
+    const gap = drop(drop(menuText, 150), 151);
+    expect(() => parseSenateMenu(bytes(gap))).toThrow('menu lists 297 votes numbered up to 299: missing 150, 151');
+    expect(() => parseSenateMenu(bytes(drop(gap, 7)))).toThrow('menu lists 296 votes numbered up to 299: missing 7, 150, 151');
+    // Missing from the bottom (a body cut short: the menu lists the newest vote first).
+    const cut = menuText.replace(/<vote>\s*<vote_number>00010<\/vote_number>[\s\S]*<\/votes>/, '</votes>');
+    expect(() => parseSenateMenu(bytes(cut))).toThrow('menu lists 289 votes numbered up to 299: missing 1, 2, 3, 4, 5, 6, 7, 8, 9, 10');
   });
 
   it('refuses a duplicate vote number, a date it cannot read, and a document that is not a menu', () => {

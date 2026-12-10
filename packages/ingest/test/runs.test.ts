@@ -531,12 +531,11 @@ describe.skipIf(!DB_TESTS)('runs, phases, the planner and the finalizer against 
         enqueue: async (c, run, { deps: d }) => {
           const index = await fetchIndex(d, c, {
             url, bucket: null, kind: listKind, source, naturalKey: 'senate/119/2', runId: run.run_id, check: checks.senate,
-          });
+          }, (bytes) => [...new TextDecoder().decode(bytes).matchAll(/<vote_number>(\d+)<\/vote_number>/g)].map((m) => `senate/119/2/${Number(m[1])}`));
           if (index.status === 'missing') throw new Error('menu missing');
           statuses.push(index.status);
           shas.push(index.sha256);
-          const text = new TextDecoder().decode(index.bytes);
-          const keys = [...text.matchAll(/<vote_number>(\d+)<\/vote_number>/g)].map((m) => `senate/119/2/${Number(m[1])}`);
+          const keys = index.parsed;
           await putManifest(c, d, { runId: run.run_id, source, scope: 'senate/119/2', keys, rawSha256: index.sha256 });
         },
       }],

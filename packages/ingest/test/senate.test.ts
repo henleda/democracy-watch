@@ -100,6 +100,22 @@ describe('the Senate menu (the index)', () => {
   });
 });
 
+describe('the Senate menu, refused', () => {
+  it('a menu whose vote numbers have a gap fails the run, naming the missing numbers', async () => {
+    const url = menuUrl(119, 2);
+    // Mechanically: the real menu without its entries 41 and 200.
+    const gap = [41, 200].reduce(
+      (text, n) => text.replace(new RegExp(`\\s*<vote>\\s*<vote_number>${String(n).padStart(5, '0')}</vote_number>[\\s\\S]*?</vote>`), ''),
+      menuText
+    );
+    const server = fixtureServer({ [url]: () => new Response(gap, { headers: { 'content-type': 'text/xml' } }) });
+    const deps = testDeps({ fetch: server.fetch, now: () => new Date('2026-12-09T09:00:00Z') });
+    const error = await loadMenu(deps, fakeDb() as unknown as Client, OFFLINE_CFG, 'run', 119, 2).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(RunFailure);
+    expect((error as Error).message).toBe('vote_menu_119_2.xml: menu lists 297 votes numbered up to 299: missing 41, 200');
+  });
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // Against Postgres
 
@@ -731,5 +747,53 @@ describe.skipIf(!DB_TESTS)('Senate roll calls against Postgres', () => {
     expect([written.length, deferred.length]).toEqual([4, 6]);
     for (const i of deferred) expect(i, i.natural_key).toMatchObject({ status: 'pending', attempts: 0, last_error: FETCH_DEADLINE_PASSED });
     expect((await rolls()).map((r) => r.n)).toEqual(written.map((i) => Number(i.natural_key.split('/')[3])));
+  });
+
+  it('a session running into January: the re-check dates the votes after the December step in the next year', async () => {
+    const s = await setup();
+    // Mechanically: the synthetic 901/1 menu re-dated so votes 1–10 fall on December 1–10 and votes 11 and 12 on
+    // January 1 and 2 (the session sat into the next year, as 116/2 did).
+    const menu = () =>
+      syntheticMenu(SESSION_VOTES).replace(
+        /(<vote_number>(\d+)<\/vote_number>\s*<vote_date>)\d+-Jan/g,
+        (_, head: string, num: string) => (Number(num) <= 10 ? `${head}${num.slice(-2)}-Dec` : `${head}${String(Number(num) - 10).padStart(2, '0')}-Jan`)
+      );
+    expect(menu()).toMatch(/<vote_number>00012<\/vote_number>\s*<vote_date>02-Jan</);
+    expect(menu()).toMatch(/<vote_number>00010<\/vote_number>\s*<vote_date>10-Dec</);
+    const server = upstream({ menu });
+    // Its second session's menu doesn't exist yet: "zero so far" in January.
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input) === menuUrl(CONGRESS, 2) ? moved() : server.fetch(input, init)) as typeof fetch;
+    // 3590-01-10: within 14 days of January 1 and 2 of 3590 (and not of December 1–10 of 3589); not a Sunday.
+    const now = new Date(`${YEAR + 1}-01-10T09:00:00Z`);
+    expect(now.getUTCDay()).not.toBe(0);
+    await plan(s, fetchImpl, now);
+    expect((await items(s)).map((i) => [Number(i.natural_key.split('/')[3]), i.version])).toEqual(
+      Array.from({ length: SESSION_VOTES }, (_, i) => [i + 1, i + 1 > 10 ? `${P}/recheck-${YEAR + 1}-01-10` : P])
+    );
+  });
+
+  it('a menu body that cannot be used never becomes the current one: the run fails, the next request sends the good validators', async () => {
+    const s = await setup();
+    let body = syntheticMenu(SESSION_VOTES);
+    const server = upstream({ menu: () => body });
+    expect(await fullRun(s, server)).toMatchObject({ status: 'succeeded' });
+    const good = `"menu-${body.length}"`;
+    // Cut short at an entry boundary, as a dropped connection could leave it: the newest seven votes and no closing
+    // tags. The XML parser reads it as a menu of seven votes; the 1..N rule refuses it.
+    body = syntheticMenu(SESSION_VOTES).replace(/<vote>\s*<vote_number>00005<\/vote_number>[\s\S]*$/, '');
+    const [failed] = await plan(s, server.fetch);
+    expect(failed.failed).toBe(`vote_menu_${CONGRESS}_1.xml: menu lists 7 votes numbered up to 12: missing 1, 2, 3, 4, 5`);
+    expect((await getRun(admin, failed.runId))!.status).toBe('failed');
+    const { rows: [current] } = await admin.query(
+      'SELECT current_sha256 FROM ops.source_files WHERE source = $1 AND natural_key = $2', [s.cfg.menuSource, `senate/${CONGRESS}/1`]
+    );
+    expect(current.current_sha256).toBe(await sha256Hex(new TextEncoder().encode(syntheticMenu(SESSION_VOTES))));
+
+    // Upstream is whole again: the conditional GET carries the good body's ETag, so it answers 304.
+    body = syntheticMenu(SESSION_VOTES);
+    expect(await fullRun(s, server)).toMatchObject({ status: 'succeeded' });
+    const sent = server.inits.map((i) => new Headers(i.headers).get('if-none-match')).filter((v) => v !== null);
+    expect(sent).toEqual([good, good]);
   });
 });

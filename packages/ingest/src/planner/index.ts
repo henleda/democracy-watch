@@ -133,9 +133,9 @@ export async function runPlanner(
   return results;
 }
 
-/** A source index as the enqueue step sees it: the current body, fetched or (on a 304) read back from R2. */
-export type IndexResult =
-  | { status: 'ok' | 'not-modified'; bytes: Uint8Array; sha256: string }
+/** A source index as the enqueue step sees it: the current body, fetched or (on a 304) read back from R2, and what the caller's parse made of it. */
+export type IndexResult<T> =
+  | { status: 'ok' | 'not-modified'; bytes: Uint8Array; sha256: string; parsed: T }
   | { status: 'missing' };
 
 export interface IndexRequest extends Omit<FetchSourceRequest, 'conditional'> {
@@ -146,11 +146,19 @@ export interface IndexRequest extends Omit<FetchSourceRequest, 'conditional'> {
 }
 
 /**
- * Fetch a source index with a conditional GET from the validators stored with its current body. On a 200 the body
- * is archived and becomes the source file's current body; on a 304 the stored body is read back from R2, so the
- * caller can still build the run's manifest from it. Outside any transaction.
+ * Fetch a source index with a conditional GET from the validators stored with its current body, and parse it with
+ * `parse` (which throws for a body it can't use). On a 200 the body is archived (content-addressed, so a bad body is
+ * kept for inspection but is nobody's current body), then parsed, and only a body that parsed becomes the source
+ * file's current body, whose validators the next conditional GET sends: a truncated but plausible body that the
+ * parse refuses can never be replayed by later 304s. On a 304 the stored body is read back from R2 and parsed the
+ * same way, so the caller can still build the run's manifest from it. Outside any transaction.
  */
-export async function fetchIndex(deps: Deps, c: Client, req: IndexRequest): Promise<IndexResult> {
+export async function fetchIndex<T>(
+  deps: Deps,
+  c: Client,
+  req: IndexRequest,
+  parse: (bytes: Uint8Array) => T
+): Promise<IndexResult<T>> {
   const { rows: [stored] } = await c.query<{ current_sha256: string | null; etag: string | null; last_modified: string | null }>(
     `SELECT s.current_sha256, r.etag, r.last_modified
        FROM ops.source_files s LEFT JOIN ops.raw_objects r ON r.sha256 = s.current_sha256
@@ -165,7 +173,8 @@ export async function fetchIndex(deps: Deps, c: Client, req: IndexRequest): Prom
   if (res.status === 'missing') return { status: 'missing' };
   if (res.status === 'not-modified') {
     // Only sent with a stored body's validators, so there is one to read.
-    return { status: 'not-modified', bytes: await readArchived(deps, c, sha!), sha256: sha! };
+    const bytes = await readArchived(deps, c, sha!);
+    return { status: 'not-modified', bytes, sha256: sha!, parsed: parse(bytes) };
   }
   const bytes = res.bytes!;
   const etag = res.headers.get('etag');
@@ -175,10 +184,12 @@ export async function fetchIndex(deps: Deps, c: Client, req: IndexRequest): Prom
     bytes, url: req.url, contentType: res.headers.get('content-type'), etag, lastModified,
     source: req.source, naturalKey: req.naturalKey, parserVersion,
   });
+  // Before the current pointer moves: a body the caller refuses leaves the last good one current.
+  const parsed = parse(bytes);
   await inTransaction(c, () =>
     updateSourceFile(c, { source: req.source, naturalKey: req.naturalKey, sha256, upstreamVersion: etag ?? lastModified, parserVersion })
   );
-  return { status: 'ok', bytes, sha256 };
+  return { status: 'ok', bytes, sha256, parsed };
 }
 
 /**

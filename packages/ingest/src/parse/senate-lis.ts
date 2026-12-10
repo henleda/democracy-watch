@@ -7,7 +7,9 @@
  * - A vote: `https://www.senate.gov/legislative/LIS/roll_call_votes/vote{c}{s}/vote_{c}_{s}_{NNNNN}.xml`
  *   (`<roll_call_vote>`). Members are identified by `<lis_member_id>` (members.members.lis_member_id), never by name.
  * - A menu: `https://www.senate.gov/legislative/LIS/roll_call_lists/vote_menu_{c}_{s}.xml` (`<vote_summary>`), the
- *   session's index. Its `<vote_date>` has no year (`19-Dec`): the year is the menu's `<congress_year>`.
+ *   session's index. Its `<vote_date>` has no year (`19-Dec`): the year is the menu's `<congress_year>`, or the next
+ *   one for votes after the session stepped from December into January (a session can sit until noon on January 3:
+ *   116/2 voted on January 1, 2021). Its vote numbers must be exactly 1..N.
  */
 import { XMLParser } from 'fast-xml-parser';
 
@@ -25,7 +27,10 @@ export interface SenateVoteRow {
 }
 
 export interface SenateTotals {
-  /** `<count>`: yeas (Guilty on an article of impeachment), nays (Not Guilty), present, absent; an empty element is 0. */
+  /**
+   * `<count>`: yeas (Guilty on an article of impeachment), nays (Not Guilty), present, absent; an empty element is 0,
+   * a missing one is a SenateParseError.
+   */
   yea: number;
   nay: number;
   present: number;
@@ -60,7 +65,7 @@ export interface SenateVote {
 
 export interface SenateMenuVote {
   voteNumber: number;
-  /** `<vote_date>` (`19-Dec`) with the menu's congress_year: `YYYY-MM-DD`. */
+  /** `<vote_date>` (`19-Dec`) with the menu's congress_year (the next year after a December → January step): `YYYY-MM-DD`. */
   voteDate: string;
 }
 
@@ -126,15 +131,15 @@ const parser = new XMLParser({
 
 type Node = Record<string, unknown>;
 
-/** An element's text (trimmed by the parser); '' when absent or empty. A nested element is not text. */
+/**
+ * An element's text (trimmed by the parser); '' when absent or empty. An element holding another element (the
+ * parser gives an object, with or without `#text`) is a SenateParseError: reading only its leading text would drop
+ * the rest silently. (The menus' `<question>On the Amendment <measure>…</measure></question>` is such an element;
+ * nothing here reads it.)
+ */
 function text(node: unknown, what: string): string {
   if (node === undefined || node === null) return '';
-  if (typeof node === 'object') {
-    // `<question>On the Amendment <measure>…</measure></question>` (menus only): the text before the measure.
-    const t = (node as Node)['#text'];
-    if (t === undefined) throw new SenateParseError(`${what} is not text`);
-    return String(t);
-  }
+  if (typeof node === 'object') throw new SenateParseError(`${what} holds an element, not text`);
   return String(node);
 }
 
@@ -151,8 +156,12 @@ function integer(value: string, what: string): number {
   return n;
 }
 
-/** A `<count>` field: an empty element (`<present/>`) is 0. */
-const count = (value: string, what: string): number => (value === '' ? 0 : integer(value, what));
+/** A `<count>` field: an empty element (`<present/>`) is 0; a missing one is refused, never read as 0. */
+function count(c: Node, field: 'yeas' | 'nays' | 'present' | 'absent'): number {
+  if (!Object.hasOwn(c, field)) throw new SenateParseError(`count has no ${field}`);
+  const value = text(c[field], `count ${field}`);
+  return value === '' ? 0 : integer(value, `count ${field}`);
+}
 
 function session(value: string): 1 | 2 {
   if (value === '1' || value === '2') return Number(value) as 1 | 2;
@@ -243,10 +252,10 @@ export function parseSenateVote(bytes: Uint8Array): SenateVote {
 
   const c = root.count as Node | undefined;
   if (!c || typeof c !== 'object') throw new SenateParseError('no <count> element');
-  const yea = count(text(c.yeas, 'count yeas'), 'count yeas');
-  const nay = count(text(c.nays, 'count nays'), 'count nays');
-  const present = count(text(c.present, 'count present'), 'count present');
-  const absent = count(text(c.absent, 'count absent'), 'count absent');
+  const yea = count(c, 'yeas');
+  const nay = count(c, 'nays');
+  const present = count(c, 'present');
+  const absent = count(c, 'absent');
 
   const members = ((root.members as Node | undefined)?.member as Node[] | undefined) ?? [];
   const seen = new Set<string>();
@@ -278,17 +287,31 @@ export function parseSenateVote(bytes: Uint8Array): SenateVote {
   };
 }
 
-/** `19-Dec` in `year` → `YYYY-12-19`. */
-function menuDate(value: string, year: number): string {
+/** `19-Dec` → month and day (`12`, `19`). */
+function menuMonthDay(value: string): { month: string; day: string } {
   const m = /^(\d{1,2})-([A-Z][a-z]{2})$/.exec(value);
   const month = m ? SHORT_MONTHS[m[2]] : undefined;
   if (!m || !month) throw new SenateParseError(`menu vote_date is not D-Mon: ${JSON.stringify(value.slice(0, 20))}`);
-  return isoDate(String(year), month, m[1], value);
+  return { month, day: m[1].padStart(2, '0') };
+}
+
+/** The numbers missing from 1..max, listed (at most 20, then a count). */
+function missingNumbers(numbers: number[], max: number): string {
+  const have = new Set(numbers);
+  const missing: number[] = [];
+  for (let n = 1; n <= max; n++) if (!have.has(n)) missing.push(n);
+  return missing.length > 20 ? `${missing.slice(0, 20).join(', ')} … (${missing.length} in all)` : missing.join(', ');
 }
 
 /**
- * Parse a session's vote menu: its congress, session and year, and each listed vote's number and date. A vote number
- * listed twice is a SenateParseError (the menu is the run's manifest, and a duplicate would hide a missing vote).
+ * Parse a session's vote menu: its congress, session and year, and each listed vote's number and date. Refused
+ * (SenateParseError; the menu is the run's manifest, so the run fails): a vote number listed twice (it would hide a
+ * missing vote); vote numbers that aren't exactly 1..N (a gap, or a body cut short, which loses the oldest votes:
+ * the menu lists the newest first); dates that step backwards in vote order other than once from December into
+ * January.
+ *
+ * Dates: in vote-number order, a vote dated earlier in the year than the one before it is in the next year (a
+ * session sits until noon on January 3 at the latest, so the step can only be from December into January, once).
  */
 export function parseSenateMenu(bytes: Uint8Array): SenateMenu {
   const root = parseXml(bytes).vote_summary as Node | undefined;
@@ -297,12 +320,36 @@ export function parseSenateMenu(bytes: Uint8Array): SenateMenu {
   const congressYear = integer(text(root.congress_year, 'congress_year'), 'congress_year');
   const listed = ((root.votes as Node | undefined)?.vote as Node[] | undefined) ?? [];
   const seen = new Set<number>();
-  const votes = listed.map((v): SenateMenuVote => {
+  const entries = listed.map((v) => {
     const voteNumber = integer(text(v.vote_number, 'menu vote_number'), 'menu vote_number');
     if (voteNumber === 0) throw new SenateParseError('menu lists vote 0');
     if (seen.has(voteNumber)) throw new SenateParseError(`menu lists vote ${voteNumber} twice`);
     seen.add(voteNumber);
-    return { voteNumber, voteDate: menuDate(text(v.vote_date, `vote ${voteNumber}'s vote_date`), congressYear) };
+    const printed = text(v.vote_date, `vote ${voteNumber}'s vote_date`);
+    const { month, day } = menuMonthDay(printed);
+    // A real day of the session's year (a step into the next year only ever lands in January).
+    isoDate(String(congressYear), month, day, printed);
+    return { voteNumber, printed, month, day };
   });
+  const max = Math.max(0, ...seen);
+  if (seen.size !== max) {
+    throw new SenateParseError(`menu lists ${seen.size} votes numbered up to ${max}: missing ${missingNumbers([...seen], max)}`);
+  }
+
+  // The year of each date, walking the votes in number order (the menu lists them newest first).
+  const dates = new Map<number, string>();
+  let year = congressYear;
+  let prev: (typeof entries)[number] | null = null;
+  for (const e of [...entries].sort((a, b) => a.voteNumber - b.voteNumber)) {
+    if (prev && `${e.month}-${e.day}` < `${prev.month}-${prev.day}`) {
+      if (year !== congressYear || e.month !== '01' || prev.month !== '12') {
+        throw new SenateParseError(`menu dates go backwards at vote ${e.voteNumber} (${e.printed} after ${prev.printed})`);
+      }
+      year += 1;
+    }
+    dates.set(e.voteNumber, isoDate(String(year), e.month, e.day, e.printed));
+    prev = e;
+  }
+  const votes = entries.map((e): SenateMenuVote => ({ voteNumber: e.voteNumber, voteDate: dates.get(e.voteNumber)! }));
   return { congress, session: session(text(root.session, 'session')), congressYear, votes };
 }
