@@ -2548,3 +2548,86 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
         fetch log, raw objects, `it.%` lanes: all 0).
     - **Not changed:** Ground truth's "119th members 556 (539 current + 17 departed)" is a count of the 119th, not
       the kept set, so it stays.
+- **2026-12-10 (to 04:34 UTC): Task 12 done locally, not pushed.** Commit 145f553 (`parse/house-clerk.ts`,
+  `sources/house.ts`, `vote-types.ts`, `vote-type-map.json`, the `houseProbe` content check, `GroupDef.prepare`,
+  the production wiring).
+  - **What runs.** The congress group's votes phase enqueues `vote.house`:
+    - per pinned congress and planned session it probes the last roll with 256-byte Range GETs (from the highest
+      roll already loaded, the end confirmed by N+1 twice and N+2 once, at most 64 requests);
+    - it cross-checks Congress.gov's `house-vote/{c}/{s}` `pagination.count`, before anything of the session is armed;
+    - it arms rolls 1..N (`p1`, max attempts 10) and records the manifest `house/{c}/{s}`.
+    - Items (batch 10, lease 720 s) write roll_calls, votes and party totals set-based in one transaction with
+      `succeedMany`. The link phase sets `vote_type_code`. The assert phase checks two key sets on the manifest:
+      `house.clerk.rolls` and `house.clerk.unmapped_vote_types`.
+  - **Vote-type map.** A one-off seed script (not committed) read every House roll of 2023–2026 and every Senate vote
+    menu of the 118th and 119th:
+    - House: 724, 517, 362 and 346 rolls (the 2023 and 2024 counts were compared with Congress.gov and agree);
+    - Senate: 352, 339, 659 and 300 votes;
+    - 40 distinct House questions and 33 Senate menu questions (normalized; `<measure>` stripped). Each Senate
+      menu question equals its vote file's `<question>` once normalized, checked on 24 sampled vote files.
+    - House: passage 15, motion 12, procedural 5, quorum 3, amendment 3, election 1, veto_override 1. Senate:
+      motion 18, passage 5, procedural 4, cloture 2, and amendment, nomination, treaty, veto_override 1 each.
+    - The map is upserted at the start of every planner run by the group's new `prepare` hook. A failure fails
+      that group's planning; nothing is ever deleted from the map.
+    - The other House shapes seen: legis-num `H R`, `H RES`, `H J RES`, `H CON RES`, `S`, `S J RES`,
+      `S CON RES`, plus `QUORUM`, `ADJOURN` and empty. `vote-type` values reach 17 characters and `vote-result`
+      values 12. The 20 Speaker elections are the only rolls with `totals-by-candidate`.
+  - **Fixtures** (`test/fixtures/clerk.house.gov/evs/2025/`, captured 2026-12-09 with the project UA):
+    - roll001: Call by States, 435 rows;
+    - roll002: the Speaker election, 434 rows, every one `Other`;
+    - roll010: suspension, H R 153;
+    - roll018: 432 rows;
+    - roll021: Aye/No, H RES 53;
+    - roll079: an amendment, H R 1048, 436 rows including delegates.
+    - The DB tests rewrite them mechanically to congress 901 (URL year 3589), bioguides `Z95nnnn` and rolls
+      1–12, so the 12 rolls run as a batch of 10 and a batch of 2.
+  - **Tests:** ingest 204 (was 158): `house-clerk` 14, `house` 26 (14 offline, 12 against Postgres), `vote-types` 3,
+    and one each in `fetch` (`houseProbe`), `runs` (prepare runs every planner run) and `registry` (production wiring).
+    - The Postgres tests cover:
+      - the full run, with 2 roll_calls statements and one votes statement per roll (`written` 432 for roll018);
+      - an unknown bioguide deferring only its roll;
+      - the race where a member is deleted after the pre-check (that roll deferred, no partial roll);
+      - v2 with one member removed;
+      - a forced reparse with swapped positions (roll_calls `xmin` unchanged, no fetch);
+      - a question change dropping the code until the link phase sets it again;
+      - a map addition fixing a NULL code on the next run with no re-arm;
+      - the in-item count assertion dead-lettering one roll;
+      - the 65-byte body (retried, never stored);
+      - a URL/XML mismatch (dead);
+      - the cross-check failing the run with nothing armed;
+      - nightly, Sunday and parser-bump re-checks.
+    - **Red first:** `houseProbe`, `prepare` and the registry test (stashed code). The rest was written alongside
+      the code and proven by 15 scripted mutations, each restored after its run and each caught:
+      - probe confirmation of N+1 and of N+2;
+      - `rollVersion` staleness and force carry;
+      - the higher-count failure;
+      - DEMO_KEY;
+      - the vote_type_code reset;
+      - the prune;
+      - unmatched at write time;
+      - the in-item assertion;
+      - map normalization and unknown codes;
+      - link whitespace, and the plan's trim-then-collapse order.
+    - **Whole repo** with `CI=true` and the scratch database: exit 0, 17/17 tasks. `wrangler types
+      --strict-vars=false --check`: up to date. No test rows were left before the drop.
+  - **Deviations:**
+    - **Probe check.** The probe uses its own content check: the 65-byte body is `missing`, not retried four times.
+    - **Missing key.** A missing or DEMO_KEY `CONGRESS_API_KEY` fails the run, and a higher API count fails the
+      run (RunFailure); a lower count only warns.
+    - **Secret typing.** The key is read through a typed cast, not `secrets.required`, so a first deploy without
+      the secret still works.
+    - **Link statement.** It collapses whitespace before `btrim`; the plan trimmed first, and `btrim` removes only
+      spaces.
+    - **Question changes.** A changed question resets `vote_type_code` to NULL in the roll_calls upsert.
+      `src_sha256` isn't compared, as for members. The votes upsert also sets and compares `vote_date`.
+    - **Refusals.** A post-write count mismatch or a class 22/23 refusal dead-letters that roll at once and
+      re-runs the rest of the batch, as in Task 11. A member unknown at write time defers only that roll, 6 h,
+      counting the attempt as Task 11 does; a recent roll that runs out of attempts is re-armed by the next
+      nightly re-check.
+    - **Fetch failures.** A failed fetch fails only its own item. The fetch budget is 60 s per roll.
+    - **Not recorded.** `upstream_version` is null (the Clerk sends no validators). `amendment_ref` and
+      `majority_requirement` are not parsed.
+    - **Versions.** `p{N}` and `p{N}/recheck-{date}`. "Current session" means the session whose House year is the
+      run's year. A parser bump re-arms every applied roll forced from its archived bytes.
+  - **[Daniel], Task 15:** set the Worker secret `CONGRESS_API_KEY` (`wrangler secret put CONGRESS_API_KEY`) before
+    the first run. Without it every congress run fails at the House cross-check.
