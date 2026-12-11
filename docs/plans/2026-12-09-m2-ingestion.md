@@ -3140,3 +3140,45 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
       before the commits. `wrangler types --check` and `--strict-vars=false --check`: up to date. The ingest suite
       then passed 3 more times (279/279 each, about 33–36 s; 3 earlier runs on the tree before the cleanup fix to
       the new test also passed).
+- **2026-12-11 (about 15:11–15:20 UTC): Task 15 fix — House probe 404. Commit 1d7db1d (15:16:51 UTC) and this
+  note; not pushed, not deployed** (the controller redeploys and re-plans). No cloud resource touched, no migration.
+  - **The production failure.** The first deployed congress run (045af944…) failed at 15:10 UTC in its `votes`
+    phase: `house probe 118/1: ResponseTooLargeError: response from https://clerk.house.gov/evs/2023/roll1023.xml is
+    larger than 4096 B`. From an empty table `probeEnd` doubles 1, 3, 7 … 511, then asks 1023.
+  - **The Clerk, measured 2026-12-11 with `Range: bytes=0-255`:** a roll that exists is `206`, 256 B,
+    `<?xml … <rollcall-vote`; a missing roll numbered 1–999 (2023 roll725, 726, 800, 999; 2026 roll362, 700) is
+    `206`, 65 B, `<xml>Error sanitizing file …</xml>`; a missing roll numbered 1000 or above (2023 roll1000, 1023,
+    1024, 1500, 2000; 2026 roll1000) is **`404`, 91,945 B of `text/html`, the Range ignored**. So every probe from 0
+    crossed 999 into the 404. Sessions can pass 999 rolls (the 110th's first had 1,186), and such a roll is an
+    ordinary `206`. The 404 page is now a real fixture, `test/fixtures/clerk.house.gov/evs/2023/roll1023.xml`
+    (captured 15:12 UTC with the plan's User-Agent: `404`, `text/html; charset=utf-8`, 91,945 B; over HTTP/2 it
+    came with no Content-Length).
+  - **Fix.** `readBody` (fetch.ts): for a non-2xx status the body is read to at most `maxBytes` and truncated
+    there, the stream cancelled so the rest is never downloaded, and the Content-Length pre-check is skipped; such a
+    body is only classified by the check and quoted (300 chars) in an `HttpError`. A 2xx past `maxBytes` still
+    throws `ResponseTooLargeError` and a 200 to a Range request still throws `RangeNotHonouredError`, exactly as
+    before. `logAttempt` logs the bytes actually read (4096 for the 404 probe). `checks.houseProbe`: `status ===
+    404` → `'missing'`, any body; the stub stays `'missing'`, a roll `'ok'`, anything else `'retry'`. Doc comments
+    on `maxBytes`, `fetchSource`, `readBody` and `houseProbe` updated; `probeSession`'s comment now says "a 2xx past
+    maxBytes" (its handling unchanged). `probeEnd` unchanged.
+  - **`checks.house` unchanged, on purpose:** items are armed only up to the probed end, so a 404 to an armed
+    roll's full GET is a genuine error and stays an `HttpError` (the existing "doesn't retry a 404" test).
+  - **A side effect, tested:** a retryable status (429/5xx) with a body past `maxBytes` used to be refused as final
+    (`ResponseTooLargeError`); it is now truncated and retried like any other 503.
+  - **Tests, each red first against the old `fetch.ts`** (6 failed, the house one with the production error
+    `RunFailure: house probe 901/1: ResponseTooLargeError: … roll1023.xml is larger than 4096 B`):
+    `fetch.test.ts` +4: the real 404 page to a Range probe under `checks.houseProbe` with `maxBytes` 4096, with and
+    without `content-length: 91945` (→ `{status: 'missing', httpStatus: 404}`, at most 5 of the 1 KiB chunks
+    pulled, stream cancelled, one request, `fetch_log` `[404, 4096]`); a 403 with that page under `checks.house` (→
+    `HttpError` 403, not transient, quoting the page's first 300 chars; cancelled; `fetch_log` `[403, 4096]`); a 503
+    with that page and then a roll (→ ok after 2 requests, `fetch_log` `[503, 4096], [200, 256]`). The `houseProbe`
+    unit test gained the 404 page whole and truncated to 4096 B (→ missing) beside the 206 stub (missing), 206 roll
+    (ok) and 206 HTML (retry). `house.test.ts` +1: the `clerk` fake now answers like the real Clerk (a missing roll
+    ≥ 1000 is the 404 page with its Content-Length, Range ignored), and `probeSession` from 0 finds N = 724 (1023
+    asked once) and N = 1186 (725 / 1187 asked twice; every 404 logged at 4096 B). The existing 2xx-too-large and
+    Range tests pass unchanged. `countedBody` is now `chunkedBody` over 'A' bytes (no behaviour change).
+  - **Verified** on a new scratch database (`dw_t15_fix`, set up as CI does: `dw_admin` owner with CREATEROLE
+    CREATEDB, extensions, migrations 001–018 as `dw_admin` (a second run all skips), seed, app-role with the CI
+    `dw_app` password), dropped afterwards with the `dw_admin`/`dw_app` roles (absent before); `democracy_watch`
+    not used. Ingest suite 284/284 (was 279: `fetch` +4, `house` +1), 0 skipped; `tsc --noEmit` clean. Leftovers
+    before the drop: 0 raw objects, `it.%` items, runs, fetch-log rows, Z9 members and congress 900+ roll calls.
