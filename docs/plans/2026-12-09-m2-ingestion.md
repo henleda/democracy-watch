@@ -46,7 +46,8 @@ infrastructure this plan builds on, and `packages/edge-health` is the template f
   configuration change later (BILLSTATUS goes back to the 108th).
 - **Members:** everyone with a term ending after 2023-01-03, the start of the earliest configured congress
   (everyone who served in the 118th or later; Daniel, 2026-12-09), from `congress-legislators` (current +
-  historical). It is also the ID crosswalk (bioguide, LIS, FEC, ICPSR). Members-elect of the 120th appear when
+  historical), plus an explicit exception list (`ALSO_KEEP`), today only M001200 (A. Donald McEachin: re-elected
+  Nov 2022, died 2022-11-28, listed by the Clerk on 2023 roll 1 as Not Voting; Task 15 fix 2). It is also the ID crosswalk (bioguide, LIS, FEC, ICPSR). Members-elect of the 120th appear when
   that dataset commits them; a vote that references someone not yet loaded dead-letters at once (never dropped, never
   partly written) and is re-armed by the re-check once they are (Architecture › Outcomes per item).
 - **FEC:** cycles 2024 and 2026. Files `cn`, `cm`, `ccl`, `weball`, `webl`, `webk`, `pas2`, the independent
@@ -1107,7 +1108,8 @@ with two FEC ids, one House-to-Senate switcher; 10 historical members, 3 with te
 - `legislators-historical.json` (13.5 MB) is scanned with a **streaming top-level array splitter** (tracks
   depth and string/escape state; emits each element's text for `JSON.parse`). Keep only people with a term ending
   strictly after the start of the earliest configured congress (2023-01-03 while the 118th is the first: everyone
-  who served in the 118th or later; Daniel, 2026-12-09). Test it on a fixture where an element contains `]`, `{` and escaped quotes in
+  who served in the 118th or later; Daniel, 2026-12-09), plus an explicit exception list (`ALSO_KEEP` in
+  `legislators-parse.ts`), today only M001200 (McEachin, whom the Clerk lists on 2023 roll 1; Task 15 fix 2). Test it on a fixture where an element contains `]`, `{` and escaped quotes in
   strings.
 - **Writes** (one transaction per file):
   - `members.members` upsert on `bioguide_id`: names, `fec_ids`, `lis_member_id`, `icpsr_id`, `wikidata_id`,
@@ -1126,7 +1128,7 @@ with two FEC ids, one House-to-Senate switcher; 10 historical members, 3 with te
     A body the database refuses (SQLSTATE class 22 or 23) dead-letters on its first attempt.
 - Members that drop out of both files are **never deleted** (votes reference them); they keep their last state.
 - **Manifest/assertions:** the bioguide key set of everyone kept by the rule above (640 on the 2026-12-09 files:
-  539 current + 101 historical), committee and subcommittee counts, assignment count.
+  539 current + 101 historical; 641 on the 2026-12-11 files with the exception list), committee and subcommittee counts, assignment count.
 - **Unit tests** on the fixtures for every mapping above, and that a member with no `fec` id gets `{}`.
 - **Carried from Task 10 review:** `sessionScopeEmptyIsOk` (`assert.ts`) only treats scopes ending
   `/{congress}/{session}` as possibly empty. govinfo BILLSTATUS scopes such as `120/hr` must also be empty-OK until

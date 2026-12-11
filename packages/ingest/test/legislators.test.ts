@@ -20,6 +20,7 @@ import {
   type LegisConfig,
 } from '../src/sources/legislators';
 import {
+  ALSO_KEEP,
   historicalCutoff,
   LEGIS_FILES,
   LegisParseError,
@@ -118,8 +119,9 @@ describe('congress-legislators mapping (the fixtures: real files, trimmed)', () 
     expect(historicalCutoff([118, 119])).toBe('2023-01-03');
     expect(historicalCutoff([119, 118, 120])).toBe('2023-01-03'); // the 120th joining changes nothing
     // The fixture: 12 people. S001197 (2023-01-08, five days into the 118th) is kept; S000320, ending on 2023-01-03
-    // itself, and D000482 (2022-12-31) are not.
+    // itself, and D000482 (2022-12-31) are not. McEachin (M001200, 2022-11-28) is kept by the exception list (next test).
     expect(historical.map((m) => [m.bioguide, m.currentTermEnd])).toEqual([
+      ['M001200', '2022-11-28'],
       ['S001197', '2023-01-08'],
       ['S001191', '2025-01-03'],
       ['G000551', '2025-03-13'],
@@ -139,7 +141,30 @@ describe('congress-legislators mapping (the fixtures: real files, trimmed)', () 
     // The cutoff follows the configured range: from the 119th on, Sasse and Sinema (ending on 2025-01-03) are dropped.
     expect(historicalCutoff([119, 120])).toBe('2025-01-03');
     expect(parseLegislators(bytes(historicalText), LEGIS_FILES.historical, historicalCutoff([119, 120])).map((m) => m.bioguide))
-      .toEqual(['G000551', 'M001190']);
+      .toEqual(['M001200', 'G000551', 'M001190']);
+  });
+
+  it('the exception list keeps a listed person whatever their terms; only them, and a listed person not in the file is no error', () => {
+    // Today exactly McEachin: re-elected in Nov 2022, died 2022-11-28, listed by the Clerk on 2023 roll 1 (Not Voting).
+    expect([...ALSO_KEEP.keys()]).toEqual(['M001200']);
+    const cutoff = historicalCutoff([118, 119]);
+    const kept = (alsoKeep: ReadonlyMap<string, string>) =>
+      parseLegislators(bytes(historicalText), LEGIS_FILES.historical, cutoff, alsoKeep).map((m) => m.bioguide);
+    // The rule alone drops him (his last term ends before the cutoff).
+    expect(kept(new Map())).toEqual(['S001197', 'S001191', 'G000551', 'M001190']);
+    // A list naming Doyle (2022-12-31) keeps Doyle and drops McEachin; Shelby (ending on the cutoff) stays dropped.
+    expect(kept(new Map([['D000482', 'test']]))).toEqual(['D000482', 'S001197', 'S001191', 'G000551', 'M001190']);
+    // A listed bioguide the file doesn't have is ignored: the list only widens the rule.
+    expect(kept(new Map([['Z9ZZZZZ', 'test']]))).toEqual(kept(new Map()));
+    // Kept like anyone else: inactive, his own terms (district and all), the latest one deciding chamber and seat.
+    const mceachin = historical.find((m) => m.bioguide === 'M001200')!;
+    expect(mceachin).toMatchObject({
+      fullName: 'A. Donald McEachin', isActive: false, chamber: 'house', stateCode: 'VA', district: '4', party: 'Democrat',
+      currentTermStart: '2021-01-03', currentTermEnd: '2022-11-28', fecIds: ['H6VA04061'],
+    });
+    expect(mceachin.terms.map((t) => [t.start, t.end, t.district])).toEqual([
+      ['2017-01-03', '2019-01-03', 4], ['2019-01-03', '2021-01-03', 4], ['2021-01-03', '2022-11-28', 4],
+    ]);
   });
 
   it('the roster congress: the newest configured congress in which some current term has started', () => {
@@ -210,7 +235,7 @@ describe('congress-legislators mapping (the fixtures: real files, trimmed)', () 
 
   it('manifest keys: everyone kept, committees, subcommittees under parents, assignments of the congress', () => {
     const committees = parseCommittees(bytes(committeesText));
-    expect(manifestKeys.members([...current, ...historical])).toHaveLength(24);
+    expect(manifestKeys.members([...current, ...historical])).toHaveLength(25);
     expect(manifestKeys.committees(committees)).toEqual(['HSHA', 'JSTX', 'SSEV']);
     expect(manifestKeys.subcommittees(committees)).toEqual([
       'HSHA/HSHA08', 'HSHA/HSHA27', 'SSEV/SSEV10', 'SSEV/SSEV09', 'SSEV/SSEV08', 'SSEV/SSEV15',
@@ -1032,6 +1057,57 @@ describe.skipIf(!DB_TESTS)('congress-legislators against Postgres', () => {
     const third = await fullRun(s, upstream(served).fetch);
     expect(third.status).toBe('succeeded');
     expect((await items(s)).map((i) => i.run_id)).toEqual(Array(4).fill(second.run_id));
+  });
+
+  it('the exception list with a parser bump: unchanged files (304s) re-arm, McEachin is written with his terms, the members assertion counts him', async () => {
+    const s = await setup();
+    // The synthetic stand-in for McEachin (M001200): re-elected in Nov 2022, died 2022-11-28, on the Clerk's 2023 roll 1.
+    const mceachin = z.get('M001200')!;
+    // Before the fix: the rule alone (the default list names M001200, which the synthetic file doesn't have).
+    const served = servedV1();
+    await track(served);
+    const first = await fullRun(s, upstream(served).fetch);
+    expect(first.status).toBe('succeeded');
+    expect(await memberCount()).toBe(24);
+    expect(await count('SELECT count(*)::int AS n FROM members.members WHERE bioguide_id = $1', [mceachin])).toBe(0);
+
+    // The fix as deployed: the list names him and the parser version is bumped; upstream hasn't changed.
+    s.cfg.alsoKeep = new Map([[mceachin, 'test: the synthetic McEachin']]);
+    s.cfg.parserVersion = PARSER_VERSION + 1;
+    const server = upstream(served);
+    const second = await fullRun(s, server.fetch);
+    expect([second.status, second.error]).toEqual(['succeeded', null]);
+    expect(server.inits).toHaveLength(4); // four conditional GETs, all 304
+    expect((await items(s)).map((i) => [i.natural_key, i.run_id])).toEqual(
+      Object.values(LEGIS_FILES).sort().map((f) => [f, second.run_id])
+    );
+    expect(await item(s, LEGIS_FILES.historical)).toMatchObject({ result: { members: 5, terms: 27 } });
+
+    const { rows: [row] } = await admin.query(
+      `SELECT full_name, is_active, chamber, state_code, district, to_char(current_term_end, 'YYYY-MM-DD') AS end
+         FROM members.members WHERE bioguide_id = $1`,
+      [mceachin]
+    );
+    expect(row).toEqual({ full_name: 'A. Donald McEachin', is_active: false, chamber: 'house', state_code: 'VA', district: '4', end: shifted('2022-11-28') });
+    const { rows: terms } = await admin.query(
+      `SELECT t.chamber, t.state_code, t.district, to_char(t.start_date, 'YYYY-MM-DD') AS start, to_char(t.end_date, 'YYYY-MM-DD') AS end
+         FROM members.member_terms t JOIN members.members m ON m.id = t.member_id WHERE m.bioguide_id = $1 ORDER BY t.start_date`,
+      [mceachin]
+    );
+    expect(terms.map((t) => [t.start, t.end, t.district, t.state_code, t.chamber])).toEqual([
+      [shifted('2017-01-03'), shifted('2019-01-03'), 4, 'VA', 'house'],
+      [shifted('2019-01-03'), shifted('2021-01-03'), 4, 'VA', 'house'],
+      [shifted('2021-01-03'), shifted('2022-11-28'), 4, 'VA', 'house'],
+    ]);
+    expect(await memberCount()).toBe(25);
+
+    // The members manifest and assertion count him: 25 expected, 25 found.
+    const m = legisManifests(s.cfg);
+    const { rows: [assertion] } = await admin.query(
+      'SELECT expected::int, actual::int, passed FROM ops.count_assertions WHERE run_id = $1 AND check_name = $2',
+      [second.run_id, m.members.source]
+    );
+    expect(assertion).toEqual({ expected: 25, actual: 25, passed: true });
   });
 
   it('the membership file also waits for legislators-historical.json (members who left at the rollover move there)', async () => {

@@ -171,33 +171,55 @@ export function mapPerson(person: RawPerson, isActive: boolean): MemberRow {
 /**
  * The historical file keeps people with a term ending strictly after this date: the start of the earliest
  * configured congress (2023-01-03, the 118th, while the 118th is the first). Everyone who served in that congress or
- * later; the 117th's terms, which end on 2023-01-03 itself, are not (Daniel, 2026-12-09).
+ * later; the 117th's terms, which end on 2023-01-03 itself, are not (Daniel, 2026-12-09). Plus an explicit exception
+ * list, ALSO_KEEP: today only M001200 (McEachin), whom the Clerk lists on 2023 roll 1 although he died before it.
  */
 export function historicalCutoff(congresses: readonly number[]): string {
   if (congresses.length === 0) throw new LegisParseError('no configured congresses to take the historical cutoff from');
   return congressStart(Math.min(...congresses));
 }
 
-function keptHistorical(person: RawPerson, keepTermsEndingAfter: string): boolean {
+/**
+ * The historical file's exception list (bioguide → why): people kept whatever their terms, because a configured
+ * congress's roll calls list them although no term of theirs ends after the cutoff. A listed bioguide the file
+ * doesn't have is ignored, not an error: the list only widens the rule, the manifest and the write both come from
+ * the same parse, and a vote naming someone missing still dead-letters (the alarm that found this case). Changing
+ * the list changes the mapping: bump legislators.ts's PARSER_VERSION with it.
+ */
+export const ALSO_KEEP: ReadonlyMap<string, string> = new Map([
+  ['M001200', 'A. Donald McEachin (VA-4): re-elected Nov 2022, died 2022-11-28 before the 118th convened; the Clerk lists him on 2023 roll 1 (Not Voting)'],
+]);
+
+function keptHistorical(person: RawPerson, keepTermsEndingAfter: string, alsoKeep: ReadonlyMap<string, string>): boolean {
+  const bioguide = person.id?.bioguide;
+  if (typeof bioguide === 'string' && alsoKeep.has(bioguide)) return true;
   return (person.terms ?? []).some((t) => typeof t.end === 'string' && t.end > keepTermsEndingAfter);
 }
 
 /**
  * The people of a legislators file, element by element through the streaming splitter (the historical file is
  * 13.5 MB). The current file keeps everyone (active); the historical file only people with a term ending after
- * `keepTermsEndingAfter` (inactive; see historicalCutoff).
+ * `keepTermsEndingAfter` (inactive; see historicalCutoff), plus anyone on `alsoKeep` (ALSO_KEEP unless a test
+ * passes its own).
  */
 export function parseLegislators(bytes: Uint8Array, file: typeof LEGIS_FILES.current): MemberRow[];
-export function parseLegislators(bytes: Uint8Array, file: typeof LEGIS_FILES.historical, keepTermsEndingAfter: string): MemberRow[];
 export function parseLegislators(
   bytes: Uint8Array,
-  file: typeof LEGIS_FILES.current | typeof LEGIS_FILES.historical,
-  keepTermsEndingAfter?: string
+  file: typeof LEGIS_FILES.historical,
+  keepTermsEndingAfter: string,
+  alsoKeep?: ReadonlyMap<string, string>
 ): MemberRow[];
 export function parseLegislators(
   bytes: Uint8Array,
   file: typeof LEGIS_FILES.current | typeof LEGIS_FILES.historical,
-  keepTermsEndingAfter?: string
+  keepTermsEndingAfter?: string,
+  alsoKeep?: ReadonlyMap<string, string>
+): MemberRow[];
+export function parseLegislators(
+  bytes: Uint8Array,
+  file: typeof LEGIS_FILES.current | typeof LEGIS_FILES.historical,
+  keepTermsEndingAfter?: string,
+  alsoKeep: ReadonlyMap<string, string> = ALSO_KEEP
 ): MemberRow[] {
   const active = file === LEGIS_FILES.current;
   if (!active && (keepTermsEndingAfter === undefined || !DATE.test(keepTermsEndingAfter))) {
@@ -212,7 +234,7 @@ export function parseLegislators(
     } catch {
       throw new LegisParseError(`${file}: an element is not JSON`);
     }
-    if (!active && !keptHistorical(person, keepTermsEndingAfter!)) continue;
+    if (!active && !keptHistorical(person, keepTermsEndingAfter!, alsoKeep)) continue;
     const row = mapPerson(person, active);
     if (seen.has(row.bioguide)) throw new LegisParseError(`${file}: ${row.bioguide} appears twice`);
     seen.add(row.bioguide);

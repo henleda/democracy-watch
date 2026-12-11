@@ -5,6 +5,12 @@
  * `legis.file` item per file pinned to that body's sha256 (version = `p{PARSER_VERSION}[/{qualifier}]:{ETag}`; see
  * legisVersion), and records the run's manifests from the bodies the items are armed with. An item then writes its
  * pinned body from R2, never fetching it a second time. Pure parsing and mapping live in legislators-parse.ts.
+ *
+ * Who is kept (Daniel's members rule): everyone in legislators-current.json; from legislators-historical.json,
+ * everyone with a term ending after the start of the earliest configured congress (historicalCutoff), plus an
+ * explicit exception list, ALSO_KEEP: today only M001200 (McEachin), re-elected in Nov 2022 and dead on 2022-11-28,
+ * whom the Clerk lists on 2023 roll 1 (Not Voting). The items' writes and the members manifest come from the same
+ * parse, so both include the exceptions.
  */
 import {
   defer,
@@ -21,6 +27,7 @@ import type { Deps, KindHandler } from '../lanes';
 import type { AssertCheck, PhaseDef, Registry } from '../registry';
 import { putManifest, RunFailure, type Run } from '../runs';
 import {
+  ALSO_KEEP,
   historicalCutoff,
   LEGIS_FILES,
   LegisParseError,
@@ -46,8 +53,9 @@ const FILE_ORDER: LegisFile[] = [LEGIS_FILES.current, LEGIS_FILES.committees, LE
  * Bump when the mapping changes. The version token carries it (`p{N}…:{ETag}`), so the next members enqueue re-arms
  * all four items even on a 304, and skip rule 2 lets them through (ops.source_files.parser_version differs): each
  * rewrites its pinned body from R2 (Architecture › Skip rules, rule 3).
+ * 2: the historical file also keeps ALSO_KEEP (M001200, McEachin).
  */
-export const PARSER_VERSION = 1;
+export const PARSER_VERSION = 2;
 
 /**
  * Attempts per item. Dependency waits don't spend them within DEPENDENCY_WAIT_BUDGET_SECONDS; unknown-reference
@@ -80,9 +88,12 @@ export interface LegisConfig {
   phase: string;
   /** The parser version the items are armed and written with; PARSER_VERSION unless a test bumps it. */
   parserVersion?: number;
+  /** The historical file's exception list; ALSO_KEEP unless a test passes its own (synthetic bioguides). */
+  alsoKeep?: ReadonlyMap<string, string>;
 }
 
 const parserVersionOf = (cfg: LegisConfig): number => cfg.parserVersion ?? PARSER_VERSION;
+const alsoKeepOf = (cfg: LegisConfig): ReadonlyMap<string, string> => cfg.alsoKeep ?? ALSO_KEEP;
 
 export const LEGIS: LegisConfig = {
   kind: 'legis.file',
@@ -253,7 +264,7 @@ type Body = { sha256: string; bytes: Uint8Array };
  * The enqueue's view of the four bodies, each parsed once (the historical file is 13.5 MB). A body that can't be
  * mapped is a RunFailure: the same bytes would fail the same way on every retry.
  */
-function enqueueParser() {
+function enqueueParser(alsoKeep: ReadonlyMap<string, string>) {
   const memo = new Map<string, unknown>();
   const once = <T>(key: string, parse: () => T): T => {
     if (!memo.has(key)) memo.set(key, parse());
@@ -269,7 +280,7 @@ function enqueueParser() {
   };
   const current = (b: Body) => once(`current:${b.sha256}`, () => parseLegislators(b.bytes, LEGIS_FILES.current));
   const historical = (b: Body, cutoff: string) =>
-    once(`historical:${b.sha256}:${cutoff}`, () => parseLegislators(b.bytes, LEGIS_FILES.historical, cutoff));
+    once(`historical:${b.sha256}:${cutoff}`, () => parseLegislators(b.bytes, LEGIS_FILES.historical, cutoff, alsoKeep));
 
   /** The congress the current body reflects: its assignments are filed under it. */
   const congressOf = (b: Body, congresses: number[]) => guard(() => rosterCongress(current(b), congresses));
@@ -345,7 +356,7 @@ export function legisEnqueue(cfg: LegisConfig): NonNullable<PhaseDef['enqueue']>
     const cutoff = historicalCutoff(congresses);
     const fetched = new Map<LegisFile, Fetched>();
     for (const file of FILE_ORDER) fetched.set(file, await fetchFile(ctx.deps, c, cfg, file, run.run_id));
-    const parse = enqueueParser();
+    const parse = enqueueParser(alsoKeepOf(cfg));
     // The congress the current body this run fetched reflects (the membership item waits for that body's item).
     const congress = parse.congressOf(fetched.get(LEGIS_FILES.current)!, congresses);
     parse.manifestOf(Object.fromEntries(fetched) as Record<LegisFile, Fetched>, cutoff, congress); // the check only
@@ -705,7 +716,7 @@ async function processFile(cfg: LegisConfig, item: WorkItem, c: Client, deps: De
       if (file === LEGIS_FILES.historical && typeof cutoff !== 'string') {
         return void (await permanent(`${file}: the item has no cutoff to keep people by`));
       }
-      const rows = parseLegislators(bytes, file, cutoff);
+      const rows = parseLegislators(bytes, file, cutoff, alsoKeepOf(cfg));
       write = async () => ({ members: rows.length, ...(await writeMembers(c, deps, rows, sha256)) });
     } else if (file === LEGIS_FILES.committees) {
       const rows = parseCommittees(bytes);
