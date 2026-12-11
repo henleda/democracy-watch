@@ -201,7 +201,7 @@ export async function probeSession(
       });
       return res.status === 'ok';
     } catch (e) {
-      // Final: the Clerk stopped honouring Range (or sends something huge); every retry would do the same.
+      // Final: the Clerk stopped honouring Range (or sends a 2xx past maxBytes); every retry would do the same.
       if (e instanceof RangeNotHonouredError || e instanceof ResponseTooLargeError) {
         throw new RunFailure(`house probe ${congress}/${session}: ${e.name}: ${e.message}`);
       }

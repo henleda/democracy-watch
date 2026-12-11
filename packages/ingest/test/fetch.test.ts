@@ -19,6 +19,9 @@ import {
 // was https://www.senate.gov/legislative/roll-call-vote-not-available.htm.
 import roll010 from './fixtures/clerk.house.gov/evs/2025/roll010.xml?raw';
 import roll999 from './fixtures/clerk.house.gov/evs/2025/roll999.xml?raw';
+// Captured 2026-12-11 with `Range: bytes=0-255`: a missing roll numbered 1000 or above is HTTP 404, text/html, the
+// whole 91,945-byte page (the Range is ignored).
+import roll1023 from './fixtures/clerk.house.gov/evs/2023/roll1023.xml?raw';
 import senate00001 from './fixtures/www.senate.gov/legislative/LIS/roll_call_votes/vote1192/vote_119_2_00001.xml?raw';
 import senate301 from './fixtures/www.senate.gov/legislative/LIS/roll_call_votes/vote1192/vote_119_2_09999.xml?raw';
 import { connect, DB_TESTS, endClient, fakeDb, fixtureServer, itName, recordingLogger, testDeps, withEnv } from './helpers';
@@ -222,21 +225,8 @@ describe('fetchSource', () => {
 });
 
 describe('fetchSource bounds what it buffers', () => {
-  /** A body of `chunks` 1 KiB chunks, pulled on demand, recording how many were pulled and whether it was cancelled. */
-  function countedBody(chunks: number) {
-    const seen = { pulled: 0, cancelled: false };
-    const stream = new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (seen.pulled === chunks) return controller.close();
-        seen.pulled++;
-        controller.enqueue(new Uint8Array(1024).fill(0x41));
-      },
-      cancel() {
-        seen.cancelled = true;
-      },
-    });
-    return { stream, seen };
-  }
+  /** A body of `chunks` 1 KiB chunks of 'A' (see chunkedBody). */
+  const countedBody = (chunks: number) => chunkedBody(new Uint8Array(chunks * 1024).fill(0x41));
   const fetchLogRows = (db: ReturnType<typeof fakeDb>) =>
     db.params.filter((_, i) => db.sql[i].includes('INSERT INTO ops.fetch_log'));
 
@@ -284,6 +274,77 @@ describe('fetchSource bounds what it buffers', () => {
     const zipish: FetchSourceRequest['check'] = () => 'ok';
     const res = await fetchSource(testDeps({ fetch: upstream.fetch }), fakeDb(), request({ url, check: zipish, maxBytes: 4096 }));
     expect(res.bytes?.byteLength).toBe(4096);
+  });
+
+  /** `bytes` in 1 KiB chunks, pulled on demand, recording how many were pulled and whether it was cancelled. */
+  function chunkedBody(bytes: Uint8Array) {
+    const seen = { pulled: 0, cancelled: false };
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const start = seen.pulled * 1024;
+        if (start >= bytes.byteLength) return controller.close();
+        seen.pulled++;
+        controller.enqueue(bytes.slice(start, start + 1024));
+      },
+      cancel() {
+        seen.cancelled = true;
+      },
+    });
+    return { stream, seen };
+  }
+  const ROLL1023 = new TextEncoder().encode(roll1023);
+
+  it.each([
+    ['with', { 'content-length': String(ROLL1023.byteLength) }],
+    ['without', {}],
+  ])(
+    "truncates a non-2xx body past maxBytes instead of refusing it: the Clerk's 91,945-byte 404 (%s a Content-Length) is a probe miss",
+    async (_label, lengthHeader) => {
+      expect(ROLL1023.byteLength).toBe(91_945);
+      const url = 'https://clerk.house.gov/evs/2023/roll1023.xml';
+      const { stream, seen } = chunkedBody(ROLL1023);
+      // The Clerk ignores the Range on this 404 and sends the whole page.
+      const upstream = fixtureServer({
+        [url]: () => new Response(stream, { status: 404, headers: { 'content-type': 'text/html; charset=utf-8', ...lengthHeader } }),
+      });
+      const db = fakeDb();
+      const res = await fetchSource(
+        testDeps({ fetch: upstream.fetch }),
+        db,
+        request({ url, range: { start: 0, end: 255 }, maxBytes: 4096, check: checks.houseProbe })
+      );
+      expect(res).toMatchObject({ status: 'missing', httpStatus: 404 });
+      // Read up to maxBytes (a stream may pre-pull one chunk), then cancelled: the rest is never downloaded.
+      expect(seen.pulled).toBeLessThanOrEqual(5);
+      expect(seen.cancelled).toBe(true);
+      expect(upstream.total()).toBe(1);
+      expect(fetchLogRows(db).map((p) => [p[4], p[6]])).toEqual([[404, 4096]]);
+    }
+  );
+
+  it('a non-2xx past maxBytes that the check does not call missing is still an HttpError quoting its head, never ResponseTooLargeError', async () => {
+    const { stream, seen } = chunkedBody(ROLL1023);
+    const upstream = fixtureServer({
+      [HOUSE_URL]: () => new Response(stream, { status: 403, headers: { 'content-length': String(ROLL1023.byteLength) } }),
+    });
+    const db = fakeDb();
+    const err = await fetchSource(testDeps({ fetch: upstream.fetch }), db, request({ maxBytes: 4096 })).catch((e) => e);
+    expect(err).toBeInstanceOf(HttpError);
+    expect(err).toMatchObject({ status: 403, transient: false, body: roll1023.slice(0, 300) });
+    expect(seen.cancelled).toBe(true);
+    expect(upstream.total()).toBe(1);
+    expect(fetchLogRows(db).map((p) => [p[4], p[6]])).toEqual([[403, 4096]]);
+  });
+
+  it('a retryable status past maxBytes is retried like any other, not refused', async () => {
+    const upstream = fixtureServer({
+      [HOUSE_URL]: (_req, n) => (n === 1 ? new Response(chunkedBody(ROLL1023).stream, { status: 503 }) : xml(roll010.slice(0, 256))),
+    });
+    const db = fakeDb();
+    const res = await fetchSource(testDeps({ fetch: upstream.fetch }), db, request({ maxBytes: 4096 }));
+    expect(res.status).toBe('ok');
+    expect(upstream.total()).toBe(2);
+    expect(fetchLogRows(db).map((p) => [p[4], p[6]])).toEqual([[503, 4096], [200, 256]]);
   });
 
   it('rejects a 200 to a Range request (the whole file) instead of buffering it, and never retries', async () => {
@@ -429,9 +490,12 @@ describe('content checks', () => {
     expect(checks.house(res('<html><body>maintenance</body></html>'))).toBe('retry');
   });
 
-  it('houseProbe: a roll (or its first 256 bytes) exists; the 65-byte body is missing; HTML is retried', () => {
+  it('houseProbe: a roll (or its first 256 bytes) exists; the 65-byte body and a 404 are missing; HTML is retried', () => {
     expect(checks.houseProbe(res(roll010.slice(0, 256), 206))).toBe('ok');
     expect(checks.houseProbe(res(roll999, 206))).toBe('missing');
+    // Rolls numbered 1000 and above: the Clerk's 404 HTML page, whole or as fetchSource truncates it.
+    expect(checks.houseProbe(res(roll1023, 404))).toBe('missing');
+    expect(checks.houseProbe(res(bytes(roll1023).subarray(0, 4096), 404))).toBe('missing');
     expect(checks.houseProbe(res('<html><body>maintenance</body></html>', 206))).toBe('retry');
     expect(checks.houseProbe(res('', 206))).toBe('retry');
   });

@@ -35,6 +35,7 @@ import ayeNoText from './fixtures/clerk.house.gov/evs/2025/roll021.xml?raw';
 import amendmentText from './fixtures/clerk.house.gov/evs/2025/roll079.xml?raw';
 import censureText from './fixtures/clerk.house.gov/evs/2025/roll062.xml?raw';
 import roll999 from './fixtures/clerk.house.gov/evs/2025/roll999.xml?raw';
+import roll1023 from './fixtures/clerk.house.gov/evs/2023/roll1023.xml?raw';
 import { connect, DB_TESTS, endClient, fakeDb, fixtureServer, itName, recordingLogger, testDeps, type Route } from './helpers';
 
 const suspensionText = roll010;
@@ -44,8 +45,10 @@ const OFFLINE_CFG: HouseConfig = {
 };
 
 /**
- * A Clerk that answers like the real one for any roll of the session: a Range GET gets 206 and the slice, a missing
- * roll the 65-byte body. `extra` can answer otherwise (by roll and per-URL request number). Counts requests per URL.
+ * A Clerk that answers like the real one for any roll of the session: a Range GET gets 206 and the slice; a missing
+ * roll numbered 1–999 the 65-byte body, one numbered 1000 or above a 404 with the whole 91,945-byte HTML page (the
+ * Range ignored, as measured 2026-12-11). `extra` can answer otherwise (by roll and per-URL request number). Counts
+ * requests per URL.
  */
 function clerk(congress: number, session: 1 | 2, last: number, extra: (roll: number, n: number) => string | null = () => null) {
   const prefix = rollUrl({ congress, session, roll: 0 }).replace(/roll000\.xml$/, 'roll');
@@ -54,7 +57,14 @@ function clerk(congress: number, session: 1 | 2, last: number, extra: (roll: num
   const urls: string[] = [];
   const route: Route = (req, n) => {
     const roll = Number(/roll(\d+)\.xml$/.exec(req.url)![1]);
-    const body = extra(roll, n) ?? (roll <= last ? roll010 : roll999);
+    const answer = extra(roll, n);
+    if (answer === null && roll > last && roll >= 1000) {
+      const page = new TextEncoder().encode(roll1023);
+      return new Response(page, {
+        status: 404, headers: { 'content-type': 'text/html; charset=utf-8', 'content-length': String(page.byteLength) },
+      });
+    }
+    const body = answer ?? (roll <= last ? roll010 : roll999);
     const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.get('range') ?? '');
     if (!range) return new Response(body, { headers: { 'content-type': 'application/xml; charset=UTF-8' } });
     const bytes = new TextEncoder().encode(body);
@@ -134,6 +144,23 @@ describe('the House probe', () => {
     const server = clerk(902, 1, 0);
     expect(await probeSession(testDeps({ fetch: server.fetch }), probeDb() as unknown as Client, OFFLINE_CFG, null, 902, 1)).toBe(0);
     expect(server.total()).toBe(3);
+  });
+
+  it("crosses roll 999 to the Clerk's 404 page as a miss: N = 724 (from 0 the doubling asks 1023) and N = 1186", async () => {
+    // The first deployed run (2026-12-11) failed here: 2023 roll1023's 404 page is 91,945 B, past the probe's 4096.
+    for (const last of [724, 1186]) {
+      const server = clerk(901, 1, last);
+      const db = probeDb();
+      const n = await probeSession(testDeps({ fetch: server.fetch }), db as unknown as Client, OFFLINE_CFG, null, 901, 1);
+      expect(n, `last ${last}`).toBe(last);
+      expect(server.counts.get(rollUrl({ congress: 901, session: 1, roll: 1023 }))).toBe(1);
+      expect(server.counts.get(rollUrl({ congress: 901, session: 1, roll: last + 1 }))).toBe(2);
+      const logged = db.params.filter((_, i) => /INSERT INTO ops.fetch_log/.test(db.sql[i]));
+      // Each 404 is a miss read to the probe's 4096 B and no further (724: only 1023; 1186: every miss past it).
+      const notFound = logged.filter((p) => p[4] === 404).map((p) => p[6]);
+      expect(notFound.length).toBeGreaterThan(0);
+      expect(new Set(notFound)).toEqual(new Set([4096]));
+    }
   });
 
   it('a 200 to a probe\'s Range GET (the whole file) fails the run at once: final, not retried', async () => {

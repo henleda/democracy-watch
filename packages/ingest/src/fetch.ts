@@ -68,8 +68,9 @@ export interface FetchSourceRequest {
   /** Inclusive byte range: `Range: bytes=start-end`. A 200 to it (the whole file) is refused: it must be a 206. */
   range?: { start: number; end: number };
   /**
-   * Refuse a body larger than this (default MAX_BODY_BYTES): a Content-Length above it before reading, and the
-   * stream as soon as it passes it. Not retried.
+   * The most of a body ever read (default MAX_BODY_BYTES). A 2xx larger than this is refused (ResponseTooLargeError,
+   * not retried): a Content-Length above it before reading, and the stream as soon as it passes it. Any other
+   * status's body is only classified by the check and quoted in an HttpError, so it is truncated to this instead.
    */
   maxBytes?: number;
   check: ContentCheck;
@@ -160,9 +161,10 @@ const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
  * (otherwise Cloudflare's subrequest cache answers repeat fetches, Spike S1).
  *
  * A 304 to a conditional request is 'not-modified'. A non-2xx the check doesn't call 'missing', and isn't
- * retryable, throws HttpError. Exhausted network failures throw FetchNetworkError; a body over `maxBytes` or a 200
- * to a Range request throws at once (ResponseTooLargeError, RangeNotHonouredError). Token waits come out of
- * `maxTotalMs` too. Run it outside any transaction.
+ * retryable, throws HttpError. Exhausted network failures throw FetchNetworkError; a 2xx body over `maxBytes` or a
+ * 200 to a Range request throws at once (ResponseTooLargeError, RangeNotHonouredError). A non-2xx body is read only
+ * up to `maxBytes` (the Clerk's 91,945-byte 404 page to a 256-byte probe is a miss, not a refusal). Token waits come
+ * out of `maxTotalMs` too. Run it outside any transaction.
  */
 export async function fetchSource(deps: Deps, c: Queryable, req: FetchSourceRequest): Promise<FetchSourceResult> {
   if (deps.env.INGEST_OFFLINE) throw new OfflineError(req.url);
@@ -260,16 +262,19 @@ export async function fetchSource(deps: Deps, c: Queryable, req: FetchSourceRequ
 }
 
 /**
- * The body, refusing more than `maxBytes`: a Content-Length above it before reading, and the stream once it
- * passes it (cancelled, so the rest is never downloaded). A 200 to a Range request is refused before reading.
+ * The body, never more than `maxBytes` of it. A 2xx larger than that is refused: a Content-Length above it before
+ * reading, and the stream once it passes it (cancelled, so the rest is never downloaded). Any other status is
+ * truncated to its first `maxBytes` (the stream cancelled the same way): the check classifies it and an HttpError
+ * quotes its head, so its size is no reason to refuse it. A 200 to a Range request is refused before reading.
  */
 async function readBody(response: Response, req: FetchSourceRequest, maxBytes: number): Promise<Uint8Array> {
   if (req.range && response.status === 200) {
     await response.body?.cancel().catch(() => {});
     throw new RangeNotHonouredError(req.url, `bytes=${req.range.start}-${req.range.end}`);
   }
+  const success = response.status >= 200 && response.status < 300;
   const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) {
+  if (success && Number.isFinite(declared) && declared > maxBytes) {
     await response.body?.cancel().catch(() => {});
     throw new ResponseTooLargeError(req.url, maxBytes);
   }
@@ -281,11 +286,14 @@ async function readBody(response: Response, req: FetchSourceRequest, maxBytes: n
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
+    if (total + value.byteLength > maxBytes) {
       await reader.cancel().catch(() => {});
-      throw new ResponseTooLargeError(req.url, maxBytes);
+      if (success) throw new ResponseTooLargeError(req.url, maxBytes);
+      chunks.push(value.subarray(0, maxBytes - total));
+      total = maxBytes;
+      break;
     }
+    total += value.byteLength;
     chunks.push(value);
   }
   if (chunks.length === 1) return chunks[0];
@@ -343,11 +351,15 @@ export const checks = {
     return text.startsWith('<?xml') && text.includes('<rollcall-vote') ? 'ok' : 'retry';
   },
   /**
-   * The House planner's existence probe (a `Range: bytes=0-255` GET; the Clerk answers 206 for a roll and for the
-   * 65-byte body alike): a roll is 'ok', the 65-byte `<xml>Error sanitizing file …` body is 'missing', anything else
-   * (a challenge, a truncated body) is retried. A 'missing' may be transient, so the probe confirms an end twice.
+   * The House planner's existence probe (a `Range: bytes=0-255` GET). As measured 2026-12-11: a roll is 206 and its
+   * first 256 bytes ('ok'); a missing roll numbered 1–999 is 206 and the 65-byte `<xml>Error sanitizing file …`
+   * body; one numbered 1000 or above is a 404 with a 91,945-byte HTML page, the Range ignored (fetchSource truncates
+   * it to the probe's maxBytes). Both are 'missing'; anything else (a challenge, a truncated body) is retried. A
+   * 'missing' may be transient, so the probe confirms an end twice. Sessions can pass 999 rolls (the 110th's first had
+   * 1,186): such a roll is an ordinary 206.
    */
-  houseProbe: ({ bytes }) => {
+  houseProbe: ({ status, bytes }) => {
+    if (status === 404) return 'missing';
     const text = head(bytes);
     if (text.startsWith('<?xml') && text.includes('<rollcall-vote')) return 'ok';
     return text.startsWith('<xml>Error sanitizing file') ? 'missing' : 'retry';
