@@ -14,8 +14,12 @@ export const CRON = {
   planner: '15 8 * * *',
 } as const;
 
-/** The most lanes env.LANES may ask for. */
-export const MAX_LANES = 16;
+/**
+ * The most lanes env.LANES may ask for. An idle tick takes the highest lane, LANES (acquireLane), and only lane 4
+ * serves every kind: lanes above 4 would serve only the light kinds, so phase.step and assert.chunk would starve.
+ * (Below 4, lane 4's FEC member kinds, and below 3 phase.step and assert.chunk, are never served at all.)
+ */
+export const MAX_LANES = 4;
 
 /** env.LANES as a lane count: a plain integer 1..MAX_LANES, otherwise null (the lane tick refuses to run). */
 export function parseLanes(value: string | undefined): number | null {

@@ -2,6 +2,7 @@ import { env } from 'cloudflare:test';
 import type { UpsertWorkItem } from '@democracy-watch/shared/ledger';
 import type { Client } from 'pg';
 import { describe, expect, it } from 'vitest';
+import { MAX_LANES } from '../src/index';
 import type { KindHandler } from '../src/lanes';
 import { laneKinds, Registry, registry, UnknownGroupError } from '../src/registry';
 import type { Run } from '../src/runs';
@@ -31,6 +32,15 @@ describe('the kind registry', () => {
     const served = new Set([1, 2, 3, 4].flatMap((lane) => registry.handlersForLane(lane).map((h) => h.kind)));
     expect(registry.kinds().filter((k) => !served.has(k))).toEqual([]);
     expect(registry.kinds()).toEqual(expect.arrayContaining(['phase.step', 'assert.chunk']));
+  });
+
+  it('lanes nest, so the lane an idle tick takes (the highest, LANES) serves every registered kind', () => {
+    // acquireLane takes the highest free lane: on a quiet queue every tick gets lane LANES. If that lane lacked a kind
+    // (phase.step, assert.chunk), no tick would ever claim it and every run would stall at that phase.
+    for (let n = 1; n < MAX_LANES; n++) expect(laneKinds(n + 1)).toEqual(expect.arrayContaining(laneKinds(n)));
+    for (const lanes of [MAX_LANES, Number(env.LANES)]) {
+      expect(registry.handlersForLane(lanes).map((h) => h.kind).sort()).toEqual(registry.kinds().sort());
+    }
   });
 
   it('lanes take kinds in the architecture order: 1 and 2 light, 3 adds phase.step and assert.chunk, 4 adds FEC fetch', () => {

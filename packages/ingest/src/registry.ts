@@ -113,7 +113,11 @@ const LIGHT_KINDS = ['legis.file', 'vote.house', 'vote.senate', 'bill.status', '
 const LANE_3_KINDS = ['phase.step', 'fec.part.load', 'fec.member.sweep', 'assert.chunk', ...LIGHT_KINDS];
 const LANE_4_KINDS = ['fec.member.fetch', 'fec.member.filter', ...LANE_3_KINDS];
 
-/** The kinds a lane serves, in priority order (Architecture › Lanes). Lanes above 4 serve the light kinds. */
+/**
+ * The kinds a lane serves, in priority order (Architecture › Lanes). The sets nest (lane n + 1 serves every kind of
+ * lane n), so the lane an idle tick takes, the highest, serves them all; registry.test.ts holds that invariant.
+ * Lanes above 4 would serve the light kinds, but env.LANES is at most 4 (MAX_LANES).
+ */
 export function laneKinds(lane: number): string[] {
   if (lane === 3) return LANE_3_KINDS;
   if (lane === 4) return LANE_4_KINDS;

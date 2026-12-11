@@ -807,9 +807,14 @@ export interface AcquireLaneOptions {
 
 /**
  * Lease a drain lane: a row of ops.drain_lanes in `pool` (production 'prod'; tests use private 'it.<uuid>' pools).
- * Takes the lowest lane at or under `lanes` whose lease is free or expired, SKIP LOCKED so concurrent cron
+ * Takes the highest lane at or under `lanes` whose lease is free or expired, SKIP LOCKED so concurrent cron
  * invocations never wait on each other. Returns the lane number, or null when every lane is busy, which costs an
  * idle system one query a minute.
+ *
+ * Highest first because the lanes' kind sets nest (lane 4 serves everything lane 3 does, which serves everything
+ * lanes 1–2 do): an idle tick gets the lane that serves every kind, and under load lanes fill 4, 3, 2, 1. Lowest
+ * first, every tick on a quiet queue took lane 1, so a pending phase.step or assert.chunk (lanes 3–4 only) was
+ * never claimed.
  */
 export async function acquireLane(
   db: Queryable,
@@ -824,7 +829,7 @@ export async function acquireLane(
     WHERE pool = $4
       AND lane = (SELECT lane FROM ops.drain_lanes
                   WHERE pool = $4 AND lane <= $3 AND (lease_expires_at IS NULL OR lease_expires_at < NOW())
-                  ORDER BY lane FOR UPDATE SKIP LOCKED LIMIT 1)
+                  ORDER BY lane DESC FOR UPDATE SKIP LOCKED LIMIT 1)
     RETURNING lane
     `,
     [holder, options.leaseSeconds, options.lanes, pool]

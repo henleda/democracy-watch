@@ -70,35 +70,51 @@ describe.skipIf(!DATABASE_URL)('ops.drain_lanes on real Postgres', () => {
     expect(lease!.seconds).toBeLessThanOrEqual(840);
   });
 
-  it('release is fenced on the holder, and a released or expired lane is taken again, lowest first', async () => {
+  it('takes the highest free lane at or under the lane count, so an idle tick gets the lane that serves every kind', async () => {
+    const pool = await newPool(4);
+    expect(await acquireLane(db, pool, 'a', { lanes: 4, leaseSeconds: 60 })).toBe(4);
+    expect(await acquireLane(db, pool, 'b', { lanes: 4, leaseSeconds: 60 })).toBe(3);
+    expect(await acquireLane(db, pool, 'c', { lanes: 4, leaseSeconds: 60 })).toBe(2);
+    expect(await acquireLane(db, pool, 'd', { lanes: 4, leaseSeconds: 60 })).toBe(1);
+    expect(await acquireLane(db, pool, 'e', { lanes: 4, leaseSeconds: 60 })).toBeNull();
+
+    // Never above the limit: with LANES=2, lanes 3 and 4 of the pool stay free.
+    const limited = await newPool(4);
+    expect(await acquireLane(db, limited, 'f', { lanes: 2, leaseSeconds: 60 })).toBe(2);
+    expect(await acquireLane(db, limited, 'g', { lanes: 2, leaseSeconds: 60 })).toBe(1);
+    expect(await acquireLane(db, limited, 'h', { lanes: 2, leaseSeconds: 60 })).toBeNull();
+    expect((await holders(limited)).map((r) => r.holder)).toEqual(['g', 'f', null, null]);
+  });
+
+  it('release is fenced on the holder, and a released or expired lane is taken again, highest first', async () => {
     const pool = await newPool(3);
-    expect(await acquireLane(db, pool, 'a', { lanes: 3, leaseSeconds: 60 })).toBe(1);
+    expect(await acquireLane(db, pool, 'a', { lanes: 3, leaseSeconds: 60 })).toBe(3);
     expect(await acquireLane(db, pool, 'b', { lanes: 3, leaseSeconds: 60 })).toBe(2);
-    expect(await acquireLane(db, pool, 'c', { lanes: 3, leaseSeconds: 60 })).toBe(3);
+    expect(await acquireLane(db, pool, 'c', { lanes: 3, leaseSeconds: 60 })).toBe(1);
     expect(await acquireLane(db, pool, 'd', { lanes: 3, leaseSeconds: 60 })).toBeNull();
 
     // A stale invocation can't free a lane someone else now holds.
-    expect(await releaseLane(db, pool, 3, 'not-c')).toBe(false);
-    await query(`UPDATE ops.drain_lanes SET updated_at = NOW() - INTERVAL '1 hour' WHERE pool = $1 AND lane = 3`, [pool]);
-    expect(await releaseLane(db, pool, 3, 'c')).toBe(true);
+    expect(await releaseLane(db, pool, 1, 'not-c')).toBe(false);
+    await query(`UPDATE ops.drain_lanes SET updated_at = NOW() - INTERVAL '1 hour' WHERE pool = $1 AND lane = 1`, [pool]);
+    expect(await releaseLane(db, pool, 1, 'c')).toBe(true);
     // The release stamps the row, so updated_at says when the lane was last given back.
     const released = await queryOne<{ age_seconds: number }>(
-      `SELECT EXTRACT(EPOCH FROM (NOW() - updated_at))::float AS age_seconds FROM ops.drain_lanes WHERE pool = $1 AND lane = 3`,
+      `SELECT EXTRACT(EPOCH FROM (NOW() - updated_at))::float AS age_seconds FROM ops.drain_lanes WHERE pool = $1 AND lane = 1`,
       [pool]
     );
     expect(released!.age_seconds).toBeLessThan(60);
-    expect(await releaseLane(db, pool, 3, 'c')).toBe(false);
+    expect(await releaseLane(db, pool, 1, 'c')).toBe(false);
 
-    // b's invocation died without releasing: its lease runs out and lane 2 (lower than free lane 3) is reused.
+    // b's invocation died without releasing: its lease runs out and lane 2 (higher than free lane 1) is reused.
     await query(
       `UPDATE ops.drain_lanes SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE pool = $1 AND lane = 2`,
       [pool]
     );
     expect(await acquireLane(db, pool, 'e', { lanes: 3, leaseSeconds: 60 })).toBe(2);
-    expect(await acquireLane(db, pool, 'f', { lanes: 3, leaseSeconds: 60 })).toBe(3);
+    expect(await acquireLane(db, pool, 'f', { lanes: 3, leaseSeconds: 60 })).toBe(1);
     // And b, waking late, can't release the lane e now holds.
     expect(await releaseLane(db, pool, 2, 'b')).toBe(false);
-    expect((await holders(pool)).map((r) => r.holder)).toEqual(['a', 'e', 'f']);
+    expect((await holders(pool)).map((r) => r.holder)).toEqual(['f', 'e', 'a']);
   });
 
   it('never waits on a lane another session has locked: it takes the next free one', async () => {
@@ -107,14 +123,14 @@ describe.skipIf(!DATABASE_URL)('ops.drain_lanes on real Postgres', () => {
     const holder = await pg.connect();
     const acquirer = await pg.connect();
     try {
-      // Another invocation is mid-acquire on lane 1 (its row lock is held until it commits).
+      // Another invocation is mid-acquire on lane 2, the one taken first (its row lock is held until it commits).
       await holder.query('BEGIN');
-      await holder.query('SELECT lane FROM ops.drain_lanes WHERE pool = $1 AND lane = 1 FOR UPDATE', [pool]);
+      await holder.query('SELECT lane FROM ops.drain_lanes WHERE pool = $1 AND lane = 2 FOR UPDATE', [pool]);
 
-      // Waiting would surface as a lock timeout; skipping the locked row grants lane 2 at once.
+      // Waiting would surface as a lock timeout; skipping the locked row grants lane 1 at once.
       await acquirer.query('BEGIN');
       await acquirer.query("SET LOCAL lock_timeout = '1s'");
-      expect(await acquireLane(acquirer, pool, 'second', { lanes: 2, leaseSeconds: 60 })).toBe(2);
+      expect(await acquireLane(acquirer, pool, 'second', { lanes: 2, leaseSeconds: 60 })).toBe(1);
       await acquirer.query('COMMIT');
     } finally {
       // ROLLBACK both, even after a failed assertion, so neither goes back to the pool mid-transaction.

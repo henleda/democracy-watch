@@ -97,7 +97,7 @@ describe('scheduled()', () => {
     ]);
   });
 
-  it.each(['0', '17', '4.5', 'four', '', ' 4', '-1', '1e1'])(
+  it.each(['0', '5', '16', '4.5', 'four', '', ' 4', '-1', '1e1'])(
     'refuses to run the lane tick with LANES=%j, logging it, without touching the database',
     async (lanes) => {
       const out = consoleLines();
@@ -106,7 +106,7 @@ describe('scheduled()', () => {
     }
   );
 
-  it.each(['1', '4', '16'])('accepts LANES=%s', (lanes) => {
+  it.each(['1', '4'])('accepts LANES=%s', (lanes) => {
     expect(parseLanes(lanes)).toBe(Number(lanes));
   });
 });

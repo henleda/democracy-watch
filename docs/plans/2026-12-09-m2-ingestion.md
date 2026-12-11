@@ -149,9 +149,12 @@ Current counts, for sanity only (assertions always compare to the source capture
 | Vars | `LANES` (4), `INGEST_PAUSE`, `INGEST_FAULT_AFTER` and `INGEST_OFFLINE` (drills only) | Pause and fault injection without database access |
 | Shared code | `@democracy-watch/shared/ledger`: work queue, token buckets, `fetchWithRetry`, with an injected `Queryable` and logger and no Node imports | The tested SQL, runnable in workerd |
 
-**Lanes.** Each lane is a row in `ops.drain_lanes` with a lease. A minute-cron invocation claims one free lane
-(`FOR UPDATE SKIP LOCKED`), then loops: reap expired item leases, claim a batch of items for that lane's kinds,
-process, commit, repeat. It stops claiming at 9 minutes of wall time and releases its lane. The lane lease is
+**Lanes.** Each lane is a row in `ops.drain_lanes` with a lease. A minute-cron invocation claims the
+highest-numbered free lane at or under `LANES` (`ORDER BY lane DESC FOR UPDATE SKIP LOCKED`). The lanes' kind sets
+nest (4 ⊇ 3 ⊇ 1–2, table below), so an idle tick gets lane 4, which serves every kind, and under load lanes fill
+4 → 3 → 2 → 1; lowest-first, every quiet-queue tick took lane 1 and a `phase.step` was never claimed (Task 15 fix 3).
+`LANES` is at most 4: a higher lane would serve only the light kinds. The invocation then loops: reap expired
+item leases, claim a batch of items for that lane's kinds, process, commit, repeat. It stops claiming at 9 minutes of wall time and releases its lane. The lane lease is
 14 minutes (under the 15-minute wall limit), and no `exclusive` or `fec.part.load` item starts after 7 minutes,
 so a lease never expires under running work. So concurrency is exactly `LANES`, and an idle system costs one
 query a minute. Lanes belong to a pool (`prod`); tests use private pools.

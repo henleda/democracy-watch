@@ -508,6 +508,43 @@ describe.skipIf(!DB_TESTS)('runs, phases, the planner and the finalizer against 
     expect((await finalize(registry)).runs).toEqual([{ runId, group, phase: 'done', outcome: 'finished' }]);
   });
 
+  it('an idle tick on a 4-lane pool takes lane 4, which claims and runs a pending phase.step', async () => {
+    // Production, 2026-12-11: with only a phase.step pending, every idle tick took lane 1 (light kinds only), so the
+    // step was never claimed and the run stalled in link. Here the lane's own kinds decide, as in production.
+    const group = newGroup();
+    const registry = newRegistry();
+    const source = newSource();
+    registry.defineGroup({
+      name: group,
+      phases: [
+        { name: 'members' },
+        {
+          name: 'link',
+          step: async (c, run) => {
+            await c.query(
+              `INSERT INTO ops.source_files (source, natural_key, upstream_version) VALUES ($1, 'linked', $2)`,
+              [source, run.run_id]
+            );
+          },
+        },
+      ],
+    });
+    const [{ runId }] = await runPlanner(admin, deps(), registry, { groups: [group] });
+    expect((await finalize(registry)).runs).toEqual([{ runId, group, phase: 'link', outcome: 'waiting' }]);
+
+    const pool = itName('pool');
+    pools.push(pool);
+    await admin.query('INSERT INTO ops.drain_lanes (pool, lane) SELECT $1, g FROM generate_series(1, 4) g', [pool]);
+    const tick = await runLaneTick(admin, env, {
+      pool, lanes: 4, reapKinds: kinds,
+      handlersForLane: (lane) => registry.handlersForLane(lane),
+    });
+    expect(tick).toEqual({ lane: 4, batches: 1, items: 1 });
+    expect(await items(registry.stepKind)).toEqual([{ natural_key: `${runId}/link`, status: 'succeeded', run_id: runId }]);
+    const { rows } = await admin.query('SELECT upstream_version FROM ops.source_files WHERE source = $1', [source]);
+    expect(rows).toEqual([{ upstream_version: runId }]);
+  });
+
   it('a 304 on an index still yields a manifest of N keys, read from the stored body', async () => {
     const group = newGroup();
     const source = newSource();

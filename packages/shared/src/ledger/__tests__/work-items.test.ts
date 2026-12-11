@@ -509,7 +509,7 @@ describe('defer', () => {
 });
 
 describe('acquireLane', () => {
-  it('takes the lowest free lane at or under the lane count in its pool, skipping locked rows', async () => {
+  it('takes the highest free lane at or under the lane count in its pool, skipping locked rows', async () => {
     mockQuery.mockResolvedValue([{ lane: 2 }]);
     await expect(acquireLane(db, 'prod', 'lane-w', { lanes: 4, leaseSeconds: 840 })).resolves.toBe(2);
 
@@ -517,7 +517,7 @@ describe('acquireLane', () => {
     expect(sql).toMatch(/UPDATE ops\.drain_lanes SET holder = \$1, lease_expires_at = NOW\(\) \+ make_interval\(secs => \$2\)/);
     expect(sql).toMatch(/WHERE pool = \$4\s+AND lane = \(SELECT lane FROM ops\.drain_lanes/);
     expect(sql).toMatch(/WHERE pool = \$4 AND lane <= \$3 AND \(lease_expires_at IS NULL OR lease_expires_at < NOW\(\)\)/);
-    expect(sql).toMatch(/ORDER BY lane FOR UPDATE SKIP LOCKED LIMIT 1/);
+    expect(sql).toMatch(/ORDER BY lane DESC FOR UPDATE SKIP LOCKED LIMIT 1/);
     expect(params).toEqual(['lane-w', 840, 4, 'prod']);
   });
 
