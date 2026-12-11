@@ -23,8 +23,8 @@
     {
       "binding": "HYPERDRIVE_INGEST",
       // dw-ingest: dw_app, caching DISABLED (claims and existence checks must never be stale), origin limit 10.
-      // PLACEHOLDER: dw-ingest does not exist until Task 5 ([Daniel]); replaced in Task 15. Never deploy with it.
-      "id": "00000000000000000000000000000000",
+      // Created in Task 5 (2026-12-09).
+      "id": "623c916bc05c4f71925e54bfaf665d29",
       // CI's credentials; locally, set CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_INGEST instead.
       "localConnectionString": "postgres://dw_app:dw_app_ci_only_password@localhost:5432/democracy_watch"
     }
