@@ -3184,3 +3184,82 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     `dw_app` password), dropped afterwards with the `dw_admin`/`dw_app` roles (absent before); `democracy_watch`
     not used. Ingest suite 284/284 (was 279: `fetch` +4, `house` +1), 0 skipped; `tsc --noEmit` clean. Leftovers
     before the drop: 0 raw objects, `it.%` items, runs, fetch-log rows, Z9 members and congress 900+ roll calls.
+- **2026-12-11 (about 15:33–15:45 UTC): Task 15 fix 2 — McEachin. Commit 7299a6f (15:40:05 UTC) and this note; not
+  pushed, not deployed** (the controller deploys and recovers). No cloud resource touched, no migration.
+  - **The production failure.** Run b617d2d0… (phase `votes`) dead-lettered `vote.house` `house/118/1/1` at 15:31
+    UTC: `HouseDataError: house/118/1/1: unknown bioguides M001200`. https://clerk.house.gov/evs/2023/roll001.xml (3
+    Jan 2023) lists `<legislator name-id="M001200" … party="D" state="VA">McEachin</legislator>`, `Not Voting`. A.
+    Donald McEachin (VA-4) was re-elected in Nov 2022 and died 2022-11-28; his last term in
+    legislators-historical.json is `rep 2021-01-03..2022-11-28 VA`, so Daniel's rule (a term ending after the
+    cutoff 2023-01-03) drops him. The controller checked every configured roll available locally: he is the only
+    voter outside the 640 kept (the Senate has none). Re-checked here: the 1,949 local House roll files of
+    2023–2026 name 529 distinct bioguides, and the only one not in the 640 is M001200.
+  - **Fix.** The rule is unchanged, plus an explicit exception list: `ALSO_KEEP` (bioguide → reason) in
+    `legislators-parse.ts`, holding exactly M001200. The historical parse keeps a listed person whatever their
+    terms. The item's write and the members manifest come from the same parse, so both include him. A listed
+    bioguide the file doesn't have is **ignored**, not a parse error: the list only widens the rule, the manifest
+    and the write stay consistent either way, and a vote naming someone missing still dead-letters. A parse error
+    would instead fail every members run over an otherwise good file. `LegisConfig.alsoKeep` lets tests pass
+    synthetic bioguides (default `ALSO_KEEP`). **`PARSER_VERSION` 1 → 2** (the version-token mechanism rather than a
+    qualifier: a parser bump also defeats skip rule 2 through `ops.source_files.parser_version`, so no force logic
+    is needed). The next members enqueue therefore re-arms all four `legis.file` items even on 304s, and they
+    rewrite from R2. Documented in the module doc comments and above (Decided › Members; Task 11). The
+    unknown-member dead-letter for votes is unchanged.
+  - **On the real files (2026-12-11 copies):** 539 current + 102 historical = **641 kept** (101 historical by the
+    rule alone, 640 in all). Compared with the 640 list, M001200 is added and nobody is removed. McEachin maps to
+    house, VA, district `4`, Democrat, inactive, `fec_ids` `{H6VA04061}`, three terms (2017–2019, 2019–2021,
+    2021-01-03..2022-11-28, all VA-4). He has no 118th term, which is expected, and the term and district handling
+    takes him as it is. All 435 `name-id`s of the real 2023 roll 1 are in the 641.
+  - **Tests, red first** (4 failed against the old code, each on the defect): `legislators.test.ts`
+    - the historical keep test now expects M001200 (and keeps him under the 119th cutoff too);
+    - manifest keys 24 → 25;
+    - new, the exception-list test: `ALSO_KEEP` is exactly `['M001200']`. The rule alone (empty list) drops him. A
+      list naming D000482 keeps Doyle and drops McEachin, and Shelby stays dropped. A listed bioguide absent from
+      the file changes nothing. His mapped row and three district-4 terms are checked;
+    - new integration test: a first run without him (24 members), then the list naming his synthetic bioguide plus
+      a parser bump on unchanged upstream (4 requests, all 304). All four items re-arm under the new run. The
+      historical item writes 5 people and 27 terms, his row and three terms are written, and the members assertion
+      gives expected 25, actual 25, passed. On the old code it failed with `members: 4`.
+    - The existing PARSER_VERSION-bump test (re-arm on 304s, rewrite from R2) stays green.
+    - No House-harness test was added. Loading the legislators source inside the House harness isn't cheap, and the
+      existing House test *a roll naming an unknown bioguide dead-letters at once …* already shows such a roll being
+      written once the member exists. The real roll 1 was checked against the 641 instead (above).
+  - **Verified** on a new scratch database (`dw_t15fix2`, set up as CI does: `dw_admin` owner with CREATEROLE
+    CREATEDB, extensions, migrations 001–018 as `dw_admin` (a second run all skips), seed, app-role with the CI
+    `dw_app` password), dropped afterwards with the `dw_admin`/`dw_app` roles (absent before); `democracy_watch`
+    not used. Ingest suite **286/286** (was 284: `legislators` +2), 0 skipped; `pnpm -r exec tsc --noEmit` clean.
+    Leftovers before the drop: 0 Z9 members, `it.%` items, runs, raw objects, source files, manifests, fetch-log
+    rows, non-`prod` lanes and congress 900+ roll calls.
+  - **Recovery sequence for production (read from the code; for the controller, not run here):**
+    1. **b617d2d0 is (or soon will be) failed already.** It does not wait for the phase to drain. At each */10 tick
+       `finalizeRun` checks dead items before open ones (`finalizer.ts` `phaseStatus`, scoped to the run's
+       `run_id`), so the run is failed with `dead items in phase votes: vote.house house/118/1/1` at the first tick
+       after 15:31. Its other `vote.house`/`vote.senate` items keep draining anyway: claims are by kind, and the
+       roll pipeline never reads the run's status. Confirm with `stats` (`runs`: congress `failed`).
+    2. **Deploy 7299a6f whenever you like.** The change acts only at the next members enqueue.
+    3. **Before `replan congress`, wait until `stats` shows no `pending`/`claimed` `vote.house` or `vote.senate`.**
+       The new run does not adopt b617d2d0's items. For a roll that isn't due (not voted in the last 14 days, and
+       not the current session on a Sunday) and whose parser matches, `rollVersion` keeps the armed version, so
+       `upsertWork` leaves the item, with run_id b617d2d0. The new run's `votes` phase then doesn't wait for those
+       items. Its `link` step (one global statement, run once per run) would miss any roll stored after it, and the
+       House/Senate key-set or `unmapped_vote_types` assertions would fail. If nobody replans, the 08:15 UTC
+       planner (2026-12-12) starts the run itself, and the same timing applies.
+    4. **`replan congress`.** `replan` skips a group only while it has a running run, so this starts a new run in
+       `members`. The enqueue makes four conditional GETs (304 if upstream is unchanged). All four items re-arm at
+       `p2…` under the new run, because the version token changed. They rewrite from R2: `ops.source_files` holds
+       parser 1, so skip rule 2 doesn't apply. The historical item writes 102 people, M001200 among them, and the
+       members manifest expects 641.
+    5. **`redrive vote.house` as soon as `legislators-historical.json` has succeeded under the new run.** Ideally
+       that is while the run is still in `members`: the membership file waits on the others, and the finalizer
+       advances only at a */10 tick. In any case it must be before the new run's `link` step. `redrive` only sets
+       dead → pending, with `max_attempts = attempts + 5`; it keeps `run_id` b617d2d0. So the new run does **not**
+       adopt the item, and b617d2d0 stays failed (nothing reopens a run). Lane 1 or 2 claims the roll within about
+       a minute, and it is written now that M001200 matches by bioguide. Redriven before he is loaded, it
+       dead-letters again at once; redrive again.
+    6. **The new run then** goes `members` → `votes` → `link` → `assert` → `done`:
+       - `votes`: it probes each session and arms only new or due rolls, not 118/1/1, and records the full manifests;
+       - `link`: it maps roll 1's vote type;
+       - `assert`: members 641; the House and Senate key sets include 118/1/1.
+       If the redrive or the old drain lands after `link`, that run fails on the House key set or
+       `unmapped_vote_types`. A further `replan congress` then passes: the legislators items aren't re-armed (already
+       at p2), and its link maps the late rolls.
