@@ -3266,3 +3266,50 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
        If the redrive or the old drain lands after `link`, that run fails on the House key set or
        `unmapped_vote_types`. A further `replan congress` then passes: the legislators items aren't re-armed (already
        at p2), and its link maps the late rolls.
+- **2026-12-11 (about 17:20–17:45 UTC): Task 15 fix 3 — idle ticks starved lanes 3–4. Commit c3c38a7 (17:35:36
+  UTC) and this note; not pushed, not deployed** (the controller deploys). No cloud resource touched, no migration.
+  - **The production failure.** Congress run 641618e9… advanced `votes → link` at 16:50 UTC; the finalizer armed
+    its `phase.step` item, which was still `pending` (p1/c0/s0, never claimed) at 17:30. `acquireLane` took the
+    **lowest** free lane (`ORDER BY lane … LIMIT 1`). One minute-cron tick starts per minute and an idle one exits
+    within a second, so on a quiet queue every tick took lane 1, whose kinds (`laneKinds(1)`, the light kinds)
+    exclude `phase.step` and `assert.chunk`. Lanes 3 and 4, the only ones serving them, were never acquired. While
+    the vote queues were full all four lanes were busy, which hid it; every run would stall at its first
+    `phase.step` once the light queues drained. The ingest tests hid it too: they pass `handlersForLane: () => […]`,
+    ignoring the lane.
+  - **Fix.** `acquireLane` takes the **highest** free lane at or under `lanes` (`ORDER BY lane DESC`). The kind
+    sets nest (4 ⊇ 3 ⊇ 1–2), so an idle tick gets lane 4 (`LANES`), which serves every kind; under load lanes fill
+    4 → 3 → 2 → 1. FEC limits are unchanged (lanes 3–4 for `fec.part.load`, lane 4 for the exclusive kinds), and
+    lane 4 re-picks by priority at every batch, so light work on it never shuts out a `phase.step`.
+    **Deviation, chosen per the task's step 2: `MAX_LANES` 16 → 4** (`parseLanes` now refuses `LANES` 5–16,
+    `ingest_bad_lanes`). `laneKinds(5..16)` are the light kinds, so with `LANES` > 4 the idle lane would again
+    serve no `phase.step`; documenting that alone would leave the trap armed, and making lanes > 4 serve more would
+    redesign lanes. Production has `LANES` 4 and four `prod` lanes (migration 015), so nothing changes there.
+    `LANES` 1–3 stay accepted: below 4 the FEC member kinds, and below 3 `phase.step`/`assert.chunk`, are not served
+    by any lane whatever the order (as before). Plan › Architecture › Lanes now says "the highest-numbered free
+    lane" and why. Doc comments updated (`acquireLane`, `MAX_LANES`, `laneKinds`).
+  - **Tests, each seen red first** (against the old `ORDER BY lane` and `MAX_LANES` 16): shared unit — the SQL
+    has `ORDER BY lane DESC …` (was: lowest); shared integration — a new test: lanes 1..4 free with `lanes: 4`
+    give 4, 3, 2, 1, then null, and `lanes: 2` on another 4-lane pool gives 2, 1, null with lanes 3–4 untouched
+    (red: `expected 1 to be 4`); the fencing/expiry test rewritten highest-first (red: `expected 1 to be 3`); the
+    SKIP LOCKED test now locks lane 2 (the one taken first) and expects lane 1, so it still exercises the skip.
+    Ingest — `runs.test.ts` *an idle tick on a 4-lane pool takes lane 4, which claims and runs a pending
+    phase.step*: a real planner run, the finalizer arms the step, then one `runLaneTick` with `lanes: 4` and
+    `handlersForLane: (lane) => registry.handlersForLane(lane)` (red: `{ lane: 1, batches: 0, items: 0 }`; green:
+    `{ lane: 4, batches: 1, items: 1 }`, step succeeded, its statement ran). `registry.test.ts` *lanes nest …*:
+    `laneKinds(n)` ⊆ `laneKinds(n+1)` for n = 1..MAX_LANES−1, and `handlersForLane(MAX_LANES)` and
+    `handlersForLane(env.LANES)` cover every registered kind (red at 4 → 5). `index.test.ts`: `LANES` 5 and 16
+    refused (red: accepted), 1 and 4 accepted.
+  - **Verified** on a new scratch database (`dw_t15fix3`, set up as CI does: `dw_admin` owner with CREATEROLE
+    CREATEDB, extensions, migrations 001–018 as `dw_admin` (a second run all skips), seed, app-role with the CI
+    `dw_app` password), dropped afterwards with the `dw_admin`/`dw_app` roles (absent before); `democracy_watch`
+    not used. Shared suite **173/173** (was 172: +1), ingest **288/288** (was 286: +1 runs, +1 registry; index
+    cases net 0), 0 skipped; `pnpm -r exec tsc --noEmit` clean. Leftovers before the drop: 0 `it.%` items, runs,
+    non-`prod` lanes, held lanes, source files, manifests, raw objects, fetch-log rows, Z9 members, congress 900+
+    roll calls.
+  - **No data repair needed (read from the code).** The stuck item stays valid: nothing expires a pending item
+    (`reapExpiredLeases` touches only expired `claimed` leases); the finalizer counts it as open in
+    `phaseStatus` (`run_id` = the run, `kind = phase.step`, `natural_key = {run_id}/link`) and reports `waiting`;
+    `abandonStaleRuns` acts only 7 days after the run's `started_at` (it started 2026-12-11). Once deployed, the
+    next idle tick takes lane 4, whose handlers start with `phase.step`; the step handler finds the run `running`
+    in `link` of `congress`, runs `linkVoteTypes` and `succeedMany` in one transaction, and the next */10
+    finalizer advances the run to `assert`, whose `assert.chunk` items lane 4 (and 3) also serve.
