@@ -3313,3 +3313,55 @@ Record each task here as it completes: date (UTC), commit, what was verified, nu
     next idle tick takes lane 4, whose handlers start with `phase.step`; the step handler finds the run `running`
     in `link` of `congress`, runs `linkVoteTypes` and `succeedMany` in one transaction, and the next */10
     finalizer advances the run to `assert`, whose `assert.chunk` items lane 4 (and 3) also serve.
+- **2026-12-11 (14:45–18:10 UTC): Task 15 done — M2a deployed; the first congress run succeeded.** With Daniel's
+  go-ahead (steps 1 and 3):
+  - **Step 0, admin window for 018.** `cdk diff` showed only the "Operator" ingress rule on 5432; opened the /32;
+    migrated as `dw_admin` over verify-full: `Running 018_roll_call_vote_desc.sql`, a second run 0 "Running" lines.
+    As `dw_app` over verify-full: `SELECT vote_desc FROM voting.roll_calls LIMIT 0` succeeds; INSERT and UPDATE on
+    the column true. Closed the /32: the security group holds exactly the 15 Cloudflare CIDRs, no IPv6, no operator
+    rule.
+  - **Step 1.** `wrangler.jsonc` → Hyperdrive `623c916bc05c4f71925e54bfaf665d29` (e0d857a; `wrangler types`
+    unchanged). Deployed with `--var INGEST_PAUSE:1` (the committed default stays `""`). The first `wrangler deploy`
+    uploaded the script (PUT 200) and then failed on a GET of the new Workers API (`10007`, the just-created Worker
+    not yet visible there); an immediate redeploy completed (crons, `ingest-admin` workflow). `cf workers get`:
+    `subdomain.enabled=false`, `previews_enabled=false` (no fetch handler either). A read-only `stats` through the
+    deployed Worker → Hyperdrive → RDS returned an empty queue.
+  - **Step 2.** Daniel entered `CONGRESS_API_KEY` and `FEC_API_KEY` (two separate api.data.gov keys, one per
+    secret, for separate hourly quotas); `wrangler secret list` shows both; the secret-change version kept
+    `INGEST_PAUSE=1`.
+  - **Step 3.** `replan congress` → run 045af944 in `members` (4 `legis.file` items); deployed unpaused
+    (`INGEST_PAUSE=""`). Crons fired within a minute (not 7–10: the Worker had existed since 14:51).
+  - **Three production defects, each fixed through implement → spec review → quality review, CI green, redeployed:**
+    1. *House probe 404* (run 045af944 failed 15:10 in `votes`): missing rolls ≥ 1000 are a 92 KB HTML 404 that
+       ignores Range; the 4 KB cap refused it. Fix 1d7db1d (non-2xx bodies truncate; `houseProbe` 404 → missing).
+    2. *McEachin* (run b617d2d0 failed 15:40, `house/118/1/1` dead): M001200 on 2023 roll 1, outside the 640.
+       Fix 7299a6f (`ALSO_KEEP` exception list, `PARSER_VERSION` 2). Recovery as the fix's Results entry says:
+       waited for the vote queues to drain (16:19), `replan congress` → run 641618e9, the four legislators items
+       re-armed at p2 and wrote 641 people by 16:19:49, `redrive vote.house` at 16:29:43 (the run had already
+       reached `votes`; the roll loaded at 16:30:45, before `link`).
+    3. *Idle ticks starved lanes 3–4* (run 641618e9 stuck in `link` 16:50–17:53): fix c3c38a7 (`acquireLane`
+       highest-first, `MAX_LANES` 4); the pending step ran at 17:53:45, the first tick after the deploy.
+  - **Run 641618e9: `succeeded`, phase `done`, 16:19:25–18:10:19 UTC.** All 20 assertions passed, every one
+    complete: `legis.members` 641; `legis.committees` 49; `legis.subcommittees` 181; `legis.assignments` 3,915;
+    `house.clerk.rolls` 118/1 724, 118/2 517, 119/1 362, 119/2 355; `senate.lis.votes` 118/1 352, 118/2 339,
+    119/1 659, 119/2 302; `unmapped_vote_types` equal to those counts in every House and Senate scope (all
+    mapped). Queue at the end: `legis.file` 4, `vote.house` 1,958, `vote.senate` 1,652, `phase.step` 1 succeeded;
+    dead 0. Per-roll vote rows are the in-item assertion (stored rows = member elements = document totals); every
+    roll succeeded, so every roll passed it. The probe found 355 rolls for 119/2 at 16:40; Congress.gov counted
+    354 (`house_count_api_behind`, a warning by design).
+  - **Throughput.** House: 1,956 rolls in about 16 minutes (15:30–15:46), held to the Clerk bucket. Senate: started
+    only when the House drained (every lane lists `vote.house` before `vote.senate`), 1,652 votes 15:46–16:18 at
+    about 1/s. Transient Senate failures (`RateLimitTimeoutError` from four lanes sharing the 1/s bucket, and a few
+    `HttpError`s) all succeeded on retry; one finalizer pass at 16:40 failed with an `HttpError` in the votes
+    enqueue and the next pass (16:50) went through.
+  - **RDS (CloudWatch, 14:30–18:15 UTC, 15-minute buckets).** `CPUCreditBalance` 288 throughout (the maximum,
+    never drawn down); `CPUUtilization` max 10.3%; `DatabaseConnections` max 10 (the `dw-ingest` origin limit);
+    `FreeStorageSpace` 18.30 → 18.10 GB (about 205 MB for members, votes and ops). No host trouble.
+  - **Admin-op noise (not fixed yet).** Every `IngestAdmin` invocation is logged as `exception` ("code had hung")
+    with an "RPC stub was not disposed" warning although the instance completes with the right output: the known
+    Workflows bug for a `step.do` that returns an object (cloudflare/workers-sdk#14959, workerd#6925). Fix: return
+    `JSON.stringify(result)` from the step and parse outside (`src/admin.ts`). One `stats` invocation ran 73 s and
+    was cancelled at 16:39:56.
+  - **Follow-ups.** The admin-op fix above; `vote.senate` could share lanes with `vote.house` instead of waiting
+    for it (separate buckets); the plan's Ground truth table should gain the Clerk's 404 for missing rolls ≥ 1000.
+    **M2a ships.**
